@@ -9,11 +9,14 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -49,11 +52,14 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.bodybth.notelab.core.model.DockEdge
 import com.bodybth.notelab.core.model.ToolType
 
 /**
  * Always-visible, StarNote-inspired Main Toolbar supporting Top, Bottom, Left, and Right docking.
+ * Uses explicit fixed bar thickness (`56.dp`), WindowInsets padding, and highest `zIndex` so it is
+ * never clipped under system bars, never collapses, and is never painted over by `NoteCanvasView`.
  *
  * Order:
  * Back | Doc Title | Undo | Redo | Pen | Pencil | Highlighter | Eraser | Hand Mode |
@@ -80,113 +86,173 @@ fun MainToolbar(
     modifier: Modifier = Modifier,
 ) {
     val isHorizontal = dockEdge == DockEdge.TOP || dockEdge == DockEdge.BOTTOM
+    val insetsModifier = when (dockEdge) {
+        DockEdge.TOP -> Modifier.statusBarsPadding().displayCutoutPadding()
+        DockEdge.BOTTOM -> Modifier.navigationBarsPadding().displayCutoutPadding()
+        DockEdge.LEFT, DockEdge.RIGHT -> Modifier
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .displayCutoutPadding()
+    }
 
     Surface(
         modifier = modifier
-            .then(if (isHorizontal) Modifier.fillMaxWidth() else Modifier.fillMaxHeight()),
+            .zIndex(10f)
+            .then(
+                if (isHorizontal) Modifier.fillMaxWidth() else Modifier.fillMaxHeight(),
+            ),
         tonalElevation = 4.dp,
         shadowElevation = 6.dp,
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+        color = MaterialTheme.colorScheme.surface,
     ) {
         if (isHorizontal) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                ToolbarIconButton(
-                    icon = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "Back",
-                    onClick = onBack,
-                )
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .widthIn(min = 64.dp, max = 160.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(onClick = onTitleClick)
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                )
-                VerticalDivider(modifier = Modifier.height(24.dp).padding(horizontal = 2.dp))
-                ToolbarIconButton(
-                    icon = Icons.AutoMirrored.Filled.Undo,
-                    contentDescription = "Undo",
-                    enabled = canUndo,
-                    onClick = onUndo,
-                )
-                ToolbarIconButton(
-                    icon = Icons.AutoMirrored.Filled.Redo,
-                    contentDescription = "Redo",
-                    enabled = canRedo,
-                    onClick = onRedo,
-                )
-                VerticalDivider(modifier = Modifier.height(24.dp).padding(horizontal = 2.dp))
-                ToolModeButtons(
-                    toolState = toolState,
-                    onToolTap = onToolTap,
-                )
-                VerticalDivider(modifier = Modifier.height(24.dp).padding(horizontal = 2.dp))
-                UtilityButtons(
-                    zoomLocked = toolState.zoomLocked,
-                    wristGuardEnabled = wristGuardEnabled,
-                    floatingDockVisible = floatingDockVisible,
-                    onToggleZoomLock = onToggleZoomLock,
-                    onToggleWristGuard = onToggleWristGuard,
-                    onToggleFloatingDock = onToggleFloatingDock,
-                    onOpenSettings = onOpenSettings,
-                )
-            }
-        } else {
             Column(
                 modifier = Modifier
-                    .fillMaxHeight()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 6.dp, vertical = 8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                    .fillMaxWidth()
+                    .then(insetsModifier),
             ) {
-                ToolbarIconButton(
-                    icon = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "Back",
-                    onClick = onBack,
-                )
-                HorizontalDivider(modifier = Modifier.width(24.dp).padding(vertical = 2.dp))
-                ToolbarIconButton(
-                    icon = Icons.AutoMirrored.Filled.Undo,
-                    contentDescription = "Undo",
-                    enabled = canUndo,
-                    onClick = onUndo,
-                )
-                ToolbarIconButton(
-                    icon = Icons.AutoMirrored.Filled.Redo,
-                    contentDescription = "Redo",
-                    enabled = canRedo,
-                    onClick = onRedo,
-                )
-                HorizontalDivider(modifier = Modifier.width(24.dp).padding(vertical = 2.dp))
-                ToolModeButtons(
-                    toolState = toolState,
-                    onToolTap = onToolTap,
-                )
-                HorizontalDivider(modifier = Modifier.width(24.dp).padding(vertical = 2.dp))
-                UtilityButtons(
-                    zoomLocked = toolState.zoomLocked,
-                    wristGuardEnabled = wristGuardEnabled,
-                    floatingDockVisible = floatingDockVisible,
-                    onToggleZoomLock = onToggleZoomLock,
-                    onToggleWristGuard = onToggleWristGuard,
-                    onToggleFloatingDock = onToggleFloatingDock,
-                    onOpenSettings = onOpenSettings,
-                )
+                if (dockEdge == DockEdge.BOTTOM) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(56.dp)
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    ToolbarIconButton(
+                        icon = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back",
+                        onClick = onBack,
+                    )
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .widthIn(min = 60.dp, max = 160.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onTitleClick)
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                    )
+                    ToolbarDividerVertical()
+                    ToolbarIconButton(
+                        icon = Icons.AutoMirrored.Filled.Undo,
+                        contentDescription = "Undo",
+                        enabled = canUndo,
+                        onClick = onUndo,
+                    )
+                    ToolbarIconButton(
+                        icon = Icons.AutoMirrored.Filled.Redo,
+                        contentDescription = "Redo",
+                        enabled = canRedo,
+                        onClick = onRedo,
+                    )
+                    ToolbarDividerVertical()
+                    ToolModeButtons(
+                        toolState = toolState,
+                        onToolTap = onToolTap,
+                    )
+                    ToolbarDividerVertical()
+                    UtilityButtons(
+                        zoomLocked = toolState.zoomLocked,
+                        wristGuardEnabled = wristGuardEnabled,
+                        floatingDockVisible = floatingDockVisible,
+                        onToggleZoomLock = onToggleZoomLock,
+                        onToggleWristGuard = onToggleWristGuard,
+                        onToggleFloatingDock = onToggleFloatingDock,
+                        onOpenSettings = onOpenSettings,
+                    )
+                }
+                if (dockEdge == DockEdge.TOP) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .then(insetsModifier),
+            ) {
+                if (dockEdge == DockEdge.RIGHT) {
+                    VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .width(56.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(vertical = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    ToolbarIconButton(
+                        icon = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back",
+                        onClick = onBack,
+                    )
+                    ToolbarDividerHorizontal()
+                    ToolbarIconButton(
+                        icon = Icons.AutoMirrored.Filled.Undo,
+                        contentDescription = "Undo",
+                        enabled = canUndo,
+                        onClick = onUndo,
+                    )
+                    ToolbarIconButton(
+                        icon = Icons.AutoMirrored.Filled.Redo,
+                        contentDescription = "Redo",
+                        enabled = canRedo,
+                        onClick = onRedo,
+                    )
+                    ToolbarDividerHorizontal()
+                    ToolModeButtons(
+                        toolState = toolState,
+                        onToolTap = onToolTap,
+                    )
+                    ToolbarDividerHorizontal()
+                    UtilityButtons(
+                        zoomLocked = toolState.zoomLocked,
+                        wristGuardEnabled = wristGuardEnabled,
+                        floatingDockVisible = floatingDockVisible,
+                        onToggleZoomLock = onToggleZoomLock,
+                        onToggleWristGuard = onToggleWristGuard,
+                        onToggleFloatingDock = onToggleFloatingDock,
+                        onOpenSettings = onOpenSettings,
+                    )
+                }
+                if (dockEdge == DockEdge.LEFT) {
+                    VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
             }
         }
     }
+}
+
+@Composable
+private fun ToolbarDividerVertical() {
+    Box(
+        modifier = Modifier
+            .padding(horizontal = 3.dp)
+            .width(1.dp)
+            .height(24.dp)
+            .background(MaterialTheme.colorScheme.outlineVariant),
+    )
+}
+
+@Composable
+private fun ToolbarDividerHorizontal() {
+    Box(
+        modifier = Modifier
+            .padding(vertical = 3.dp)
+            .width(24.dp)
+            .height(1.dp)
+            .background(MaterialTheme.colorScheme.outlineVariant),
+    )
 }
 
 @Composable

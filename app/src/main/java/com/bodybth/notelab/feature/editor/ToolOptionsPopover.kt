@@ -36,11 +36,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.bodybth.notelab.core.model.BrushConfig
+import com.bodybth.notelab.core.model.StrokeThickness
 import com.bodybth.notelab.core.model.ToolType
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
  * Compact floating popover opened when tapping the already-active tool on the Main Toolbar.
+ * Uses the unified millimeter [StrokeThickness] scale across slider and quick size chips.
  */
 @Composable
 fun ToolOptionsPopover(
@@ -112,31 +115,32 @@ fun ToolOptionsPopover(
                     Text("Clear Entire Canvas")
                 }
             } else if (tool.isDrawingTool) {
-                val widthRange = if (tool == ToolType.HIGHLIGHTER) 8f..56f else 1f..28f
+                val widthRangeMm = StrokeThickness.rangeMmFor(tool)
+                val currentMm = StrokeThickness.clampMm(tool, brush.widthMm)
                 LabeledSlider(
                     label = "Thickness",
-                    valueText = "%.1f".format(brush.widthPx),
-                    value = brush.widthPx.coerceIn(widthRange.start, widthRange.endInclusive),
-                    range = widthRange,
-                    onValueChange = { w -> onUpdateBrush { it.copy(widthPx = w) } },
+                    valueText = StrokeThickness.formatMmWithUnit(currentMm),
+                    value = currentMm,
+                    range = widthRangeMm,
+                    onValueChange = { mm ->
+                        onUpdateBrush { it.copy(widthPx = StrokeThickness.mmToPx(mm)) }
+                    },
                 )
 
-                val quickSizes = if (tool == ToolType.HIGHLIGHTER) {
-                    listOf(14f, 22f, 32f, 44f)
-                } else {
-                    listOf(2f, 3.5f, 6f, 10f)
-                }
+                val quickSizesMm = StrokeThickness.quickSizesMmFor(tool)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    quickSizes.forEach { size ->
-                        val isSelected = kotlin.math.abs(brush.widthPx - size) < 0.4f
+                    quickSizesMm.forEach { sizeMm ->
+                        val isSelected = abs(currentMm - sizeMm) < 0.04f
                         Surface(
                             modifier = Modifier
                                 .weight(1f)
                                 .clip(RoundedCornerShape(8.dp))
-                                .clickable { onUpdateBrush { it.copy(widthPx = size) } },
+                                .clickable {
+                                    onUpdateBrush { it.copy(widthPx = StrokeThickness.mmToPx(sizeMm)) }
+                                },
                             shape = RoundedCornerShape(8.dp),
                             color = if (isSelected) {
                                 MaterialTheme.colorScheme.primaryContainer
@@ -149,7 +153,7 @@ fun ToolOptionsPopover(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
-                                    text = "%.1f".format(size),
+                                    text = StrokeThickness.formatCompactMm(sizeMm),
                                     style = MaterialTheme.typography.labelMedium,
                                 )
                             }

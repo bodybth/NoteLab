@@ -298,14 +298,15 @@ class EditorViewModel(
         } else {
             ToolType.PEN
         }
+        val mmLabel = com.bodybth.notelab.core.model.StrokeThickness.formatMmWithUnit(currentBrush.widthMm)
         val draft = PenPreset(
             id = UUID.randomUUID().toString(),
-            name = "${tool.name.lowercase().replaceFirstChar(Char::uppercase)} ${(currentBrush.widthPx / 10f).formatShort()}",
+            name = "${tool.name.lowercase().replaceFirstChar(Char::uppercase)} $mmLabel",
             toolType = tool,
             colorArgb = currentBrush.colorArgb,
             widthPx = currentBrush.widthPx,
             opacity = currentBrush.opacity,
-            softness = currentBrush.softness,
+            softness = if (tool == ToolType.PENCIL && currentBrush.softness <= 0.01f) 0.65f else currentBrush.softness,
             adaptiveWidth = currentBrush.adaptiveWidth,
             orderIndex = _uiState.value.presets.size,
         )
@@ -444,8 +445,6 @@ class EditorViewModel(
         flushSnapshotNow()
         super.onCleared()
     }
-
-    private fun Float.formatShort(): String = "%.1f".format(this)
 
     class Factory(
         private val documentId: String,

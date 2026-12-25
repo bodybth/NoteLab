@@ -3,11 +3,13 @@ package com.bodybth.notelab.core.engine
 import android.graphics.Path
 
 /**
- * Handles screen-space minimum-distance decimation and Quadratic Bézier midpoint smoothing.
+ * Handles density-aware screen-space minimum-distance decimation and C1-continuous
+ * Quadratic Bézier midpoint smoothing from the very first point of the stroke.
+ *
  * All hot-path operations write directly into a caller-owned reusable [Path] with zero allocations.
  */
 class StrokeSmoother(
-    private val minDistanceScreenPx: Float = 1.5f,
+    private val minDistanceScreenPx: Float = 2.0f,
 ) {
     private var lastAcceptedScreenX: Float = 0f
     private var lastAcceptedScreenY: Float = 0f
@@ -19,7 +21,8 @@ class StrokeSmoother(
 
     /**
      * Decimates incoming screen samples before converting to world coordinates.
-     * Always accepts the first point; subsequent points must be at least [minDistanceScreenPx] away.
+     * Always accepts the first point; subsequent points must be at least [minDistanceScreenPx] away
+     * (typically ~1.5dp) so fast strokes retain curve fidelity while suppressing micro-jitter.
      */
     fun shouldAcceptScreenPoint(screenX: Float, screenY: Float): Boolean {
         if (!hasLastPoint) {
@@ -41,7 +44,19 @@ class StrokeSmoother(
 
     companion object {
         /**
-         * Builds a smooth Quadratic Bézier midpoint path into [outPath] without allocating objects.
+         * Recommended density-scaled decimation threshold (~1.5dp, clamped to [1.5px, 4.5px]).
+         */
+        fun recommendedMinDistancePx(density: Float): Float =
+            (1.5f * density).coerceIn(1.5f, 4.5f)
+
+        /**
+         * Builds a C1-continuous Quadratic Bézier midpoint path into [outPath] without allocating objects.
+         *
+         * Key improvement for fast strokes:
+         * - For `pointCount == 3`: draws a single smooth `quadTo(P1, P2)` from `P0` with zero flat prefix.
+         * - For `pointCount >= 4`: starts directly with `quadTo(P1, mid(P1, P2))` instead of a straight
+         *   `lineTo(mid(P0, P1))`, eliminating polygonal corners at the start of rapid curves while
+         *   preserving exact C1 tangent continuity at every midpoint join `mid(P_i, P_{i+1})`.
          */
         fun buildSmoothPath(points: FloatArray, pointCount: Int, outPath: Path) {
             outPath.rewind()
@@ -51,7 +66,7 @@ class StrokeSmoother(
             val y0 = points[1]
             if (pointCount == 1) {
                 outPath.moveTo(x0, y0)
-                // Tiny sub-pixel offset ensures Paint.Cap.ROUND draws a crisp dot.
+                // Tiny sub-pixel offset ensures Paint.Cap.ROUND renders a crisp dot.
                 outPath.lineTo(x0 + 0.01f, y0 + 0.01f)
                 return
             }
@@ -62,24 +77,31 @@ class StrokeSmoother(
                 return
             }
 
-            var prevX = x0
-            var prevY = y0
-            for (i in 1 until pointCount - 1) {
-                val currX = points[i * 2]
-                val currY = points[i * 2 + 1]
-                val midX = (prevX + currX) * 0.5f
-                val midY = (prevY + currY) * 0.5f
-                if (i == 1) {
-                    outPath.lineTo(midX, midY)
-                } else {
-                    outPath.quadTo(prevX, prevY, midX, midY)
-                }
-                prevX = currX
-                prevY = currY
+            if (pointCount == 3) {
+                outPath.quadTo(points[2], points[3], points[4], points[5])
+                return
             }
-            val lastX = points[(pointCount - 1) * 2]
-            val lastY = points[(pointCount - 1) * 2 + 1]
-            outPath.quadTo(prevX, prevY, lastX, lastY)
+
+            // Smooth Quadratic Bézier from P0 directly into mid(P1, P2), continuing C1-smoothly
+            // across all interior midpoints mid(P_i, P_{i+1}) and ending smoothly at P_{n-1}.
+            for (i in 1 until pointCount - 2) {
+                val ctrlX = points[i * 2]
+                val ctrlY = points[i * 2 + 1]
+                val nextX = points[(i + 1) * 2]
+                val nextY = points[(i + 1) * 2 + 1]
+                val midX = (ctrlX + nextX) * 0.5f
+                val midY = (ctrlY + nextY) * 0.5f
+                outPath.quadTo(ctrlX, ctrlY, midX, midY)
+            }
+
+            val secondLastIdx = (pointCount - 2) * 2
+            val lastIdx = (pointCount - 1) * 2
+            outPath.quadTo(
+                points[secondLastIdx],
+                points[secondLastIdx + 1],
+                points[lastIdx],
+                points[lastIdx + 1],
+            )
         }
     }
 }

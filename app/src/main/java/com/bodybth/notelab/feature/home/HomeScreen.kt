@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.AllInclusive
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -63,6 +64,7 @@ import java.util.Date
 fun HomeScreen(
     viewModel: HomeViewModel,
     onOpenDocument: (String) -> Unit,
+    onOpenSettings: () -> Unit,
 ) {
     val documents by viewModel.documents.collectAsStateWithLifecycle()
 
@@ -85,6 +87,14 @@ fun HomeScreen(
                             text = "Offline Infinite Canvas • Phase 1",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onOpenSettings) {
+                        Icon(
+                            imageVector = Icons.Filled.Settings,
+                            contentDescription = "Settings",
                         )
                     }
                 },

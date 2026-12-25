@@ -11,14 +11,15 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
@@ -28,6 +29,7 @@ import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DragIndicator
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.ScreenRotationAlt
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -57,15 +59,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.zIndex
 import com.bodybth.notelab.core.model.DockOrientation
 import com.bodybth.notelab.core.model.PenPreset
+import com.bodybth.notelab.core.model.StrokeThickness
 import com.bodybth.notelab.core.model.ToolType
 import kotlin.math.roundToInt
 
 /**
  * Independent, draggable Floating Pen Dock showing saved custom pen presets.
- * Supports Horizontal/Vertical orientation switching, quick tap-to-select, long-press to edit/reorder/delete,
- * and `+` to create a new preset.
+ *
+ * Interaction:
+ * - Tap inactive preset -> select it immediately.
+ * - Tap already-active preset OR long-press any preset -> open Preset Editor (edit/reorder/delete).
+ * - Uses [absoluteOffset] so dragging behaves consistently in both LTR and RTL locales.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -92,7 +100,8 @@ fun FloatingPenDock(
 
     Surface(
         modifier = modifier
-            .offset {
+            .zIndex(5f)
+            .absoluteOffset {
                 IntOffset(
                     x = offsetX.coerceIn(8f, maxX).roundToInt(),
                     y = offsetY.coerceIn(8f, maxY).roundToInt(),
@@ -101,7 +110,7 @@ fun FloatingPenDock(
         shape = RoundedCornerShape(24.dp),
         tonalElevation = 6.dp,
         shadowElevation = 8.dp,
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.95f),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
     ) {
         val dragModifier = Modifier.pointerInput(maxX, maxY) {
             detectDragGestures(
@@ -131,10 +140,13 @@ fun FloatingPenDock(
                     modifier = dragModifier.size(20.dp),
                 )
                 presets.forEach { preset ->
+                    val isSelected = preset.id == activePresetId
                     PresetCapsuleItem(
                         preset = preset,
-                        selected = preset.id == activePresetId,
-                        onClick = { onSelectPreset(preset) },
+                        selected = isSelected,
+                        onClick = {
+                            if (isSelected) onEditPreset(preset) else onSelectPreset(preset)
+                        },
                         onLongClick = { onEditPreset(preset) },
                     )
                 }
@@ -162,10 +174,13 @@ fun FloatingPenDock(
                     modifier = dragModifier.size(20.dp),
                 )
                 presets.forEach { preset ->
+                    val isSelected = preset.id == activePresetId
                     PresetCapsuleItem(
                         preset = preset,
-                        selected = preset.id == activePresetId,
-                        onClick = { onSelectPreset(preset) },
+                        selected = isSelected,
+                        onClick = {
+                            if (isSelected) onEditPreset(preset) else onSelectPreset(preset)
+                        },
                         onLongClick = { onEditPreset(preset) },
                     )
                 }
@@ -197,11 +212,7 @@ private fun PresetCapsuleItem(
         ToolType.HIGHLIGHTER -> Icons.Filled.BorderColor
         else -> Icons.Filled.Create
     }
-    val sizeLabel = if (preset.toolType == ToolType.HIGHLIGHTER) {
-        "HL"
-    } else {
-        "%.1f".format(preset.widthPx / 10f)
-    }
+    val sizeLabel = StrokeThickness.formatCompactMm(preset.widthMm)
 
     Column(
         modifier = Modifier
@@ -253,6 +264,10 @@ fun PresetEditorDialog(
     canDelete: Boolean,
     canMoveBackward: Boolean,
     canMoveForward: Boolean,
+    recentColors: List<Int>,
+    favoriteColors: List<Int>,
+    onToggleFavoriteColor: (Int) -> Unit,
+    onRecordRecentColor: (Int) -> Unit,
     onSave: (PenPreset) -> Unit,
     onDelete: (String) -> Unit,
     onMove: (String, Int) -> Unit,
@@ -261,10 +276,17 @@ fun PresetEditorDialog(
     var name by remember(preset.id) { mutableStateOf(preset.name) }
     var toolType by remember(preset.id) { mutableStateOf(preset.toolType) }
     var colorArgb by remember(preset.id) { mutableIntStateOf(preset.colorArgb) }
-    var widthPx by remember(preset.id) { mutableFloatStateOf(preset.widthPx) }
+    var widthMm by remember(preset.id) {
+        mutableFloatStateOf(StrokeThickness.clampMm(preset.toolType, preset.widthMm))
+    }
     var opacity by remember(preset.id) { mutableFloatStateOf(preset.opacity) }
-    var softness by remember(preset.id) { mutableFloatStateOf(preset.softness) }
+    var softness by remember(preset.id) {
+        mutableFloatStateOf(
+            if (preset.toolType == ToolType.PENCIL && preset.softness <= 0.01f) 0.65f else preset.softness,
+        )
+    }
     var adaptiveWidth by remember(preset.id) { mutableStateOf(preset.adaptiveWidth) }
+    var showFullColorPalette by remember { mutableStateOf(false) }
 
     val quickPresetColors = listOf(
         0xFF1A1C1E.toInt(),
@@ -273,7 +295,6 @@ fun PresetEditorDialog(
         0xFFC62828.toInt(),
         0xFF2E7D32.toInt(),
         0xFF6A1B9A.toInt(),
-        0xFFEF6C00.toInt(),
         0xFFFFEE58.toInt(),
     )
 
@@ -281,7 +302,10 @@ fun PresetEditorDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (isCreating) "Add Pen Preset" else "Edit Pen Preset") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -295,9 +319,20 @@ fun PresetEditorDialog(
                             selected = toolType == tool,
                             onClick = {
                                 toolType = tool
-                                if (tool == ToolType.HIGHLIGHTER && widthPx < 12f) {
-                                    widthPx = 22f
-                                    opacity = 0.42f
+                                widthMm = StrokeThickness.clampMm(tool, widthMm)
+                                when (tool) {
+                                    ToolType.HIGHLIGHTER -> {
+                                        if (widthMm < 1.5f) widthMm = 2.2f
+                                        if (opacity > 0.7f) opacity = 0.42f
+                                    }
+                                    ToolType.PENCIL -> {
+                                        if (softness <= 0.01f) softness = 0.65f
+                                        if (widthMm > 2.5f) widthMm = 0.6f
+                                    }
+                                    ToolType.PEN -> {
+                                        if (widthMm > 2.5f) widthMm = 0.35f
+                                    }
+                                    else -> Unit
                                 }
                             },
                             label = {
@@ -313,33 +348,60 @@ fun PresetEditorDialog(
                         )
                     }
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    quickPresetColors.forEach { c ->
-                        val selected = (c and 0x00FFFFFF) == (colorArgb and 0x00FFFFFF)
+
+                // Quick swatches + Full Color Palette launcher
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        quickPresetColors.forEach { c ->
+                            val selected = (c and 0x00FFFFFF) == (colorArgb and 0x00FFFFFF)
+                            Box(
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(c))
+                                    .border(
+                                        width = if (selected) 2.5.dp else 1.dp,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                        shape = CircleShape,
+                                    )
+                                    .clickable {
+                                        colorArgb = c
+                                        onRecordRecentColor(c)
+                                    },
+                            )
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = { showFullColorPalette = true },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
                         Box(
                             modifier = Modifier
-                                .size(26.dp)
+                                .size(18.dp)
                                 .clip(CircleShape)
-                                .background(Color(c))
-                                .border(
-                                    width = if (selected) 2.5.dp else 1.dp,
-                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
-                                    shape = CircleShape,
-                                )
-                                .clickable { colorArgb = c },
+                                .background(Color(colorArgb).copy(alpha = opacity.coerceIn(0.2f, 1f)))
+                                .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape),
                         )
+                        Spacer(Modifier.width(8.dp))
+                        Icon(Icons.Filled.Palette, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("More Colors / Palette")
                     }
                 }
-                val widthRange = if (toolType == ToolType.HIGHLIGHTER) 8f..56f else 1f..28f
+
+                val widthRangeMm = StrokeThickness.rangeMmFor(toolType)
+                val clampedWidthMm = StrokeThickness.clampMm(toolType, widthMm)
                 LabeledSlider(
                     label = "Thickness",
-                    valueText = "%.1f".format(widthPx),
-                    value = widthPx.coerceIn(widthRange.start, widthRange.endInclusive),
-                    range = widthRange,
-                    onValueChange = { widthPx = it },
+                    valueText = StrokeThickness.formatMmWithUnit(clampedWidthMm),
+                    value = clampedWidthMm,
+                    range = widthRangeMm,
+                    onValueChange = { widthMm = it },
                 )
                 LabeledSlider(
                     label = "Opacity",
@@ -397,14 +459,17 @@ fun PresetEditorDialog(
         confirmButton = {
             Button(
                 onClick = {
+                    val finalMm = StrokeThickness.clampMm(toolType, widthMm)
                     onSave(
                         preset.copy(
-                            name = name.ifBlank { "Preset" },
+                            name = name.ifBlank {
+                                "${toolType.name.lowercase().replaceFirstChar(Char::uppercase)} ${StrokeThickness.formatMmWithUnit(finalMm)}"
+                            },
                             toolType = toolType,
                             colorArgb = colorArgb,
-                            widthPx = widthPx,
+                            widthPx = StrokeThickness.mmToPx(finalMm),
                             opacity = opacity,
-                            softness = softness,
+                            softness = if (toolType == ToolType.PENCIL) softness else 0f,
                             adaptiveWidth = adaptiveWidth,
                         ),
                     )
@@ -433,6 +498,25 @@ fun PresetEditorDialog(
             }
         },
     )
+
+    if (showFullColorPalette) {
+        Dialog(onDismissRequest = { showFullColorPalette = false }) {
+            ColorPalettePopover(
+                currentColorArgb = colorArgb,
+                currentOpacity = opacity,
+                recentColors = recentColors,
+                favoriteColors = favoriteColors,
+                onSelectColor = { picked ->
+                    val opaque = picked or (0xFF shl 24)
+                    colorArgb = opaque
+                    onRecordRecentColor(opaque)
+                },
+                onOpacityChange = { op -> opacity = op },
+                onToggleFavorite = onToggleFavoriteColor,
+                onDismiss = { showFullColorPalette = false },
+            )
+        }
+    }
 }
 
 private fun isLightColor(argb: Int): Boolean {

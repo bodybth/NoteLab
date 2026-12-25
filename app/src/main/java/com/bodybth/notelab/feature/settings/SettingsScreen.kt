@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -54,6 +55,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.bodybth.notelab.core.engine.MemorySnapshot
 import com.bodybth.notelab.core.model.DockEdge
 import com.bodybth.notelab.core.model.DockOrientation
@@ -80,18 +82,24 @@ fun SettingsScreen(
     settings: UserSettings,
     memorySnapshot: MemorySnapshot,
     onUpdateSettings: ((UserSettings) -> UserSettings) -> Unit,
-    onRunStressTest: () -> Unit,
-    onClearTileCache: () -> Unit,
+    onRunStressTest: (() -> Unit)? = null,
+    onClearTileCache: (() -> Unit)? = null,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var activeSection by remember { mutableStateOf(SettingsSection.TOUCH_STYLUS) }
 
     Surface(
-        modifier = modifier.fillMaxSize(),
+        modifier = modifier
+            .fillMaxSize()
+            .zIndex(20f),
         color = MaterialTheme.colorScheme.surface,
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .safeDrawingPadding(),
+        ) {
             // Header
             Row(
                 modifier = Modifier
@@ -227,8 +235,8 @@ private fun SettingsDetailPane(
     settings: UserSettings,
     memorySnapshot: MemorySnapshot,
     onUpdateSettings: ((UserSettings) -> UserSettings) -> Unit,
-    onRunStressTest: () -> Unit,
-    onClearTileCache: () -> Unit,
+    onRunStressTest: (() -> Unit)?,
+    onClearTileCache: (() -> Unit)?,
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -413,7 +421,8 @@ private fun SettingsDetailPane(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Button(
-                        onClick = onRunStressTest,
+                        onClick = { onRunStressTest?.invoke() },
+                        enabled = onRunStressTest != null,
                         modifier = Modifier.weight(1f),
                     ) {
                         Icon(Icons.Filled.Whatshot, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -421,13 +430,21 @@ private fun SettingsDetailPane(
                         Text("Stress Test: 5,000 Strokes")
                     }
                     OutlinedButton(
-                        onClick = onClearTileCache,
+                        onClick = { onClearTileCache?.invoke() },
+                        enabled = onClearTileCache != null,
                         modifier = Modifier.weight(1f),
                     ) {
                         Icon(Icons.Filled.CleaningServices, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text("Clear Tile Cache")
                     }
+                }
+                if (onRunStressTest == null) {
+                    Text(
+                        text = "Open any canvas to run the 5,000-stroke stress test or clear active tiles.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }

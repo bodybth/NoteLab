@@ -25,9 +25,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -153,7 +155,11 @@ fun EditorScreen(
     }
 
     val canvasArea: @Composable (Modifier) -> Unit = { areaModifier ->
-        BoxWithConstraints(modifier = areaModifier) {
+        BoxWithConstraints(
+            modifier = areaModifier
+                .clipToBounds()
+                .zIndex(0f),
+        ) {
             val density = LocalDensity.current
             val containerWidthPx = with(density) { maxWidth.toPx() }
             val containerHeightPx = with(density) { maxHeight.toPx() }
@@ -233,7 +239,8 @@ fun EditorScreen(
                     onDismiss = viewModel::dismissPopovers,
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(top = 12.dp),
+                        .padding(top = 12.dp)
+                        .zIndex(8f),
                 )
             }
 
@@ -250,7 +257,8 @@ fun EditorScreen(
                     onDismiss = viewModel::dismissPopovers,
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(top = 12.dp),
+                        .padding(top = 12.dp)
+                        .zIndex(8f),
                 )
             }
 
@@ -260,7 +268,8 @@ fun EditorScreen(
                     snapshot = perfSnapshot,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(12.dp),
+                        .padding(12.dp)
+                        .zIndex(6f),
                 )
             }
         }
@@ -314,14 +323,15 @@ fun EditorScreen(
             Snackbar(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(16.dp),
+                    .padding(16.dp)
+                    .zIndex(25f),
             ) {
                 Text(msg)
             }
         }
     }
 
-    // Preset Editor Dialog (Add / Edit / Reorder / Delete)
+    // Preset Editor Dialog (Add / Edit / Reorder / Delete + Full Color Palette)
     uiState.editingPreset?.let { preset ->
         val idx = uiState.presets.indexOfFirst { it.id == preset.id }
         PresetEditorDialog(
@@ -330,6 +340,10 @@ fun EditorScreen(
             canDelete = uiState.presets.size > 1,
             canMoveBackward = idx > 0,
             canMoveForward = idx >= 0 && idx < uiState.presets.lastIndex,
+            recentColors = uiState.settings.recentColors,
+            favoriteColors = uiState.settings.favoriteColors,
+            onToggleFavoriteColor = viewModel::toggleFavoriteColor,
+            onRecordRecentColor = viewModel::recordRecentColor,
             onSave = viewModel::savePreset,
             onDelete = viewModel::deletePreset,
             onMove = viewModel::movePreset,

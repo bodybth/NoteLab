@@ -50,11 +50,15 @@ class NoteCanvasView @JvmOverloads constructor(
     private val spatialGrid = SpatialGrid(cellSize = 256f)
     private val undoRedo = UndoRedoManager(maxHistory = 150)
 
+    private val density = resources.displayMetrics.density
+
     private val viewport = ViewportState()
     private val activeStroke = ActiveStrokeState()
     private val eraserCursor = EraserCursorState()
     private val renderStats = RenderStats()
-    private val smoother = StrokeSmoother(minDistanceScreenPx = 1.5f)
+    private val smoother = StrokeSmoother(
+        minDistanceScreenPx = StrokeSmoother.recommendedMinDistancePx(density),
+    )
     private val eraseHitScratch = ArrayList<StrokeElement>(32)
     private val currentEraseRemoved = ArrayList<StrokeElement>(32)
 
@@ -65,8 +69,6 @@ class NoteCanvasView @JvmOverloads constructor(
     private var maxZoom: Float = 8.0f
     private var canvasBackgroundColor: Int = LIGHT_CANVAS_BG
     private var lastInputEventTimeMs: Long = 0L
-
-    private val density = resources.displayMetrics.density
 
     private val touchController = TouchInputController(
         object : TouchInputController.Callbacks {

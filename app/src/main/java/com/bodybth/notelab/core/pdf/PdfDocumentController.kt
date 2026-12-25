@@ -2,12 +2,15 @@ package com.bodybth.notelab.core.pdf
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import android.util.LruCache
+import com.bodybth.notelab.core.engine.PdfTileCache
 import com.bodybth.notelab.core.model.PageGeometry
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
@@ -17,16 +20,52 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
+ * Pure pixel-conversion & bitmap-copy helper for converting `ARGB_8888` PDF renders into
+ * `RGB_565` memory-saver tiles without ever passing an `RGB_565` bitmap to `PdfRenderer.Page.render`.
+ */
+object PdfBitmapConverter {
+    /**
+     * Copies an `ARGB_8888` [sourceArgb] bitmap into a target [dest] bitmap (e.g. `RGB_565`)
+     * using a caller-owned reusable [Canvas] to keep allocations at zero.
+     */
+    fun copyViaCanvas(sourceArgb: Bitmap, dest: Bitmap, reusableCanvas: Canvas) {
+        reusableCanvas.setBitmap(dest)
+        reusableCanvas.drawBitmap(sourceArgb, 0f, 0f, null)
+        reusableCanvas.setBitmap(null)
+    }
+
+    /**
+     * Pure-Kotlin ARGB_8888 -> RGB_565 packed pixel converter (JVM unit-testable).
+     * Composites alpha over opaque white background before packing into 5-6-5 bits.
+     */
+    fun convertArgbPixelsToRgb565(argbPixels: IntArray, outRgb565: ShortArray) {
+        val count = minOf(argbPixels.size, outRgb565.size)
+        for (i in 0 until count) {
+            val c = argbPixels[i]
+            val a = (c ushr 24) and 0xFF
+            var r = (c ushr 16) and 0xFF
+            var g = (c ushr 8) and 0xFF
+            var b = c and 0xFF
+            if (a < 255) {
+                val invA = 255 - a
+                r = (r * a + 255 * invA) / 255
+                g = (g * a + 255 * invA) / 255
+                b = (b * a + 255 * invA) / 255
+            }
+            val rgb565 = ((r and 0xF8) shl 8) or ((g and 0xFC) shl 3) or (b ushr 3)
+            outRgb565[i] = rgb565.toShort()
+        }
+    }
+}
+
+/**
  * Single-threaded wrapper around Android SDK [PdfRenderer].
  *
- * Architectural guarantees:
- * - Strictly serialized on a dedicated single-threaded dispatcher (`NoteLab-PdfRender`).
- * - Supports multi-source virtual pages (up to 3 simultaneously open [PdfRenderer] handles in an LRU
- *   so file descriptors never leak).
- * - Renders ONLY the requested clipped tile rect into a caller-supplied pooled [Bitmap] —
- *   NEVER allocates full high-res page bitmaps during viewing or zooming.
- * - Includes an aggressive low-res thumbnail cache (8 MB cap, RGB_565) for Document Overview grids
- *   spanning 150+ pages on 3GB tablets.
+ * CRITICAL ANDROID CONSTRAINT:
+ * - `PdfRenderer.Page.render()` strictly requires `Bitmap.Config.ARGB_8888`.
+ * - When `Memory Saver (RGB_565)` is enabled, this controller renders into ONE single reusable
+ *   `512×512` `ARGB_8888` scratch bitmap (~1 MB total) on the single-threaded render dispatcher,
+ *   then blits it into the pooled `RGB_565` cache tile via [Canvas.drawBitmap].
  */
 class PdfDocumentController(context: Context) {
     private val appContext = context.applicationContext
@@ -35,6 +74,10 @@ class PdfDocumentController(context: Context) {
         Thread(r, "NoteLab-PdfRender").apply { isDaemon = true }
     }
     val renderDispatcher = renderExecutor.asCoroutineDispatcher()
+
+    // Single reusable ARGB_8888 scratch bitmap + canvas accessed ONLY on renderDispatcher
+    private var scratchArgbTile: Bitmap? = null
+    private val scratchCopyCanvas = Canvas()
 
     private class OpenPdfHandle(
         val pfd: ParcelFileDescriptor,
@@ -58,7 +101,7 @@ class PdfDocumentController(context: Context) {
 
     private val missingSources = HashSet<String>()
 
-    // Tiny low-res thumbnail cache (8MB max) for Document Overview grids
+    // Tiny low-res thumbnail cache (8MB max, RGB_565) for Document Overview grids
     private val thumbnailCache = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
     }
@@ -91,8 +134,8 @@ class PdfDocumentController(context: Context) {
 
     /**
      * Renders ONLY the clipped world rect `[srcLeftPt..srcRightPt, srcTopPt..srcBottomPt]` of a PDF page
-     * (in rotated page-local world coordinates where `(0, 0)` is top-left of original PDF content)
-     * into [targetBitmap].
+     * into [targetBitmap]. Safely supports both `ARGB_8888` (direct render) and `RGB_565`
+     * (renders into the single reusable `512×512` `ARGB_8888` scratch bitmap, then copies into `RGB_565`).
      */
     suspend fun renderTile(
         sourceUriOrPath: String,
@@ -113,7 +156,13 @@ class PdfDocumentController(context: Context) {
         val scaleX = targetBitmap.width / srcWidth
         val scaleY = targetBitmap.height / srcHeight
 
-        targetBitmap.eraseColor(Color.WHITE)
+        val needsScratchConvert = targetBitmap.config != Bitmap.Config.ARGB_8888
+        val renderTarget = if (needsScratchConvert) {
+            obtainScratchArgbTile(targetBitmap.width, targetBitmap.height)
+        } else {
+            targetBitmap
+        }
+        renderTarget.eraseColor(Color.WHITE)
 
         try {
             handle.renderer.openPage(pdfPageIndex).use { page ->
@@ -125,20 +174,26 @@ class PdfDocumentController(context: Context) {
                 matrix.postScale(scaleX, scaleY)
 
                 page.render(
-                    targetBitmap,
+                    renderTarget,
                     null,
                     matrix,
                     PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY,
                 )
             }
+            if (needsScratchConvert) {
+                if (targetBitmap.isRecycled) return@withContext false
+                PdfBitmapConverter.copyViaCanvas(renderTarget, targetBitmap, scratchCopyCanvas)
+            }
             true
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to render PDF tile (page=$pdfPageIndex, config=${targetBitmap.config})", e)
             false
         }
     }
 
     /**
      * Renders or retrieves a low-res RGB_565 thumbnail for Document Overview grids.
+     * Renders via an `ARGB_8888` buffer first (required by PdfRenderer) and copies into compact `RGB_565`.
      */
     suspend fun getOrRenderThumbnail(
         sourceUriOrPath: String,
@@ -153,6 +208,7 @@ class PdfDocumentController(context: Context) {
         val handle = openHandleLocked(sourceUriOrPath) ?: return@withContext null
         if (pdfPageIndex !in 0 until handle.renderer.pageCount) return@withContext null
 
+        var tempArgb: Bitmap? = null
         try {
             handle.renderer.openPage(pdfPageIndex).use { page ->
                 val rawW = page.width.toFloat().coerceAtLeast(1f)
@@ -164,24 +220,30 @@ class PdfDocumentController(context: Context) {
                 val bmpW = (effW * scale).roundToInt().coerceIn(32, maxDimensionPx)
                 val bmpH = (effH * scale).roundToInt().coerceIn(32, maxDimensionPx)
 
-                val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.RGB_565)
-                bmp.eraseColor(Color.WHITE)
-
+                tempArgb = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888).apply {
+                    eraseColor(Color.WHITE)
+                }
                 val matrix = Matrix()
                 applyPageRotationMatrix(matrix, rawW, rawH, rot)
                 matrix.postScale(bmpW / effW, bmpH / effH)
 
-                page.render(bmp, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                thumbnailCache.put(key, bmp)
-                bmp
+                page.render(tempArgb!!, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+
+                val compactRgb565 = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.RGB_565)
+                PdfBitmapConverter.copyViaCanvas(tempArgb!!, compactRgb565, scratchCopyCanvas)
+                thumbnailCache.put(key, compactRgb565)
+                compactRgb565
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to render PDF thumbnail (page=$pdfPageIndex)", e)
             null
+        } finally {
+            tempArgb?.let { if (!it.isRecycled) it.recycle() }
         }
     }
 
     /**
-     * Renders a single full PDF page into a caller-owned [targetBitmap] (used ONLY for Image Export).
+     * Renders a single full PDF page into a caller-owned `ARGB_8888` [targetBitmap] (Image Export only).
      */
     suspend fun renderFullPageForExport(
         sourceUriOrPath: String,
@@ -212,7 +274,8 @@ class PdfDocumentController(context: Context) {
                 page.render(targetBitmap, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
             }
             true
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to render PDF page for image export (page=$pdfPageIndex)", e)
             false
         }
     }
@@ -233,7 +296,24 @@ class PdfDocumentController(context: Context) {
             }
             openRenderers.clear()
             thumbnailCache.evictAll()
+            scratchArgbTile?.let { if (!it.isRecycled) it.recycle() }
+            scratchArgbTile = null
         }
+    }
+
+    private fun obtainScratchArgbTile(width: Int, height: Int): Bitmap {
+        val existing = scratchArgbTile
+        if (existing != null && !existing.isRecycled && existing.width == width && existing.height == height) {
+            return existing
+        }
+        existing?.let { if (!it.isRecycled) it.recycle() }
+        val created = Bitmap.createBitmap(
+            width.coerceAtLeast(PdfTileCache.TILE_SIZE_PX),
+            height.coerceAtLeast(PdfTileCache.TILE_SIZE_PX),
+            Bitmap.Config.ARGB_8888,
+        )
+        scratchArgbTile = created
+        return created
     }
 
     private fun openHandleLocked(sourceUriOrPath: String): OpenPdfHandle? {
@@ -250,7 +330,8 @@ class PdfDocumentController(context: Context) {
                     null
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "Unable to open PDF descriptor for $sourceUriOrPath", e)
             null
         }
 
@@ -265,7 +346,8 @@ class PdfDocumentController(context: Context) {
             openRenderers[sourceUriOrPath] = handle
             synchronized(missingSources) { missingSources.remove(sourceUriOrPath) }
             handle
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "Unable to create PdfRenderer for $sourceUriOrPath", e)
             runCatching { pfd.close() }
             synchronized(missingSources) { missingSources.add(sourceUriOrPath) }
             null
@@ -273,12 +355,9 @@ class PdfDocumentController(context: Context) {
     }
 
     companion object {
+        private const val TAG = "PdfDocumentController"
         private const val MAX_OPEN_RENDERERS = 3
 
-        /**
-         * Maps raw unrotated PDF coordinates `[0..rawW, 0..rawH]` into clockwise-rotated coordinates
-         * anchored at `(0, 0)` with size `(effW, effH)`.
-         */
         fun applyPageRotationMatrix(
             matrix: Matrix,
             rawW: Float,

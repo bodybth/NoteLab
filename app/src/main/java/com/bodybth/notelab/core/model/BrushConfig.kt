@@ -190,6 +190,7 @@ data class UserSettings(
     val floatingDockNormX: Float = 0.04f,
     val floatingDockNormY: Float = 0.14f,
     val darkCanvasBackground: Boolean = false,
+    val freeMovementOfPaper: Boolean = false,
     val minZoom: Float = 0.25f,
     val maxZoom: Float = 8.0f,
     val showPerformanceOverlay: Boolean = false,

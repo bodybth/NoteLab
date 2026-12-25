@@ -1,5 +1,9 @@
 package com.bodybth.notelab.feature.home
 
+import android.content.Context
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,47 +26,58 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AllInclusive
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.bodybth.notelab.core.model.Document
 import com.bodybth.notelab.core.model.DocumentMode
+import com.bodybth.notelab.core.pdf.ExportResult
+import com.bodybth.notelab.feature.editor.ExportDialog
 import java.text.DateFormat
 import java.util.Date
 
 /**
  * Clean Phase 2 Home Screen supporting New Infinite Canvas, Import PDF, and recent documents
- * with clear Infinite Canvas vs PDF badges, page count, and last modified timestamp.
+ * with direct Export and Share actions in every card's overflow menu.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -72,15 +87,63 @@ fun HomeScreen(
     onRequestImportPdf: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
+    val context = LocalContext.current
     val documents by viewModel.documents.collectAsStateWithLifecycle()
+    val exportState by viewModel.exportState.collectAsStateWithLifecycle()
+    val snackbarHostState = remember { SnackbarHostState() }
 
     var showCreateDialog by remember { mutableStateOf(false) }
     var newDocTitle by remember { mutableStateOf("") }
     var renamingDoc by remember { mutableStateOf<Document?>(null) }
     var renameText by remember { mutableStateOf("") }
     var deletingDoc by remember { mutableStateOf<Document?>(null) }
+    var pendingSaveExport by remember { mutableStateOf<ExportResult?>(null) }
+
+    val savePdfLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/pdf"),
+    ) { destUri ->
+        val src = pendingSaveExport
+        pendingSaveExport = null
+        if (destUri != null && src != null) {
+            viewModel.saveExportedFileToUri(src.file, destUri)
+        }
+    }
+
+    val savePngLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("image/png"),
+    ) { destUri ->
+        val src = pendingSaveExport
+        pendingSaveExport = null
+        if (destUri != null && src != null) {
+            viewModel.saveExportedFileToUri(src.file, destUri)
+        }
+    }
+
+    val saveJpgLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("image/jpeg"),
+    ) { destUri ->
+        val src = pendingSaveExport
+        pendingSaveExport = null
+        if (destUri != null && src != null) {
+            viewModel.saveExportedFileToUri(src.file, destUri)
+        }
+    }
+
+    // Launch Android Share Sheet immediately once Quick Share PDF export finishes
+    LaunchedEffect(exportState.pendingShareResult) {
+        val ready = exportState.pendingShareResult ?: return@LaunchedEffect
+        viewModel.consumePendingShareResult()
+        launchShareSheet(context, ready)
+    }
+
+    LaunchedEffect(exportState.statusMessage) {
+        val msg = exportState.statusMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        viewModel.clearStatusMessage()
+    }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
@@ -176,6 +239,8 @@ fun HomeScreen(
                     DocumentCard(
                         document = doc,
                         onOpen = { onOpenDocument(doc.id) },
+                        onExport = { viewModel.openExportDialog(doc) },
+                        onShare = { viewModel.quickShareDocument(doc) },
                         onRename = {
                             renamingDoc = doc
                             renameText = doc.title
@@ -185,6 +250,56 @@ fun HomeScreen(
                 }
             }
         }
+    }
+
+    // Export Dialog directly from HomeScreen (no need to open the document first!)
+    exportState.exportDialogDoc?.let { exportDoc ->
+        val totalPages = exportState.exportDialogPages.size.coerceAtLeast(1)
+        val currentPageNum = (exportDoc.lastPageIndex + 1).coerceIn(1, totalPages)
+        ExportDialog(
+            isPdfDocument = true, // Allows Full PDF, Pages PDF (if multi-page), and Page Image from Home
+            currentPageNumber = currentPageNum,
+            totalPages = totalPages,
+            isExporting = exportState.isExporting,
+            progressText = exportState.exportProgressText,
+            exportResult = exportState.lastExportResult,
+            onExportFullPdf = viewModel::exportFullPdf,
+            onExportRangePdf = viewModel::exportRangePdf,
+            onExportCurrentImage = viewModel::exportFirstPageImage,
+            onSaveToStorage = { exported ->
+                pendingSaveExport = exported
+                when (exported.mimeType) {
+                    "application/pdf" -> savePdfLauncher.launch(exported.suggestedFileName)
+                    "image/png" -> savePngLauncher.launch(exported.suggestedFileName)
+                    else -> saveJpgLauncher.launch(exported.suggestedFileName)
+                }
+            },
+            onShareToPdfLab = { exported ->
+                launchShareSheet(context, exported)
+            },
+            onDismiss = viewModel::dismissExportDialog,
+        )
+    }
+
+    // Lightweight Quick Share Progress Dialog
+    if (exportState.isQuickSharing) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Sharing Document") },
+            text = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.5.dp)
+                    Text(
+                        text = exportState.quickShareProgressText ?: "Preparing PDF…",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            },
+            confirmButton = {},
+        )
     }
 
     if (showCreateDialog) {
@@ -286,6 +401,8 @@ fun HomeScreen(
 private fun DocumentCard(
     document: Document,
     onOpen: () -> Unit,
+    onExport: () -> Unit,
+    onShare: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -357,6 +474,23 @@ private fun DocumentCard(
                         onDismissRequest = { menuExpanded = false },
                     ) {
                         DropdownMenuItem(
+                            text = { Text("Export") },
+                            leadingIcon = { Icon(Icons.Filled.SaveAlt, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onExport()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Share") },
+                            leadingIcon = { Icon(Icons.Filled.IosShare, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onShare()
+                            },
+                        )
+                        HorizontalDivider()
+                        DropdownMenuItem(
                             text = { Text("Rename") },
                             leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
                             onClick = {
@@ -383,4 +517,19 @@ private fun DocumentCard(
             )
         }
     }
+}
+
+private fun launchShareSheet(context: Context, exported: ExportResult) {
+    val contentUri = FileProvider.getUriForFile(
+        context,
+        "${context.packageName}.fileprovider",
+        exported.file,
+    )
+    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+        type = exported.mimeType
+        putExtra(Intent.EXTRA_STREAM, contentUri)
+        putExtra(Intent.EXTRA_SUBJECT, exported.suggestedFileName)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    context.startActivity(Intent.createChooser(shareIntent, "Share / Open in PdfLab"))
 }

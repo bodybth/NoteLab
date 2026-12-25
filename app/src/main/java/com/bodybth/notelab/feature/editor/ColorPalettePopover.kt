@@ -114,6 +114,11 @@ fun ColorPalettePopover(
         hexInput = formatHex(opaqueCurrent)
     }
 
+    val selectAndClose: (Int) -> Unit = { argb ->
+        onSelectColor(argb)
+        onDismiss()
+    }
+
     Surface(
         modifier = modifier.width(340.dp),
         shape = RoundedCornerShape(18.dp),
@@ -173,10 +178,10 @@ fun ColorPalettePopover(
 
             if (selectedTab == 0) {
                 Text("Basics", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                SwatchRow(colors = BASIC_SWATCHES, selectedArgb = opaqueCurrent, onSelect = onSelectColor)
+                SwatchRow(colors = BASIC_SWATCHES, selectedArgb = opaqueCurrent, onSelect = selectAndClose)
 
                 SHADE_ROWS.forEach { (_, rowColors) ->
-                    SwatchRow(colors = rowColors, selectedArgb = opaqueCurrent, onSelect = onSelectColor)
+                    SwatchRow(colors = rowColors, selectedArgb = opaqueCurrent, onSelect = selectAndClose)
                 }
             } else {
                 // 2D Saturation / Value Picker Pad
@@ -266,20 +271,35 @@ fun ColorPalettePopover(
                     )
                 }
 
-                // Hex input
-                OutlinedTextField(
-                    value = hexInput,
-                    onValueChange = { text ->
-                        val cleaned = text.uppercase().take(7)
-                        hexInput = cleaned
-                        parseHexColor(cleaned)?.let { parsed ->
-                            onSelectColor(parsed)
-                        }
-                    },
-                    label = { Text("Hex (#RRGGBB)") },
-                    singleLine = true,
+                // Hex input + Apply button to confirm & auto-close
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                )
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = hexInput,
+                        onValueChange = { text ->
+                            val cleaned = text.uppercase().take(7)
+                            hexInput = cleaned
+                            parseHexColor(cleaned)?.let { parsed ->
+                                onSelectColor(parsed)
+                            }
+                        },
+                        label = { Text("Hex (#RRGGBB)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    androidx.compose.material3.Button(
+                        onClick = {
+                            val chosen = parseHexColor(hexInput)
+                                ?: AndroidColor.HSVToColor(floatArrayOf(hue, sat, value))
+                            selectAndClose(chosen)
+                        },
+                    ) {
+                        Text("Apply")
+                    }
+                }
             }
 
             LabeledSlider(
@@ -292,12 +312,12 @@ fun ColorPalettePopover(
 
             if (recentColors.isNotEmpty()) {
                 Text("Recent", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                SwatchRow(colors = recentColors.take(8), selectedArgb = opaqueCurrent, onSelect = onSelectColor)
+                SwatchRow(colors = recentColors.take(8), selectedArgb = opaqueCurrent, onSelect = selectAndClose)
             }
 
             if (favoriteColors.isNotEmpty()) {
                 Text("Favorites", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                SwatchRow(colors = favoriteColors.take(8), selectedArgb = opaqueCurrent, onSelect = onSelectColor)
+                SwatchRow(colors = favoriteColors.take(8), selectedArgb = opaqueCurrent, onSelect = selectAndClose)
             }
         }
     }

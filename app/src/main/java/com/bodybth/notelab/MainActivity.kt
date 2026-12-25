@@ -70,7 +70,10 @@ class MainActivity : ComponentActivity() {
                     val docId = activeDocumentId
                     if (docId == null) {
                         val homeViewModel: HomeViewModel = viewModel(
-                            factory = HomeViewModel.Factory(container.noteRepository),
+                            factory = HomeViewModel.Factory(
+                                noteRepository = container.noteRepository,
+                                pdfExportManager = container.pdfExportManager,
+                            ),
                         )
                         val settings by container.preferencesRepository.settingsFlow
                             .collectAsStateWithLifecycle(initialValue = UserSettings())

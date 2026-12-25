@@ -94,7 +94,21 @@ class PdfExportManager(
             try {
                 val layerUtility = LayerUtility(outDoc)
 
-                pages.forEachIndexed { idx, page ->
+                pages.forEachIndexed { idx, rawPage ->
+                    val strokes: List<StrokeElement> = if (includeAnnotations) {
+                        val snapshot = pageStorage.loadPage(rawPage.id)
+                        snapshot.elements.filterIsInstance<StrokeElement>()
+                    } else {
+                        emptyList()
+                    }
+
+                    // For Infinite Canvas pages (width/height == 0), fit a clean vector page around strokes
+                    val page = if (rawPage.isInfinite) {
+                        buildFittedInfiniteExportPage(rawPage, strokes)
+                    } else {
+                        rawPage
+                    }
+
                     val totalW = PageGeometry.totalWidth(page)
                     val totalH = PageGeometry.totalHeight(page)
                     val outPage = PDPage(PDRectangle(totalW, totalH))
@@ -102,7 +116,7 @@ class PdfExportManager(
 
                     val pdfSource = page.pdfSourcePath ?: document.pdfSourceUri
                     val srcPageIdx = page.pdfSourcePageIndex
-                    val importedForm = if (pdfSource != null && srcPageIdx != null) {
+                    val importedForm = if (!rawPage.isInfinite && pdfSource != null && srcPageIdx != null) {
                         val srcDoc = openedSources.getOrPut(pdfSource) {
                             openSourcePdDocument(pdfSource)
                         }
@@ -113,13 +127,6 @@ class PdfExportManager(
                         }
                     } else {
                         null
-                    }
-
-                    val strokes: List<StrokeElement> = if (includeAnnotations) {
-                        val snapshot = pageStorage.loadPage(page.id)
-                        snapshot.elements.filterIsInstance<StrokeElement>()
-                    } else {
-                        emptyList()
                     }
 
                     PDPageContentStream(
@@ -334,6 +341,40 @@ class PdfExportManager(
             .ifBlank { "NoteLab_Export" }
 
     companion object {
+        private fun buildFittedInfiniteExportPage(
+            rawPage: VirtualPage,
+            strokes: List<StrokeElement>,
+        ): VirtualPage {
+            if (strokes.isEmpty()) {
+                return rawPage.copy(width = 595f, height = 842f, isInfinite = false)
+            }
+            var minX = Float.POSITIVE_INFINITY
+            var minY = Float.POSITIVE_INFINITY
+            var maxX = Float.NEGATIVE_INFINITY
+            var maxY = Float.NEGATIVE_INFINITY
+            for (s in strokes) {
+                if (s.boundingBox.left < minX) minX = s.boundingBox.left
+                if (s.boundingBox.top < minY) minY = s.boundingBox.top
+                if (s.boundingBox.right > maxX) maxX = s.boundingBox.right
+                if (s.boundingBox.bottom > maxY) maxY = s.boundingBox.bottom
+            }
+            val pad = 48f
+            val contentW = (maxX - minX).coerceAtLeast(100f)
+            val contentH = (maxY - minY).coerceAtLeast(100f)
+            // Use margins to shift world origin so minX -> pad and minY -> pad cleanly
+            return rawPage.copy(
+                width = contentW + pad * 2f,
+                height = contentH + pad * 2f,
+                isInfinite = false,
+                margins = com.bodybth.notelab.core.model.PageMargins(
+                    left = -minX + pad,
+                    top = -minY + pad,
+                    right = 0f,
+                    bottom = 0f,
+                ),
+            )
+        }
+
         internal fun buildPdfFormPlacementMatrix(
             rawW: Float,
             rawH: Float,

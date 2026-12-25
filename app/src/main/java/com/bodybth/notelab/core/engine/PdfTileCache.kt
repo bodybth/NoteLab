@@ -35,6 +35,7 @@ class PdfTileCache(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var bitmapConfig: Bitmap.Config = Bitmap.Config.ARGB_8888
+    private var configGeneration: Int = 0
     private var bitmapPool = TypedBitmapPool(TILE_SIZE_PX, bitmapConfig, maxPoolSize = 10)
     private val inFlightKeys: MutableSet<String> =
         Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
@@ -78,6 +79,7 @@ class PdfTileCache(
             PdfRenderQuality.MEMORY_SAVER_RGB_565 -> Bitmap.Config.RGB_565
         }
         if (desired == bitmapConfig) return
+        configGeneration++
         bitmapConfig = desired
         lru.evictAll()
         bitmapPool.clear()
@@ -113,6 +115,7 @@ class PdfTileCache(
         if (!inFlightKeys.add(key)) return null
 
         val targetConfig = bitmapConfig
+        val launchGen = configGeneration
         scope.launch {
             try {
                 val bmp = bitmapPool.acquire(targetConfig)
@@ -126,7 +129,7 @@ class PdfTileCache(
                     srcBottomPt = srcBottomPt,
                     targetBitmap = bmp,
                 )
-                if (ok && targetConfig == bitmapConfig && !bmp.isRecycled) {
+                if (ok && launchGen == configGeneration && targetConfig == bitmapConfig && !bmp.isRecycled) {
                     lru.put(key, bmp)
                     onTileReady()
                 } else {

@@ -335,6 +335,13 @@ private fun SettingsDetailPane(
 
             SettingsSection.DOCUMENT -> {
                 SettingToggleRow(
+                    title = "Free movement of paper",
+                    subtitle = "When OFF (default), PDF pages fit tightly with straight vertical scrolling and zero sideways drift. Turn ON for free overscroll space around pages.",
+                    checked = settings.freeMovementOfPaper,
+                    onCheckedChange = { c -> onUpdateSettings { it.copy(freeMovementOfPaper = c) } },
+                )
+
+                SettingToggleRow(
                     title = "Dark Canvas Background",
                     subtitle = "Switch infinite canvas between light warm paper and dark charcoal.",
                     checked = settings.darkCanvasBackground,

@@ -228,7 +228,10 @@ fun ToolOptionsPopover(
                                     color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
                                     shape = CircleShape,
                                 )
-                                .clickable { onSelectQuickColor(argb) },
+                                .clickable {
+                                    onSelectQuickColor(argb)
+                                    onDismiss()
+                                },
                         )
                     }
                     Spacer(Modifier.weight(1f))

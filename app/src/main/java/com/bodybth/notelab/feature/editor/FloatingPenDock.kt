@@ -79,40 +79,54 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Pure helper computing automatic Horizontal / Vertical dock orientation based on proximity
- * to the 4 safe edges with hysteresis so the dock never jitters near screen corners.
+ * Pure helper computing automatic Horizontal / Vertical dock orientation from the **raw pointer
+ * position** `(pointerX, pointerY)` relative to the 4 safe container edges.
+ *
+ * - Pointer inside [edgeZonePx] (~64dp) of Top or Bottom safe edge -> HORIZONTAL.
+ * - Pointer inside [edgeZonePx] (~64dp) of Left or Right safe edge -> VERTICAL.
+ * - Uses [cornerHysteresisPx] (~20dp) near corners so orientation never flickers.
  */
 internal fun computeAutoDockOrientation(
-    centerX: Float,
-    centerY: Float,
+    pointerX: Float,
+    pointerY: Float,
     safeMinX: Float,
     safeMaxX: Float,
     safeMinY: Float,
     safeMaxY: Float,
     currentOrientation: DockOrientation,
-    hysteresisPx: Float,
+    edgeZonePx: Float,
+    cornerHysteresisPx: Float,
 ): DockOrientation {
-    val distTop = (centerY - safeMinY).coerceAtLeast(0f)
-    val distBottom = (safeMaxY - centerY).coerceAtLeast(0f)
-    val distLeft = (centerX - safeMinX).coerceAtLeast(0f)
-    val distRight = (safeMaxX - centerX).coerceAtLeast(0f)
+    val distTop = (pointerY - safeMinY).coerceAtLeast(0f)
+    val distBottom = (safeMaxY - pointerY).coerceAtLeast(0f)
+    val distLeft = (pointerX - safeMinX).coerceAtLeast(0f)
+    val distRight = (safeMaxX - pointerX).coerceAtLeast(0f)
 
-    val verticalEdgeMin = min(distTop, distBottom) // closest to Top/Bottom -> HORIZONTAL
-    val horizontalEdgeMin = min(distLeft, distRight) // closest to Left/Right -> VERTICAL
+    val topBottomMin = min(distTop, distBottom) // closest to Top/Bottom -> HORIZONTAL
+    val leftRightMin = min(distLeft, distRight) // closest to Left/Right -> VERTICAL
 
-    return when (currentOrientation) {
-        DockOrientation.HORIZONTAL -> {
-            if (horizontalEdgeMin + hysteresisPx < verticalEdgeMin) {
-                DockOrientation.VERTICAL
-            } else {
-                DockOrientation.HORIZONTAL
+    val inTopBottomEdge = topBottomMin <= edgeZonePx
+    val inLeftRightEdge = leftRightMin <= edgeZonePx
+
+    return when {
+        inTopBottomEdge && !inLeftRightEdge -> DockOrientation.HORIZONTAL
+        inLeftRightEdge && !inTopBottomEdge -> DockOrientation.VERTICAL
+        inTopBottomEdge && inLeftRightEdge -> {
+            // Corner overlap: apply hysteresis so it never flickers
+            when (currentOrientation) {
+                DockOrientation.HORIZONTAL ->
+                    if (leftRightMin + cornerHysteresisPx < topBottomMin) DockOrientation.VERTICAL else DockOrientation.HORIZONTAL
+                DockOrientation.VERTICAL ->
+                    if (topBottomMin + cornerHysteresisPx < leftRightMin) DockOrientation.HORIZONTAL else DockOrientation.VERTICAL
             }
         }
-        DockOrientation.VERTICAL -> {
-            if (verticalEdgeMin + hysteresisPx < horizontalEdgeMin) {
-                DockOrientation.HORIZONTAL
-            } else {
-                DockOrientation.VERTICAL
+        else -> {
+            // Mid-screen: keep nearest edge with hysteresis
+            when (currentOrientation) {
+                DockOrientation.HORIZONTAL ->
+                    if (leftRightMin + cornerHysteresisPx < topBottomMin) DockOrientation.VERTICAL else DockOrientation.HORIZONTAL
+                DockOrientation.VERTICAL ->
+                    if (topBottomMin + cornerHysteresisPx < leftRightMin) DockOrientation.HORIZONTAL else DockOrientation.VERTICAL
             }
         }
     }
@@ -121,11 +135,11 @@ internal fun computeAutoDockOrientation(
 /**
  * Independent, draggable Floating Pen Dock showing saved custom pen presets.
  *
- * Phase 1.2 Improvements:
- * - Smooth 1:1 continuous dragging at 60 FPS using root-space pointer coordinates (`localToRoot`)
- *   and GPU-only `graphicsLayer` translation — completely immune to offset feedback loops or jumping.
- * - Automatic Horizontal / Vertical orientation based on nearest safe screen edge with hysteresis,
- *   immediate re-clamping after orientation flip, and persisted normalized `(0..1)` position.
+ * Phase 2.1 Improvements:
+ * - Tracks the **raw pointer position** inside the container (`parentCoords.localPositionOf`)
+ *   so dragging a tall vertical dock into the top/bottom 64dp edge zone immediately flips it to
+ *   Horizontal, re-centers it under the finger, and clamps against horizontal bounds with zero gap.
+ * - Uses GPU-only `graphicsLayer` translation + stable `pointerInput(Unit)` for silky 60 FPS drag.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -148,8 +162,9 @@ fun FloatingPenDock(
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
-    val marginPx = with(density) { 10.dp.toPx() }
-    val hysteresisPx = with(density) { 36.dp.toPx() }
+    val marginPx = with(density) { 4.dp.toPx() }
+    val edgeZonePx = with(density) { 64.dp.toPx() }
+    val cornerHysteresisPx = with(density) { 20.dp.toPx() }
     val scope = rememberCoroutineScope()
 
     var dockSize by remember { mutableStateOf(IntSize.Zero) }
@@ -160,6 +175,17 @@ fun FloatingPenDock(
     val animX = remember { Animatable(marginPx) }
     val animY = remember { Animatable(marginPx) }
 
+    // Live drag tracking refs shared between pointerInput and onSizeChanged so orientation flips
+    // re-center cleanly right under the active finger with zero jump or dead zone.
+    val dragRef = remember {
+        object {
+            var grabOffsetX: Float = 0f
+            var grabOffsetY: Float = 0f
+            var lastPointerX: Float = 0f
+            var lastPointerY: Float = 0f
+        }
+    }
+
     val safeMinX = safeInsetLeftPx + marginPx
     val safeMinY = safeInsetTopPx + marginPx
     val safeMaxRight = (containerWidthPx - safeInsetRightPx - marginPx).coerceAtLeast(safeMinX + 48f)
@@ -168,7 +194,6 @@ fun FloatingPenDock(
     val maxTopLeftX = (safeMaxRight - dockSize.width.toFloat()).coerceAtLeast(safeMinX)
     val maxTopLeftY = (safeMaxBottom - dockSize.height.toFloat()).coerceAtLeast(safeMinY)
 
-    // Keep latest bounds & callbacks readable inside stable pointerInput(Unit)
     val latestBounds by rememberUpdatedState(
         Triple(
             Pair(safeMinX, maxTopLeftX),
@@ -176,7 +201,6 @@ fun FloatingPenDock(
             Pair(safeMaxRight, safeMaxBottom),
         ),
     )
-    val latestSize by rememberUpdatedState(dockSize)
     val latestCommit by rememberUpdatedState(onDockStateCommitted)
 
     // Sync initial persisted position once container & dock dimensions are known
@@ -191,7 +215,6 @@ fun FloatingPenDock(
                 animY.snapTo(targetY.coerceIn(safeMinY, maxTopLeftY))
                 initializedFromStore = true
             } else {
-                // Re-clamp cleanly whenever orientation flips or tablet rotates
                 val clampedX = animX.value.coerceIn(safeMinX, maxTopLeftX)
                 val clampedY = animY.value.coerceIn(safeMinY, maxTopLeftY)
                 if (clampedX != animX.value) animX.snapTo(clampedX)
@@ -201,6 +224,7 @@ fun FloatingPenDock(
     }
 
     var dockCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var handleCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
     Surface(
         modifier = modifier
@@ -213,14 +237,23 @@ fun FloatingPenDock(
             .onSizeChanged { newSize ->
                 val oldSize = dockSize
                 dockSize = newSize
-                // Preserve dock center when orientation flips so it pivots smoothly in place
                 if (oldSize != IntSize.Zero && oldSize != newSize && initializedFromStore) {
-                    val centerX = animX.value + oldSize.width * 0.5f
-                    val centerY = animY.value + oldSize.height * 0.5f
                     val newMaxX = (safeMaxRight - newSize.width).coerceAtLeast(safeMinX)
                     val newMaxY = (safeMaxBottom - newSize.height).coerceAtLeast(safeMinY)
-                    val targetX = (centerX - newSize.width * 0.5f).coerceIn(safeMinX, newMaxX)
-                    val targetY = (centerY - newSize.height * 0.5f).coerceIn(safeMinY, newMaxY)
+                    val targetX: Float
+                    val targetY: Float
+                    if (isDragging) {
+                        // Re-center the newly flipped dock right under the live finger coordinate
+                        targetX = (dragRef.lastPointerX - newSize.width * 0.5f).coerceIn(safeMinX, newMaxX)
+                        targetY = (dragRef.lastPointerY - newSize.height * 0.5f).coerceIn(safeMinY, newMaxY)
+                        dragRef.grabOffsetX = dragRef.lastPointerX - targetX
+                        dragRef.grabOffsetY = dragRef.lastPointerY - targetY
+                    } else {
+                        val centerX = animX.value + oldSize.width * 0.5f
+                        val centerY = animY.value + oldSize.height * 0.5f
+                        targetX = (centerX - newSize.width * 0.5f).coerceIn(safeMinX, newMaxX)
+                        targetY = (centerY - newSize.height * 0.5f).coerceIn(safeMinY, newMaxY)
+                    }
                     scope.launch {
                         animX.snapTo(targetX)
                         animY.snapTo(targetY)
@@ -232,91 +265,100 @@ fun FloatingPenDock(
         shadowElevation = 8.dp,
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
     ) {
-        val dragModifier = Modifier.pointerInput(Unit) {
-            var grabOffsetX = 0f
-            var grabOffsetY = 0f
-            detectDragGestures(
-                onDragStart = { localStart ->
-                    val coords = dockCoords ?: return@detectDragGestures
-                    val rootStart = coords.localToRoot(localStart)
-                    isDragging = true
-                    grabOffsetX = rootStart.x - animX.value
-                    grabOffsetY = rootStart.y - animY.value
-                },
-                onDragCancel = {
-                    isDragging = false
-                },
-                onDragEnd = {
-                    isDragging = false
+        val dragModifier = Modifier
+            .onGloballyPositioned { coords -> handleCoords = coords }
+            .pointerInput(Unit) {
+                detectDragGestures(
+                    onDragStart = { localStart ->
+                        val hCoords = handleCoords ?: dockCoords ?: return@detectDragGestures
+                        val parent = dockCoords?.parentLayoutCoordinates
+                        val ptrInContainer = if (parent != null) {
+                            parent.localPositionOf(hCoords, localStart)
+                        } else {
+                            hCoords.localToRoot(localStart)
+                        }
+                        isDragging = true
+                        dragRef.lastPointerX = ptrInContainer.x
+                        dragRef.lastPointerY = ptrInContainer.y
+                        dragRef.grabOffsetX = ptrInContainer.x - animX.value
+                        dragRef.grabOffsetY = ptrInContainer.y - animY.value
+                    },
+                    onDragCancel = {
+                        isDragging = false
+                    },
+                    onDragEnd = {
+                        isDragging = false
+                        val (xRange, yRange, maxEdges) = latestBounds
+                        val nextOrientation = computeAutoDockOrientation(
+                            pointerX = dragRef.lastPointerX,
+                            pointerY = dragRef.lastPointerY,
+                            safeMinX = xRange.first,
+                            safeMaxX = maxEdges.first,
+                            safeMinY = yRange.first,
+                            safeMaxY = maxEdges.second,
+                            currentOrientation = currentOrientation,
+                            edgeZonePx = edgeZonePx,
+                            cornerHysteresisPx = cornerHysteresisPx,
+                        )
+                        currentOrientation = nextOrientation
+                        val finalX = animX.value.coerceIn(xRange.first, xRange.second)
+                        val finalY = animY.value.coerceIn(yRange.first, yRange.second)
+                        scope.launch {
+                            launch {
+                                animX.animateTo(
+                                    finalX,
+                                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                                )
+                            }
+                            launch {
+                                animY.animateTo(
+                                    finalY,
+                                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                                )
+                            }
+                        }
+                        val spanX = (xRange.second - xRange.first).coerceAtLeast(1f)
+                        val spanY = (yRange.second - yRange.first).coerceAtLeast(1f)
+                        val normX = ((finalX - xRange.first) / spanX).coerceIn(0f, 1f)
+                        val normY = ((finalY - yRange.first) / spanY).coerceIn(0f, 1f)
+                        latestCommit(normX, normY, nextOrientation)
+                    },
+                ) { change, _ ->
+                    change.consume()
+                    val hCoords = handleCoords ?: dockCoords ?: return@detectDragGestures
+                    val parent = dockCoords?.parentLayoutCoordinates
+                    val ptrInContainer = if (parent != null) {
+                        parent.localPositionOf(hCoords, change.position)
+                    } else {
+                        hCoords.localToRoot(change.position)
+                    }
+                    dragRef.lastPointerX = ptrInContainer.x
+                    dragRef.lastPointerY = ptrInContainer.y
+
                     val (xRange, yRange, maxEdges) = latestBounds
-                    val sz = latestSize
-                    val finalX = animX.value.coerceIn(xRange.first, xRange.second)
-                    val finalY = animY.value.coerceIn(yRange.first, yRange.second)
-                    val centerX = finalX + sz.width * 0.5f
-                    val centerY = finalY + sz.height * 0.5f
-                    val nextOrientation = computeAutoDockOrientation(
-                        centerX = centerX,
-                        centerY = centerY,
+                    val autoOrient = computeAutoDockOrientation(
+                        pointerX = ptrInContainer.x,
+                        pointerY = ptrInContainer.y,
                         safeMinX = xRange.first,
                         safeMaxX = maxEdges.first,
                         safeMinY = yRange.first,
                         safeMaxY = maxEdges.second,
                         currentOrientation = currentOrientation,
-                        hysteresisPx = hysteresisPx * 0.5f,
+                        edgeZonePx = edgeZonePx,
+                        cornerHysteresisPx = cornerHysteresisPx,
                     )
-                    currentOrientation = nextOrientation
-                    scope.launch {
-                        launch {
-                            animX.animateTo(
-                                finalX,
-                                animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                            )
-                        }
-                        launch {
-                            animY.animateTo(
-                                finalY,
-                                animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                            )
+                    if (autoOrient != currentOrientation) {
+                        currentOrientation = autoOrient
+                    } else {
+                        val nextX = (ptrInContainer.x - dragRef.grabOffsetX).coerceIn(xRange.first, xRange.second)
+                        val nextY = (ptrInContainer.y - dragRef.grabOffsetY).coerceIn(yRange.first, yRange.second)
+                        scope.launch {
+                            animX.snapTo(nextX)
+                            animY.snapTo(nextY)
                         }
                     }
-                    val spanX = (xRange.second - xRange.first).coerceAtLeast(1f)
-                    val spanY = (yRange.second - yRange.first).coerceAtLeast(1f)
-                    val normX = ((finalX - xRange.first) / spanX).coerceIn(0f, 1f)
-                    val normY = ((finalY - yRange.first) / spanY).coerceIn(0f, 1f)
-                    latestCommit(normX, normY, nextOrientation)
-                },
-            ) { change, _ ->
-                change.consume()
-                val coords = dockCoords ?: return@detectDragGestures
-                val rootPos = coords.localToRoot(change.position)
-                val (xRange, yRange, maxEdges) = latestBounds
-                val sz = latestSize
-                val nextX = (rootPos.x - grabOffsetX).coerceIn(xRange.first, xRange.second)
-                val nextY = (rootPos.y - grabOffsetY).coerceIn(yRange.first, yRange.second)
-                scope.launch {
-                    animX.snapTo(nextX)
-                    animY.snapTo(nextY)
-                }
-                val centerX = nextX + sz.width * 0.5f
-                val centerY = nextY + sz.height * 0.5f
-                val autoOrient = computeAutoDockOrientation(
-                    centerX = centerX,
-                    centerY = centerY,
-                    safeMinX = xRange.first,
-                    safeMaxX = maxEdges.first,
-                    safeMinY = yRange.first,
-                    safeMaxY = maxEdges.second,
-                    currentOrientation = currentOrientation,
-                    hysteresisPx = hysteresisPx,
-                )
-                if (autoOrient != currentOrientation) {
-                    currentOrientation = autoOrient
-                    // Re-anchor grab offset after flip so finger stays centered on drag handle
-                    grabOffsetX = rootPos.x - animX.value
-                    grabOffsetY = rootPos.y - animY.value
                 }
             }
-        }
 
         if (currentOrientation == DockOrientation.HORIZONTAL) {
             Row(

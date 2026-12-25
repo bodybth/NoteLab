@@ -125,46 +125,49 @@ class PageGeometryAndOperationsTest {
 
     @Test
     fun autoDockOrientationPicksNearestEdgeWithHysteresis() {
-        // Near left edge -> flips from HORIZONTAL to VERTICAL
+        // Pointer inside left 64px edge zone -> flips from HORIZONTAL to VERTICAL
         assertEquals(
             DockOrientation.VERTICAL,
             computeAutoDockOrientation(
-                centerX = 40f,
-                centerY = 500f,
+                pointerX = 40f,
+                pointerY = 500f,
                 safeMinX = 0f,
                 safeMaxX = 1200f,
                 safeMinY = 0f,
                 safeMaxY = 1000f,
                 currentOrientation = DockOrientation.HORIZONTAL,
-                hysteresisPx = 40f,
+                edgeZonePx = 96f,
+                cornerHysteresisPx = 30f,
             ),
         )
-        // Near top edge -> flips from VERTICAL to HORIZONTAL
+        // Pointer inside bottom 64px edge zone -> flips from VERTICAL to HORIZONTAL immediately
         assertEquals(
             DockOrientation.HORIZONTAL,
             computeAutoDockOrientation(
-                centerX = 600f,
-                centerY = 50f,
+                pointerX = 600f,
+                pointerY = 960f,
                 safeMinX = 0f,
                 safeMaxX = 1200f,
                 safeMinY = 0f,
                 safeMaxY = 1000f,
                 currentOrientation = DockOrientation.VERTICAL,
-                hysteresisPx = 40f,
+                edgeZonePx = 96f,
+                cornerHysteresisPx = 30f,
             ),
         )
-        // On exact corner diagonal (within hysteresis band) -> holds current orientation without jitter
+        // On exact corner diagonal (within corner hysteresis band) -> holds current orientation without jitter
         assertEquals(
             DockOrientation.HORIZONTAL,
             computeAutoDockOrientation(
-                centerX = 100f,
-                centerY = 110f,
+                pointerX = 50f,
+                pointerY = 55f,
                 safeMinX = 0f,
                 safeMaxX = 1200f,
                 safeMinY = 0f,
                 safeMaxY = 1000f,
                 currentOrientation = DockOrientation.HORIZONTAL,
-                hysteresisPx = 40f,
+                edgeZonePx = 96f,
+                cornerHysteresisPx = 30f,
             ),
         )
     }

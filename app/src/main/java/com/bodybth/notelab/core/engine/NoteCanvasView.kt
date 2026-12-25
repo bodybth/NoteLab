@@ -84,6 +84,7 @@ class NoteCanvasView @JvmOverloads constructor(
     private var isMultiPageMode: Boolean = false
     private var primaryPdfSource: String? = null
     private var smartDarkMode: Boolean = false
+    private var freeMovementOfPaper: Boolean = false
 
     // Infinite Canvas (Phase 1 single-page fast path)
     private var infinitePageId: String = ""
@@ -303,9 +304,19 @@ class NoteCanvasView @JvmOverloads constructor(
 
             override fun onPanBy(deltaScreenX: Float, deltaScreenY: Float, eventTimeMs: Long) {
                 lastInputEventTimeMs = eventTimeMs
-                viewport.viewportX -= deltaScreenX / viewport.zoom
-                viewport.viewportY -= deltaScreenY / viewport.zoom
-                clampMultiPageViewportSoftly()
+                val (effDx, effDy) = if (isMultiPageMode) {
+                    ViewportClamper.dampPanDelta(
+                        deltaScreenX = deltaScreenX,
+                        deltaScreenY = deltaScreenY,
+                        freeMovementOfPaper = freeMovementOfPaper,
+                        isHorizontallyLocked = isMultiPageHorizontallyLocked(),
+                    )
+                } else {
+                    deltaScreenX to deltaScreenY
+                }
+                viewport.viewportX -= effDx / viewport.zoom
+                viewport.viewportY -= effDy / viewport.zoom
+                clampMultiPageViewport()
                 trackCurrentVisiblePage()
                 invalidate()
             }
@@ -319,8 +330,20 @@ class NoteCanvasView @JvmOverloads constructor(
                 eventTimeMs: Long,
             ) {
                 lastInputEventTimeMs = eventTimeMs
-                val prevFocusScreenX = focusScreenX - panDeltaX
-                val prevFocusScreenY = focusScreenY - panDeltaY
+                val isPureScroll = kotlin.math.abs(scaleFactor - 1f) < 0.004f
+                val (effPanDx, effPanDy) = if (isMultiPageMode && isPureScroll) {
+                    ViewportClamper.dampPanDelta(
+                        deltaScreenX = panDeltaX,
+                        deltaScreenY = panDeltaY,
+                        freeMovementOfPaper = freeMovementOfPaper,
+                        isHorizontallyLocked = isMultiPageHorizontallyLocked(),
+                    )
+                } else {
+                    panDeltaX to panDeltaY
+                }
+
+                val prevFocusScreenX = focusScreenX - effPanDx
+                val prevFocusScreenY = focusScreenY - effPanDy
                 val focusWorldX = viewport.screenToWorldX(prevFocusScreenX)
                 val focusWorldY = viewport.screenToWorldY(prevFocusScreenY)
 
@@ -328,7 +351,7 @@ class NoteCanvasView @JvmOverloads constructor(
                 viewport.zoom = newZoom
                 viewport.viewportX = focusWorldX - focusScreenX / newZoom
                 viewport.viewportY = focusWorldY - focusScreenY / newZoom
-                clampMultiPageViewportSoftly()
+                clampMultiPageViewport()
                 trackCurrentVisiblePage()
                 invalidate()
             }
@@ -336,10 +359,18 @@ class NoteCanvasView @JvmOverloads constructor(
             override fun onViewportFling(velocityScreenX: Float, velocityScreenY: Float) {
                 lastFlingX = 0
                 lastFlingY = 0
+                val flingVx = if (isMultiPageMode && !freeMovementOfPaper &&
+                    (isMultiPageHorizontallyLocked() ||
+                        kotlin.math.abs(velocityScreenY) > kotlin.math.abs(velocityScreenX) * 2.0f)
+                ) {
+                    0
+                } else {
+                    velocityScreenX.roundToInt()
+                }
                 scroller.fling(
                     0,
                     0,
-                    velocityScreenX.roundToInt(),
+                    flingVx,
                     velocityScreenY.roundToInt(),
                     -100_000,
                     100_000,
@@ -499,6 +530,7 @@ class NoteCanvasView @JvmOverloads constructor(
             viewHeightPx = height.toFloat(),
             minZoom = minZoom,
             maxZoom = maxZoom,
+            freeMovementOfPaper = freeMovementOfPaper,
             preserveZoom = if (preserveZoom) viewport.zoom else null,
         ) ?: return
 
@@ -556,6 +588,13 @@ class NoteCanvasView @JvmOverloads constructor(
         maxZoom = settings.maxZoom.coerceIn(2.0f, 16.0f)
         viewport.zoom = viewport.zoom.coerceIn(minZoom, maxZoom)
         pdfTileCache?.setRenderQuality(settings.pdfRenderQuality)
+
+        val freeChanged = freeMovementOfPaper != settings.freeMovementOfPaper
+        freeMovementOfPaper = settings.freeMovementOfPaper
+        if (freeChanged && isMultiPageMode) {
+            clampMultiPageViewport()
+            invalidate()
+        }
 
         val nextBg = if (settings.darkCanvasBackground) DARK_CANVAS_BG else LIGHT_CANVAS_BG
         if (nextBg != canvasBackgroundColor) {
@@ -730,8 +769,12 @@ class NoteCanvasView @JvmOverloads constructor(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (w > 0 && h > 0 && pendingJumpPageIndex != null) {
-            applyPendingJumpIfReady()
+        if (w > 0 && h > 0) {
+            if (pendingJumpPageIndex != null) {
+                applyPendingJumpIfReady()
+            } else if (isMultiPageMode) {
+                clampMultiPageViewport()
+            }
         }
     }
 
@@ -746,7 +789,7 @@ class NoteCanvasView @JvmOverloads constructor(
 
             viewport.viewportX -= dx / viewport.zoom
             viewport.viewportY -= dy / viewport.zoom
-            clampMultiPageViewportSoftly()
+            clampMultiPageViewport()
             trackCurrentVisiblePage()
             postInvalidateOnAnimation()
         } else if (lastFlingX != 0 || lastFlingY != 0) {
@@ -1024,21 +1067,25 @@ class NoteCanvasView @JvmOverloads constructor(
         invalidate()
     }
 
-    private fun clampMultiPageViewportSoftly() {
+    private fun isMultiPageHorizontallyLocked(): Boolean {
+        if (!isMultiPageMode || freeMovementOfPaper || width <= 0 || viewport.zoom <= 0f) return false
+        val visibleWorldW = width / viewport.zoom
+        return layoutEngine.totalDocumentBounds.width <= visibleWorldW + 0.5f
+    }
+
+    private fun clampMultiPageViewport() {
         if (!isMultiPageMode || layoutEngine.pageCount == 0 || width <= 0 || height <= 0) return
-        val bounds = layoutEngine.totalDocumentBounds
-        val marginWorldX = (width * 0.55f) / viewport.zoom
-        val marginWorldY = (height * 0.55f) / viewport.zoom
-        val minVpX = bounds.left - marginWorldX
-        val maxVpX = bounds.right - (width / viewport.zoom) + marginWorldX
-        val minVpY = bounds.top - marginWorldY
-        val maxVpY = bounds.bottom - (height / viewport.zoom) + marginWorldY
-        if (minVpX <= maxVpX) {
-            viewport.viewportX = viewport.viewportX.coerceIn(minVpX, maxVpX)
-        }
-        if (minVpY <= maxVpY) {
-            viewport.viewportY = viewport.viewportY.coerceIn(minVpY, maxVpY)
-        }
+        val (cx, cy) = ViewportClamper.clamp(
+            viewportX = viewport.viewportX,
+            viewportY = viewport.viewportY,
+            zoom = viewport.zoom,
+            viewWidthPx = width.toFloat(),
+            viewHeightPx = height.toFloat(),
+            documentBounds = layoutEngine.totalDocumentBounds,
+            freeMovementOfPaper = freeMovementOfPaper,
+        )
+        viewport.viewportX = cx
+        viewport.viewportY = cy
     }
 
     private fun trackCurrentVisiblePage() {

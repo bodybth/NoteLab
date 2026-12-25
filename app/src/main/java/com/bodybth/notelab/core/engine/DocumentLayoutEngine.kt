@@ -268,7 +268,9 @@ class DocumentLayoutEngine {
     }
 
     /**
-     * Computes a comfortable fit-width viewport `(viewportX, viewportY, zoom)` showing [pageIndex].
+     * Computes a clean viewport `(viewportX, viewportY, zoom)` showing [pageIndex].
+     * When [freeMovementOfPaper] is false in vertical/spread modes, fits the full page/spread width
+     * tightly to the viewport with zero horizontal void.
      */
     fun computeViewportForPage(
         pageIndex: Int,
@@ -276,15 +278,20 @@ class DocumentLayoutEngine {
         viewHeightPx: Float,
         minZoom: Float,
         maxZoom: Float,
+        freeMovementOfPaper: Boolean = false,
         preserveZoom: Float? = null,
     ): Triple<Float, Float, Float>? {
         val lp = laidOutPages.getOrNull(pageIndex) ?: return null
         if (viewWidthPx <= 0f || viewHeightPx <= 0f) return null
 
         val targetZoom = preserveZoom?.coerceIn(minZoom, maxZoom) ?: run {
-            val padPx = 32f
-            val fitW = (viewWidthPx - padPx) / lp.docBounds.width.coerceAtLeast(1f)
-            val fitH = (viewHeightPx - padPx) / lp.docBounds.height.coerceAtLeast(1f)
+            val padPx = if (freeMovementOfPaper) 32f else 0f
+            val fitWidthTarget = when (browsingMode) {
+                BrowsingMode.TWO_PAGE_SPREAD -> totalDocumentBounds.width.coerceAtLeast(lp.docBounds.width)
+                else -> lp.docBounds.width
+            }.coerceAtLeast(1f)
+            val fitW = (viewWidthPx - padPx).coerceAtLeast(1f) / fitWidthTarget
+            val fitH = (viewHeightPx - padPx).coerceAtLeast(1f) / lp.docBounds.height.coerceAtLeast(1f)
             val fit = if (browsingMode == BrowsingMode.HORIZONTAL_SINGLE) {
                 kotlin.math.min(fitW, fitH)
             } else {
@@ -293,10 +300,27 @@ class DocumentLayoutEngine {
             fit.coerceIn(minZoom, maxZoom)
         }
 
-        val pageCenterX = (lp.docBounds.left + lp.docBounds.right) * 0.5f
-        val viewportX = pageCenterX - (viewWidthPx * 0.5f) / targetZoom
-        val viewportY = lp.docBounds.top - (16f / targetZoom)
-        return Triple(viewportX, viewportY, targetZoom)
+        val pageCenterX = if (browsingMode == BrowsingMode.TWO_PAGE_SPREAD) {
+            (totalDocumentBounds.left + totalDocumentBounds.right) * 0.5f
+        } else {
+            (lp.docBounds.left + lp.docBounds.right) * 0.5f
+        }
+        val rawVpX = pageCenterX - (viewWidthPx * 0.5f) / targetZoom
+        val rawVpY = if (freeMovementOfPaper) {
+            lp.docBounds.top - (16f / targetZoom)
+        } else {
+            lp.docBounds.top
+        }
+        val (clampedX, clampedY) = ViewportClamper.clamp(
+            viewportX = rawVpX,
+            viewportY = rawVpY,
+            zoom = targetZoom,
+            viewWidthPx = viewWidthPx,
+            viewHeightPx = viewHeightPx,
+            documentBounds = totalDocumentBounds,
+            freeMovementOfPaper = freeMovementOfPaper,
+        )
+        return Triple(clampedX, clampedY, targetZoom)
     }
 
     companion object {
@@ -305,3 +329,89 @@ class DocumentLayoutEngine {
         const val SPREAD_INNER_GAP = 14f
     }
 }
+
+/**
+ * Pure-Kotlin PDF viewport clamping & straight-scroll helper (JVM unit-testable).
+ *
+ * - When [freeMovementOfPaper] is `false` (default):
+ *   - If `scaledDocWidth <= viewWidthPx`: locks horizontal translation strictly to exact center
+ *     so vertical scrolling never drifts sideways.
+ *   - If `scaledDocWidth > viewWidthPx` (zoomed in): clamps strictly to `[docLeft, docRight - visibleW]`
+ *     with zero empty gray void outside page bounds (still honoring explicit expanded margins).
+ *   - Vertically clamps strictly to `[docTop, docBottom - visibleH]` (or centered when shorter than viewport).
+ * - When [freeMovementOfPaper] is `true`: allows generous surrounding overscroll space.
+ */
+object ViewportClamper {
+    fun clamp(
+        viewportX: Float,
+        viewportY: Float,
+        zoom: Float,
+        viewWidthPx: Float,
+        viewHeightPx: Float,
+        documentBounds: WorldBounds,
+        freeMovementOfPaper: Boolean,
+    ): Pair<Float, Float> {
+        if (viewWidthPx <= 0f || viewHeightPx <= 0f || zoom <= 0f) {
+            return viewportX to viewportY
+        }
+        val visibleWorldW = viewWidthPx / zoom
+        val visibleWorldH = viewHeightPx / zoom
+        val docW = documentBounds.width
+        val docH = documentBounds.height
+
+        if (freeMovementOfPaper) {
+            val marginWorldX = visibleWorldW * 0.55f
+            val marginWorldY = visibleWorldH * 0.55f
+            val minVpX = documentBounds.left - marginWorldX
+            val maxVpX = documentBounds.right - visibleWorldW + marginWorldX
+            val minVpY = documentBounds.top - marginWorldY
+            val maxVpY = documentBounds.bottom - visibleWorldH + marginWorldY
+            val cx = if (minVpX <= maxVpX) viewportX.coerceIn(minVpX, maxVpX) else viewportX
+            val cy = if (minVpY <= maxVpY) viewportY.coerceIn(minVpY, maxVpY) else viewportY
+            return cx to cy
+        }
+
+        val clampedX = if (docW <= visibleWorldW + 0.5f) {
+            // Lock horizontally to exact center — zero sideways drift
+            val centerX = (documentBounds.left + documentBounds.right) * 0.5f
+            centerX - visibleWorldW * 0.5f
+        } else {
+            val minVpX = documentBounds.left
+            val maxVpX = documentBounds.right - visibleWorldW
+            viewportX.coerceIn(minVpX, maxVpX)
+        }
+
+        val clampedY = if (docH <= visibleWorldH + 0.5f) {
+            val centerY = (documentBounds.top + documentBounds.bottom) * 0.5f
+            centerY - visibleWorldH * 0.5f
+        } else {
+            val minVpY = documentBounds.top
+            val maxVpY = documentBounds.bottom - visibleWorldH
+            viewportY.coerceIn(minVpY, maxVpY)
+        }
+
+        return clampedX to clampedY
+    }
+
+    /**
+     * Applies subtle dominant-axis damping during mostly-vertical scroll gestures when
+     * [freeMovementOfPaper] is false, keeping zoomed-in vertical reading straight and steady.
+     */
+    fun dampPanDelta(
+        deltaScreenX: Float,
+        deltaScreenY: Float,
+        freeMovementOfPaper: Boolean,
+        isHorizontallyLocked: Boolean,
+    ): Pair<Float, Float> {
+        if (freeMovementOfPaper) return deltaScreenX to deltaScreenY
+        if (isHorizontallyLocked) return 0f to deltaScreenY
+        val absX = abs(deltaScreenX)
+        val absY = abs(deltaScreenY)
+        return if (absY > absX * 2.2f) {
+            if (absX < absY * 0.28f) 0f to deltaScreenY else (deltaScreenX * 0.25f) to deltaScreenY
+        } else {
+            deltaScreenX to deltaScreenY
+        }
+    }
+}
+

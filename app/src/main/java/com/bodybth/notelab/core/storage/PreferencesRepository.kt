@@ -57,6 +57,7 @@ class PreferencesRepository(context: Context) {
             prefs[KEY_FLOATING_DOCK_NORM_X] = next.floatingDockNormX.coerceIn(0f, 1f)
             prefs[KEY_FLOATING_DOCK_NORM_Y] = next.floatingDockNormY.coerceIn(0f, 1f)
             prefs[KEY_DARK_CANVAS_BG] = next.darkCanvasBackground
+            prefs[KEY_FREE_MOVEMENT_OF_PAPER] = next.freeMovementOfPaper
             prefs[KEY_MIN_ZOOM] = next.minZoom
             prefs[KEY_MAX_ZOOM] = next.maxZoom
             prefs[KEY_SHOW_PERF_OVERLAY] = next.showPerformanceOverlay
@@ -111,6 +112,7 @@ class PreferencesRepository(context: Context) {
             floatingDockNormX = (prefs[KEY_FLOATING_DOCK_NORM_X] ?: defaults.floatingDockNormX).coerceIn(0f, 1f),
             floatingDockNormY = (prefs[KEY_FLOATING_DOCK_NORM_Y] ?: defaults.floatingDockNormY).coerceIn(0f, 1f),
             darkCanvasBackground = prefs[KEY_DARK_CANVAS_BG] ?: defaults.darkCanvasBackground,
+            freeMovementOfPaper = prefs[KEY_FREE_MOVEMENT_OF_PAPER] ?: defaults.freeMovementOfPaper,
             minZoom = prefs[KEY_MIN_ZOOM] ?: defaults.minZoom,
             maxZoom = prefs[KEY_MAX_ZOOM] ?: defaults.maxZoom,
             showPerformanceOverlay = prefs[KEY_SHOW_PERF_OVERLAY] ?: defaults.showPerformanceOverlay,
@@ -213,6 +215,7 @@ class PreferencesRepository(context: Context) {
         private val KEY_FLOATING_DOCK_NORM_X = floatPreferencesKey("floating_dock_norm_x")
         private val KEY_FLOATING_DOCK_NORM_Y = floatPreferencesKey("floating_dock_norm_y")
         private val KEY_DARK_CANVAS_BG = booleanPreferencesKey("dark_canvas_bg")
+        private val KEY_FREE_MOVEMENT_OF_PAPER = booleanPreferencesKey("free_movement_of_paper")
         private val KEY_MIN_ZOOM = floatPreferencesKey("min_zoom")
         private val KEY_MAX_ZOOM = floatPreferencesKey("max_zoom")
         private val KEY_SHOW_PERF_OVERLAY = booleanPreferencesKey("show_perf_overlay")

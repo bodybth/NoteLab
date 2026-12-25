@@ -1,0 +1,288 @@
+package com.bodybth.notelab.core.storage
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.bodybth.notelab.core.model.BrushConfig
+import com.bodybth.notelab.core.model.DockEdge
+import com.bodybth.notelab.core.model.DockOrientation
+import com.bodybth.notelab.core.model.PenPreset
+import com.bodybth.notelab.core.model.ToolType
+import com.bodybth.notelab.core.model.UserSettings
+import com.bodybth.notelab.core.model.WristGuardEdge
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
+
+private val Context.noteLabDataStore: DataStore<Preferences> by preferencesDataStore(name = "notelab_prefs")
+
+class PreferencesRepository(context: Context) {
+    private val dataStore = context.applicationContext.noteLabDataStore
+
+    val settingsFlow: Flow<UserSettings> = dataStore.data.map { prefs ->
+        val defaults = UserSettings()
+        UserSettings(
+            antiPalmGraceMs = prefs[KEY_ANTI_PALM_GRACE_MS] ?: defaults.antiPalmGraceMs,
+            antiPalmDistanceDp = prefs[KEY_ANTI_PALM_DIST_DP] ?: defaults.antiPalmDistanceDp,
+            wristGuardEnabled = prefs[KEY_WRIST_GUARD_ENABLED] ?: defaults.wristGuardEnabled,
+            wristGuardEdge = prefs[KEY_WRIST_GUARD_EDGE]?.let { runCatching { WristGuardEdge.valueOf(it) }.getOrNull() }
+                ?: defaults.wristGuardEdge,
+            wristGuardSizeDp = prefs[KEY_WRIST_GUARD_SIZE_DP] ?: defaults.wristGuardSizeDp,
+            wristGuardOpacity = prefs[KEY_WRIST_GUARD_OPACITY] ?: defaults.wristGuardOpacity,
+            zoomLockBlocksPan = prefs[KEY_ZOOM_LOCK_BLOCKS_PAN] ?: defaults.zoomLockBlocksPan,
+            adaptiveStrokeWidthDefault = prefs[KEY_ADAPTIVE_WIDTH_DEFAULT] ?: defaults.adaptiveStrokeWidthDefault,
+            toolbarEdge = prefs[KEY_TOOLBAR_EDGE]?.let { runCatching { DockEdge.valueOf(it) }.getOrNull() }
+                ?: defaults.toolbarEdge,
+            showFloatingPenDock = prefs[KEY_SHOW_FLOATING_DOCK] ?: defaults.showFloatingPenDock,
+            floatingDockOrientation = prefs[KEY_FLOATING_DOCK_ORIENTATION]
+                ?.let { runCatching { DockOrientation.valueOf(it) }.getOrNull() }
+                ?: defaults.floatingDockOrientation,
+            floatingDockOffsetX = prefs[KEY_FLOATING_DOCK_X] ?: defaults.floatingDockOffsetX,
+            floatingDockOffsetY = prefs[KEY_FLOATING_DOCK_Y] ?: defaults.floatingDockOffsetY,
+            darkCanvasBackground = prefs[KEY_DARK_CANVAS_BG] ?: defaults.darkCanvasBackground,
+            minZoom = prefs[KEY_MIN_ZOOM] ?: defaults.minZoom,
+            maxZoom = prefs[KEY_MAX_ZOOM] ?: defaults.maxZoom,
+            showPerformanceOverlay = prefs[KEY_SHOW_PERF_OVERLAY] ?: defaults.showPerformanceOverlay,
+            penConfig = BrushConfig(
+                toolType = ToolType.PEN,
+                colorArgb = prefs[KEY_PEN_COLOR] ?: defaults.penConfig.colorArgb,
+                widthPx = prefs[KEY_PEN_WIDTH] ?: defaults.penConfig.widthPx,
+                opacity = prefs[KEY_PEN_OPACITY] ?: defaults.penConfig.opacity,
+                softness = 0f,
+                adaptiveWidth = prefs[KEY_PEN_ADAPTIVE] ?: defaults.penConfig.adaptiveWidth,
+            ),
+            pencilConfig = BrushConfig(
+                toolType = ToolType.PENCIL,
+                colorArgb = prefs[KEY_PENCIL_COLOR] ?: defaults.pencilConfig.colorArgb,
+                widthPx = prefs[KEY_PENCIL_WIDTH] ?: defaults.pencilConfig.widthPx,
+                opacity = prefs[KEY_PENCIL_OPACITY] ?: defaults.pencilConfig.opacity,
+                softness = prefs[KEY_PENCIL_SOFTNESS] ?: defaults.pencilConfig.softness,
+                adaptiveWidth = prefs[KEY_PENCIL_ADAPTIVE] ?: defaults.pencilConfig.adaptiveWidth,
+            ),
+            highlighterConfig = BrushConfig(
+                toolType = ToolType.HIGHLIGHTER,
+                colorArgb = prefs[KEY_HL_COLOR] ?: defaults.highlighterConfig.colorArgb,
+                widthPx = prefs[KEY_HL_WIDTH] ?: defaults.highlighterConfig.widthPx,
+                opacity = prefs[KEY_HL_OPACITY] ?: defaults.highlighterConfig.opacity,
+                softness = 0f,
+                adaptiveWidth = prefs[KEY_HL_ADAPTIVE] ?: defaults.highlighterConfig.adaptiveWidth,
+            ),
+            eraserRadiusPx = prefs[KEY_ERASER_RADIUS] ?: defaults.eraserRadiusPx,
+            recentColors = decodeColorList(prefs[KEY_RECENT_COLORS]) ?: defaults.recentColors,
+            favoriteColors = decodeColorList(prefs[KEY_FAVORITE_COLORS]) ?: defaults.favoriteColors,
+        )
+    }
+
+    val penPresetsFlow: Flow<List<PenPreset>> = dataStore.data.map { prefs ->
+        val raw = prefs[KEY_PEN_PRESETS]
+        if (raw.isNullOrBlank()) {
+            PenPreset.defaults()
+        } else {
+            decodePresets(raw).ifEmpty { PenPreset.defaults() }
+        }
+    }
+
+    suspend fun updateSettings(transform: (UserSettings) -> UserSettings) {
+        dataStore.edit { prefs ->
+            val current = extractSettings(prefs)
+            val next = transform(current)
+            prefs[KEY_ANTI_PALM_GRACE_MS] = next.antiPalmGraceMs
+            prefs[KEY_ANTI_PALM_DIST_DP] = next.antiPalmDistanceDp
+            prefs[KEY_WRIST_GUARD_ENABLED] = next.wristGuardEnabled
+            prefs[KEY_WRIST_GUARD_EDGE] = next.wristGuardEdge.name
+            prefs[KEY_WRIST_GUARD_SIZE_DP] = next.wristGuardSizeDp
+            prefs[KEY_WRIST_GUARD_OPACITY] = next.wristGuardOpacity
+            prefs[KEY_ZOOM_LOCK_BLOCKS_PAN] = next.zoomLockBlocksPan
+            prefs[KEY_ADAPTIVE_WIDTH_DEFAULT] = next.adaptiveStrokeWidthDefault
+            prefs[KEY_TOOLBAR_EDGE] = next.toolbarEdge.name
+            prefs[KEY_SHOW_FLOATING_DOCK] = next.showFloatingPenDock
+            prefs[KEY_FLOATING_DOCK_ORIENTATION] = next.floatingDockOrientation.name
+            prefs[KEY_FLOATING_DOCK_X] = next.floatingDockOffsetX
+            prefs[KEY_FLOATING_DOCK_Y] = next.floatingDockOffsetY
+            prefs[KEY_DARK_CANVAS_BG] = next.darkCanvasBackground
+            prefs[KEY_MIN_ZOOM] = next.minZoom
+            prefs[KEY_MAX_ZOOM] = next.maxZoom
+            prefs[KEY_SHOW_PERF_OVERLAY] = next.showPerformanceOverlay
+
+            prefs[KEY_PEN_COLOR] = next.penConfig.colorArgb
+            prefs[KEY_PEN_WIDTH] = next.penConfig.widthPx
+            prefs[KEY_PEN_OPACITY] = next.penConfig.opacity
+            prefs[KEY_PEN_ADAPTIVE] = next.penConfig.adaptiveWidth
+
+            prefs[KEY_PENCIL_COLOR] = next.pencilConfig.colorArgb
+            prefs[KEY_PENCIL_WIDTH] = next.pencilConfig.widthPx
+            prefs[KEY_PENCIL_OPACITY] = next.pencilConfig.opacity
+            prefs[KEY_PENCIL_SOFTNESS] = next.pencilConfig.softness
+            prefs[KEY_PENCIL_ADAPTIVE] = next.pencilConfig.adaptiveWidth
+
+            prefs[KEY_HL_COLOR] = next.highlighterConfig.colorArgb
+            prefs[KEY_HL_WIDTH] = next.highlighterConfig.widthPx
+            prefs[KEY_HL_OPACITY] = next.highlighterConfig.opacity
+            prefs[KEY_HL_ADAPTIVE] = next.highlighterConfig.adaptiveWidth
+
+            prefs[KEY_ERASER_RADIUS] = next.eraserRadiusPx
+            prefs[KEY_RECENT_COLORS] = encodeColorList(next.recentColors)
+            prefs[KEY_FAVORITE_COLORS] = encodeColorList(next.favoriteColors)
+        }
+    }
+
+    suspend fun savePresets(presets: List<PenPreset>) {
+        dataStore.edit { prefs ->
+            prefs[KEY_PEN_PRESETS] = encodePresets(presets)
+        }
+    }
+
+    private fun extractSettings(prefs: Preferences): UserSettings {
+        val defaults = UserSettings()
+        return UserSettings(
+            antiPalmGraceMs = prefs[KEY_ANTI_PALM_GRACE_MS] ?: defaults.antiPalmGraceMs,
+            antiPalmDistanceDp = prefs[KEY_ANTI_PALM_DIST_DP] ?: defaults.antiPalmDistanceDp,
+            wristGuardEnabled = prefs[KEY_WRIST_GUARD_ENABLED] ?: defaults.wristGuardEnabled,
+            wristGuardEdge = prefs[KEY_WRIST_GUARD_EDGE]?.let { runCatching { WristGuardEdge.valueOf(it) }.getOrNull() }
+                ?: defaults.wristGuardEdge,
+            wristGuardSizeDp = prefs[KEY_WRIST_GUARD_SIZE_DP] ?: defaults.wristGuardSizeDp,
+            wristGuardOpacity = prefs[KEY_WRIST_GUARD_OPACITY] ?: defaults.wristGuardOpacity,
+            zoomLockBlocksPan = prefs[KEY_ZOOM_LOCK_BLOCKS_PAN] ?: defaults.zoomLockBlocksPan,
+            adaptiveStrokeWidthDefault = prefs[KEY_ADAPTIVE_WIDTH_DEFAULT] ?: defaults.adaptiveStrokeWidthDefault,
+            toolbarEdge = prefs[KEY_TOOLBAR_EDGE]?.let { runCatching { DockEdge.valueOf(it) }.getOrNull() }
+                ?: defaults.toolbarEdge,
+            showFloatingPenDock = prefs[KEY_SHOW_FLOATING_DOCK] ?: defaults.showFloatingPenDock,
+            floatingDockOrientation = prefs[KEY_FLOATING_DOCK_ORIENTATION]
+                ?.let { runCatching { DockOrientation.valueOf(it) }.getOrNull() }
+                ?: defaults.floatingDockOrientation,
+            floatingDockOffsetX = prefs[KEY_FLOATING_DOCK_X] ?: defaults.floatingDockOffsetX,
+            floatingDockOffsetY = prefs[KEY_FLOATING_DOCK_Y] ?: defaults.floatingDockOffsetY,
+            darkCanvasBackground = prefs[KEY_DARK_CANVAS_BG] ?: defaults.darkCanvasBackground,
+            minZoom = prefs[KEY_MIN_ZOOM] ?: defaults.minZoom,
+            maxZoom = prefs[KEY_MAX_ZOOM] ?: defaults.maxZoom,
+            showPerformanceOverlay = prefs[KEY_SHOW_PERF_OVERLAY] ?: defaults.showPerformanceOverlay,
+            penConfig = BrushConfig(
+                toolType = ToolType.PEN,
+                colorArgb = prefs[KEY_PEN_COLOR] ?: defaults.penConfig.colorArgb,
+                widthPx = prefs[KEY_PEN_WIDTH] ?: defaults.penConfig.widthPx,
+                opacity = prefs[KEY_PEN_OPACITY] ?: defaults.penConfig.opacity,
+                softness = 0f,
+                adaptiveWidth = prefs[KEY_PEN_ADAPTIVE] ?: defaults.penConfig.adaptiveWidth,
+            ),
+            pencilConfig = BrushConfig(
+                toolType = ToolType.PENCIL,
+                colorArgb = prefs[KEY_PENCIL_COLOR] ?: defaults.pencilConfig.colorArgb,
+                widthPx = prefs[KEY_PENCIL_WIDTH] ?: defaults.pencilConfig.widthPx,
+                opacity = prefs[KEY_PENCIL_OPACITY] ?: defaults.pencilConfig.opacity,
+                softness = prefs[KEY_PENCIL_SOFTNESS] ?: defaults.pencilConfig.softness,
+                adaptiveWidth = prefs[KEY_PENCIL_ADAPTIVE] ?: defaults.pencilConfig.adaptiveWidth,
+            ),
+            highlighterConfig = BrushConfig(
+                toolType = ToolType.HIGHLIGHTER,
+                colorArgb = prefs[KEY_HL_COLOR] ?: defaults.highlighterConfig.colorArgb,
+                widthPx = prefs[KEY_HL_WIDTH] ?: defaults.highlighterConfig.widthPx,
+                opacity = prefs[KEY_HL_OPACITY] ?: defaults.highlighterConfig.opacity,
+                softness = 0f,
+                adaptiveWidth = prefs[KEY_HL_ADAPTIVE] ?: defaults.highlighterConfig.adaptiveWidth,
+            ),
+            eraserRadiusPx = prefs[KEY_ERASER_RADIUS] ?: defaults.eraserRadiusPx,
+            recentColors = decodeColorList(prefs[KEY_RECENT_COLORS]) ?: defaults.recentColors,
+            favoriteColors = decodeColorList(prefs[KEY_FAVORITE_COLORS]) ?: defaults.favoriteColors,
+        )
+    }
+
+    private fun encodeColorList(colors: List<Int>): String =
+        colors.joinToString(",") { it.toString() }
+
+    private fun decodeColorList(raw: String?): List<Int>? {
+        if (raw == null) return null
+        if (raw.isBlank()) return emptyList()
+        return raw.split(",").mapNotNull { it.toIntOrNull() }
+    }
+
+    private fun encodePresets(presets: List<PenPreset>): String {
+        val array = JSONArray()
+        presets.forEachIndexed { index, preset ->
+            val obj = JSONObject()
+            obj.put("id", preset.id)
+            obj.put("name", preset.name)
+            obj.put("toolType", preset.toolType.id.toInt())
+            obj.put("colorArgb", preset.colorArgb)
+            obj.put("widthPx", preset.widthPx.toDouble())
+            obj.put("opacity", preset.opacity.toDouble())
+            obj.put("softness", preset.softness.toDouble())
+            obj.put("adaptiveWidth", preset.adaptiveWidth)
+            obj.put("orderIndex", index)
+            array.put(obj)
+        }
+        return array.toString()
+    }
+
+    private fun decodePresets(raw: String): List<PenPreset> {
+        return runCatching {
+            val array = JSONArray(raw)
+            buildList(array.length()) {
+                for (i in 0 until array.length()) {
+                    val obj = array.getJSONObject(i)
+                    add(
+                        PenPreset(
+                            id = obj.getString("id"),
+                            name = obj.getString("name"),
+                            toolType = ToolType.fromId(obj.getInt("toolType").toByte()),
+                            colorArgb = obj.getInt("colorArgb"),
+                            widthPx = obj.getDouble("widthPx").toFloat(),
+                            opacity = obj.getDouble("opacity").toFloat(),
+                            softness = obj.optDouble("softness", 0.55).toFloat(),
+                            adaptiveWidth = obj.optBoolean("adaptiveWidth", false),
+                            orderIndex = obj.optInt("orderIndex", i),
+                        ),
+                    )
+                }
+            }.sortedBy { it.orderIndex }
+        }.getOrElse { emptyList() }
+    }
+
+    companion object {
+        private val KEY_ANTI_PALM_GRACE_MS = longPreferencesKey("anti_palm_grace_ms")
+        private val KEY_ANTI_PALM_DIST_DP = floatPreferencesKey("anti_palm_dist_dp")
+        private val KEY_WRIST_GUARD_ENABLED = booleanPreferencesKey("wrist_guard_enabled")
+        private val KEY_WRIST_GUARD_EDGE = stringPreferencesKey("wrist_guard_edge")
+        private val KEY_WRIST_GUARD_SIZE_DP = floatPreferencesKey("wrist_guard_size_dp")
+        private val KEY_WRIST_GUARD_OPACITY = floatPreferencesKey("wrist_guard_opacity")
+        private val KEY_ZOOM_LOCK_BLOCKS_PAN = booleanPreferencesKey("zoom_lock_blocks_pan")
+        private val KEY_ADAPTIVE_WIDTH_DEFAULT = booleanPreferencesKey("adaptive_width_default")
+        private val KEY_TOOLBAR_EDGE = stringPreferencesKey("toolbar_edge")
+        private val KEY_SHOW_FLOATING_DOCK = booleanPreferencesKey("show_floating_dock")
+        private val KEY_FLOATING_DOCK_ORIENTATION = stringPreferencesKey("floating_dock_orientation")
+        private val KEY_FLOATING_DOCK_X = floatPreferencesKey("floating_dock_x")
+        private val KEY_FLOATING_DOCK_Y = floatPreferencesKey("floating_dock_y")
+        private val KEY_DARK_CANVAS_BG = booleanPreferencesKey("dark_canvas_bg")
+        private val KEY_MIN_ZOOM = floatPreferencesKey("min_zoom")
+        private val KEY_MAX_ZOOM = floatPreferencesKey("max_zoom")
+        private val KEY_SHOW_PERF_OVERLAY = booleanPreferencesKey("show_perf_overlay")
+
+        private val KEY_PEN_COLOR = intPreferencesKey("pen_color")
+        private val KEY_PEN_WIDTH = floatPreferencesKey("pen_width")
+        private val KEY_PEN_OPACITY = floatPreferencesKey("pen_opacity")
+        private val KEY_PEN_ADAPTIVE = booleanPreferencesKey("pen_adaptive")
+
+        private val KEY_PENCIL_COLOR = intPreferencesKey("pencil_color")
+        private val KEY_PENCIL_WIDTH = floatPreferencesKey("pencil_width")
+        private val KEY_PENCIL_OPACITY = floatPreferencesKey("pencil_opacity")
+        private val KEY_PENCIL_SOFTNESS = floatPreferencesKey("pencil_softness")
+        private val KEY_PENCIL_ADAPTIVE = booleanPreferencesKey("pencil_adaptive")
+
+        private val KEY_HL_COLOR = intPreferencesKey("hl_color")
+        private val KEY_HL_WIDTH = floatPreferencesKey("hl_width")
+        private val KEY_HL_OPACITY = floatPreferencesKey("hl_opacity")
+        private val KEY_HL_ADAPTIVE = booleanPreferencesKey("hl_adaptive")
+
+        private val KEY_ERASER_RADIUS = floatPreferencesKey("eraser_radius")
+        private val KEY_RECENT_COLORS = stringPreferencesKey("recent_colors")
+        private val KEY_FAVORITE_COLORS = stringPreferencesKey("favorite_colors")
+        private val KEY_PEN_PRESETS = stringPreferencesKey("pen_presets")
+    }
+}

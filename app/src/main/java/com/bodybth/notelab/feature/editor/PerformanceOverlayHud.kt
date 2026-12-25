@@ -1,0 +1,79 @@
+package com.bodybth.notelab.feature.editor
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.bodybth.notelab.core.engine.PerformanceSnapshot
+
+/**
+ * Lightweight, toggleable real-time Performance Measurement HUD (off by default).
+ */
+@Composable
+fun PerformanceOverlayHud(
+    snapshot: PerformanceSnapshot,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = Color(0xCC0D1117),
+        shadowElevation = 4.dp,
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = "NoteLab Perf HUD",
+                color = Color(0xFF58A6FF),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+            )
+            PerfLine("Input→Draw", "%.1f ms".format(snapshot.inputToDrawLatencyMs))
+            PerfLine(
+                "Frame p50/p95",
+                "%.1f / %.1f ms (jank %.1f%%)".format(
+                    snapshot.frameP50Ms,
+                    snapshot.frameP95Ms,
+                    snapshot.jankPercent,
+                ),
+            )
+            PerfLine(
+                "Strokes",
+                "${snapshot.visibleStrokes} vis / ${snapshot.totalStrokes} total",
+            )
+            PerfLine(
+                "Heap RAM",
+                "%.1f / %.0f MB".format(snapshot.heapUsedMb, snapshot.heapMaxMb),
+            )
+            PerfLine(
+                "TileCache",
+                "%.1f / %.0f MB (pool ${snapshot.pooledBitmapCount})".format(
+                    snapshot.tileCacheUsedMb,
+                    snapshot.tileCacheBudgetMb,
+                ),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PerfLine(label: String, value: String) {
+    Text(
+        text = "$label: $value",
+        color = Color(0xFFE6EDF3),
+        fontSize = 10.5.sp,
+        fontFamily = FontFamily.Monospace,
+    )
+}

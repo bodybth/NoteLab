@@ -23,7 +23,9 @@ import androidx.compose.material.icons.filled.AllInclusive
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -32,6 +34,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -53,17 +56,20 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.bodybth.notelab.core.model.Document
+import com.bodybth.notelab.core.model.DocumentMode
 import java.text.DateFormat
 import java.util.Date
 
 /**
- * Minimal Phase 1 document switcher for creating, opening, renaming, and deleting Infinite Canvases.
+ * Clean Phase 2 Home Screen supporting New Infinite Canvas, Import PDF, and recent documents
+ * with clear Infinite Canvas vs PDF badges, page count, and last modified timestamp.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
     viewModel: HomeViewModel,
     onOpenDocument: (String) -> Unit,
+    onRequestImportPdf: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val documents by viewModel.documents.collectAsStateWithLifecycle()
@@ -84,13 +90,25 @@ fun HomeScreen(
                             style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                         )
                         Text(
-                            text = "Offline Infinite Canvas • Phase 1",
+                            text = "Infinite Canvas & PDF Studio • Phase 2",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 },
                 actions = {
+                    FilledTonalButton(
+                        onClick = onRequestImportPdf,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.UploadFile,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Import PDF")
+                    }
                     IconButton(onClick = onOpenSettings) {
                         Icon(
                             imageVector = Icons.Filled.Settings,
@@ -120,7 +138,7 @@ fun HomeScreen(
             ) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Filled.AllInclusive,
@@ -129,19 +147,24 @@ fun HomeScreen(
                         tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
                     )
                     Text(
-                        text = "No canvases yet",
+                        text = "No documents yet",
                         style = MaterialTheme.typography.titleMedium,
                     )
                     Text(
-                        text = "Tap \"New Infinite Canvas\" to start drawing or solving problems.",
+                        text = "Create a New Infinite Canvas or Import a PDF to start annotating.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    FilledTonalButton(onClick = onRequestImportPdf) {
+                        Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Import PDF")
+                    }
                 }
             }
         } else {
             LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 240.dp),
+                columns = GridCells.Adaptive(minSize = 250.dp),
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding),
@@ -199,7 +222,7 @@ fun HomeScreen(
     renamingDoc?.let { doc ->
         AlertDialog(
             onDismissRequest = { renamingDoc = null },
-            title = { Text("Rename Canvas") },
+            title = { Text("Rename Document") },
             text = {
                 OutlinedTextField(
                     value = renameText,
@@ -230,8 +253,16 @@ fun HomeScreen(
     deletingDoc?.let { doc ->
         AlertDialog(
             onDismissRequest = { deletingDoc = null },
-            title = { Text("Delete Canvas?") },
-            text = { Text("Permanently delete \"${doc.title}\" and all its strokes?") },
+            title = { Text("Delete Document?") },
+            text = {
+                Text(
+                    if (doc.mode == DocumentMode.PDF) {
+                        "Delete \"${doc.title}\" and its NoteLab annotations? Your original external PDF file will NOT be modified or deleted."
+                    } else {
+                        "Permanently delete \"${doc.title}\" and all its strokes?"
+                    },
+                )
+            },
             confirmButton = {
                 Button(
                     onClick = {
@@ -259,6 +290,7 @@ private fun DocumentCard(
     onDelete: () -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    val isPdf = document.mode == DocumentMode.PDF
     val dateText = remember(document.updatedAt) {
         DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
             .format(Date(document.updatedAt))
@@ -278,14 +310,22 @@ private fun DocumentCard(
             ) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
+                    color = if (isPdf) {
+                        MaterialTheme.colorScheme.tertiaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.primaryContainer
+                    },
                     modifier = Modifier.size(40.dp),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
-                            imageVector = Icons.Filled.AllInclusive,
+                            imageVector = if (isPdf) Icons.Filled.PictureAsPdf else Icons.Filled.AllInclusive,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            tint = if (isPdf) {
+                                MaterialTheme.colorScheme.onTertiaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            },
                             modifier = Modifier.size(22.dp),
                         )
                     }
@@ -299,9 +339,13 @@ private fun DocumentCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "Infinite Canvas",
+                        text = if (isPdf) {
+                            "PDF • ${document.pageCount} ${if (document.pageCount == 1) "page" else "pages"}"
+                        } else {
+                            "Infinite Canvas"
+                        },
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = if (isPdf) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
                     )
                 }
                 Box {

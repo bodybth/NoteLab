@@ -1,18 +1,32 @@
 package com.bodybth.notelab.feature.editor
 
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.bodybth.notelab.core.engine.MemoryGovernor
 import com.bodybth.notelab.core.engine.PerformanceMonitor
 import com.bodybth.notelab.core.model.BrushConfig
-import com.bodybth.notelab.core.model.DockEdge
+import com.bodybth.notelab.core.model.BrowsingMode
 import com.bodybth.notelab.core.model.DockOrientation
+import com.bodybth.notelab.core.model.DocumentMode
+import com.bodybth.notelab.core.model.PageInsertPosition
+import com.bodybth.notelab.core.model.PageMargins
+import com.bodybth.notelab.core.model.PageOperations
 import com.bodybth.notelab.core.model.PageSnapshot
+import com.bodybth.notelab.core.model.PdfImportMode
 import com.bodybth.notelab.core.model.PenPreset
+import com.bodybth.notelab.core.model.StrokeThickness
 import com.bodybth.notelab.core.model.ToolType
 import com.bodybth.notelab.core.model.UserSettings
-import com.bodybth.notelab.core.model.WristGuardEdge
+import com.bodybth.notelab.core.model.VirtualPage
+import com.bodybth.notelab.core.pdf.ExportResult
+import com.bodybth.notelab.core.pdf.ImageExportFormat
+import com.bodybth.notelab.core.pdf.PageRangeParser
+import com.bodybth.notelab.core.pdf.PageRangeResult
+import com.bodybth.notelab.core.pdf.PdfDocumentController
+import com.bodybth.notelab.core.pdf.PdfExportManager
+import com.bodybth.notelab.core.pdf.PdfImportManager
 import com.bodybth.notelab.core.storage.NoteRepository
 import com.bodybth.notelab.core.storage.PreferencesRepository
 import com.bodybth.notelab.core.storage.WalRecord
@@ -21,29 +35,39 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
 import java.util.UUID
 
 class EditorViewModel(
     private val documentId: String,
-    private val noteRepository: NoteRepository,
+    val noteRepository: NoteRepository,
     private val preferencesRepository: PreferencesRepository,
     val memoryGovernor: MemoryGovernor,
     val performanceMonitor: PerformanceMonitor,
+    val pdfController: PdfDocumentController,
+    val pdfImportManager: PdfImportManager,
+    val pdfExportManager: PdfExportManager,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(EditorUiState())
     val uiState: StateFlow<EditorUiState> = _uiState.asStateFlow()
 
     private var initialSettingsHydrated = false
-    private var snapshotProvider: (() -> PageSnapshot)? = null
+    private var snapshotByPageProvider: ((String) -> PageSnapshot?)? = null
+    private var allSnapshotsProvider: (() -> List<PageSnapshot>)? = null
+    private var jumpCounter = 0
 
     init {
         observePreferences()
         loadDocument()
     }
 
-    fun registerSnapshotProvider(provider: () -> PageSnapshot) {
-        snapshotProvider = provider
+    fun registerSnapshotProviders(
+        byPage: (String) -> PageSnapshot?,
+        allLoaded: () -> List<PageSnapshot>,
+    ) {
+        snapshotByPageProvider = byPage
+        allSnapshotsProvider = allLoaded
     }
 
     private fun observePreferences() {
@@ -83,19 +107,44 @@ class EditorViewModel(
                 _uiState.update { it.copy(isLoading = false) }
                 return@launch
             }
-            val page = noteRepository.getOrCreatePrimaryPage(doc.id)
-            val snapshot = noteRepository.pageStorage.loadPage(page.id)
-            _uiState.update {
-                it.copy(
-                    isLoading = false,
-                    document = doc,
-                    page = page,
-                    loadedSnapshot = snapshot,
-                    loadVersion = it.loadVersion + 1,
-                )
+
+            if (doc.mode == DocumentMode.INFINITE_CANVAS) {
+                val page = noteRepository.getOrCreatePrimaryPage(doc.id)
+                val snapshot = noteRepository.pageStorage.loadPage(page.id)
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        document = doc,
+                        pages = listOf(page),
+                        currentPageIndex = 0,
+                        loadedInfiniteSnapshot = snapshot,
+                        loadVersion = it.loadVersion + 1,
+                        layoutVersion = it.layoutVersion + 1,
+                        isPdfSourceMissing = false,
+                    )
+                }
+            } else {
+                val pages = noteRepository.getActivePages(doc.id).ifEmpty {
+                    listOf(noteRepository.getOrCreatePrimaryPage(doc.id))
+                }
+                val sourceMissing = doc.pdfSourceUri?.let { !pdfController.verifySourceAccessible(it) } ?: false
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        document = doc,
+                        pages = pages,
+                        currentPageIndex = doc.lastPageIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0)),
+                        loadedInfiniteSnapshot = null,
+                        loadVersion = it.loadVersion + 1,
+                        layoutVersion = it.layoutVersion + 1,
+                        isPdfSourceMissing = sourceMissing,
+                    )
+                }
             }
         }
     }
+
+    // ---- Tool, Brush & Preset Management ----
 
     fun onToolTapped(tool: ToolType) {
         _uiState.update { state ->
@@ -256,29 +305,26 @@ class EditorViewModel(
         }
     }
 
-    fun toggleFloatingDockOrientation() {
+    fun commitFloatingDockState(normX: Float, normY: Float, orientation: DockOrientation) {
         viewModelScope.launch {
             preferencesRepository.updateSettings {
-                val next = if (it.floatingDockOrientation == DockOrientation.HORIZONTAL) {
-                    DockOrientation.VERTICAL
-                } else {
-                    DockOrientation.HORIZONTAL
-                }
-                it.copy(floatingDockOrientation = next)
-            }
-        }
-    }
-
-    fun updateFloatingDockPosition(offsetX: Float, offsetY: Float) {
-        viewModelScope.launch {
-            preferencesRepository.updateSettings {
-                it.copy(floatingDockOffsetX = offsetX, floatingDockOffsetY = offsetY)
+                it.copy(
+                    floatingDockNormX = normX.coerceIn(0f, 1f),
+                    floatingDockNormY = normY.coerceIn(0f, 1f),
+                    floatingDockOrientation = orientation,
+                )
             }
         }
     }
 
     fun openPopover(popover: ActivePopover) {
-        _uiState.update { it.copy(activePopover = popover) }
+        _uiState.update {
+            it.copy(
+                activePopover = popover,
+                lastExportResult = if (popover == ActivePopover.EXPORT) null else it.lastExportResult,
+                exportProgressText = null,
+            )
+        }
     }
 
     fun dismissPopovers() {
@@ -298,7 +344,7 @@ class EditorViewModel(
         } else {
             ToolType.PEN
         }
-        val mmLabel = com.bodybth.notelab.core.model.StrokeThickness.formatMmWithUnit(currentBrush.widthMm)
+        val mmLabel = StrokeThickness.formatMmWithUnit(currentBrush.widthMm)
         val draft = PenPreset(
             id = UUID.randomUUID().toString(),
             name = "${tool.name.lowercase().replaceFirstChar(Char::uppercase)} $mmLabel",
@@ -372,27 +418,392 @@ class EditorViewModel(
         }
     }
 
-    fun updateToolbarEdge(edge: DockEdge) = updateSettings { it.copy(toolbarEdge = edge) }
-    fun updateWristGuardEdge(edge: WristGuardEdge) = updateSettings { it.copy(wristGuardEdge = edge) }
-
     fun renameCurrentDocument(newTitle: String) {
         val doc = _uiState.value.document ?: return
         val cleaned = newTitle.trim().ifBlank { return }
         _uiState.update { it.copy(document = doc.copy(title = cleaned)) }
+        viewModelScope.launch { noteRepository.renameDocument(doc.id, cleaned) }
+    }
+
+    // ---- Phase 2 PDF Study & Non-Destructive Page Operations ----
+
+    fun setBrowsingMode(mode: BrowsingMode) {
+        val doc = _uiState.value.document ?: return
+        if (doc.browsingMode == mode) return
+        _uiState.update {
+            it.copy(
+                document = doc.copy(browsingMode = mode),
+                layoutVersion = it.layoutVersion + 1,
+            )
+        }
+        viewModelScope.launch { noteRepository.updateBrowsingMode(doc.id, mode) }
+    }
+
+    fun toggleSmartDarkMode() {
+        val doc = _uiState.value.document ?: return
+        val next = !doc.smartDarkMode
+        _uiState.update { it.copy(document = doc.copy(smartDarkMode = next)) }
+        viewModelScope.launch { noteRepository.updateSmartDarkMode(doc.id, next) }
+    }
+
+    fun updatePageMargins(margins: PageMargins, applyToAll: Boolean) {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        val page = state.currentPage ?: return
+        val updated = PageOperations.updateMargins(
+            activePages = state.pages,
+            pageId = page.id,
+            margins = margins,
+            applyToAll = applyToAll,
+        )
+        _uiState.update {
+            it.copy(
+                pages = updated,
+                layoutVersion = it.layoutVersion + 1,
+                activePopover = ActivePopover.NONE,
+                statusMessage = if (applyToAll) "Margins applied to all pages" else "Page margins updated",
+            )
+        }
+        viewModelScope.launch { noteRepository.savePagesState(doc.id, updated) }
+    }
+
+    fun addBlankPage(position: PageInsertPosition) {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        val refPage = state.currentPage
+        val w = refPage?.width?.takeIf { it > 50f } ?: 595f // A4 pt fallback
+        val h = refPage?.height?.takeIf { it > 50f } ?: 842f
+
+        val blank = VirtualPage(
+            id = UUID.randomUUID().toString(),
+            documentId = doc.id,
+            orderIndex = 0,
+            width = w,
+            height = h,
+            isInfinite = false,
+            rotation = 0,
+            pdfSourcePageIndex = null,
+            pdfSourcePath = null,
+        )
+        val updated = PageOperations.insertPages(
+            activePages = state.pages,
+            newPages = listOf(blank),
+            position = position,
+            anchorPageId = refPage?.id,
+        )
+        val newIndex = updated.indexOfFirst { it.id == blank.id }.coerceAtLeast(0)
+        _uiState.update {
+            it.copy(
+                pages = updated,
+                document = doc.copy(pageCount = updated.size),
+                currentPageIndex = newIndex,
+                layoutVersion = it.layoutVersion + 1,
+                jumpToPageEvent = (++jumpCounter) to newIndex,
+                activePopover = ActivePopover.NONE,
+                statusMessage = "Blank page added",
+            )
+        }
+        viewModelScope.launch { noteRepository.savePagesState(doc.id, updated) }
+    }
+
+    fun importPagesFromAnotherPdf(uri: Uri, position: PageInsertPosition, pageRangeInput: String?) {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        val anchorId = state.currentPage?.id
         viewModelScope.launch {
-            noteRepository.renameDocument(doc.id, cleaned)
+            val result = pdfImportManager.prepareImportedPagesFromAnotherPdf(
+                documentId = doc.id,
+                uri = uri,
+                pageRangeInput = pageRangeInput,
+            )
+            result.onSuccess { newPages ->
+                val latest = _uiState.value
+                val updated = PageOperations.insertPages(
+                    activePages = latest.pages,
+                    newPages = newPages,
+                    position = position,
+                    anchorPageId = anchorId,
+                )
+                val firstInsertedIdx = updated.indexOfFirst { it.id == newPages.first().id }.coerceAtLeast(0)
+                noteRepository.savePagesState(doc.id, updated)
+                _uiState.update {
+                    it.copy(
+                        pages = updated,
+                        document = it.document?.copy(pageCount = updated.size),
+                        currentPageIndex = firstInsertedIdx,
+                        layoutVersion = it.layoutVersion + 1,
+                        jumpToPageEvent = (++jumpCounter) to firstInsertedIdx,
+                        activePopover = ActivePopover.NONE,
+                        statusMessage = "Inserted ${newPages.size} PDF page(s)",
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(statusMessage = err.message ?: "Failed to import pages") }
+            }
         }
     }
 
+    fun reorderPage(fromIndex: Int, toIndex: Int) {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        val updated = PageOperations.reorderPage(state.pages, fromIndex, toIndex)
+        _uiState.update {
+            it.copy(
+                pages = updated,
+                layoutVersion = it.layoutVersion + 1,
+            )
+        }
+        viewModelScope.launch { noteRepository.savePagesState(doc.id, updated) }
+    }
+
+    fun rotatePage(pageId: String, onTilesInvalidate: (String) -> Unit) {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        val updated = PageOperations.rotatePage(state.pages, pageId, deltaDegrees = 90)
+        _uiState.update {
+            it.copy(
+                pages = updated,
+                layoutVersion = it.layoutVersion + 1,
+            )
+        }
+        onTilesInvalidate(pageId)
+        viewModelScope.launch { noteRepository.savePagesState(doc.id, updated) }
+    }
+
+    fun duplicatePage(pageId: String) {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        val newId = UUID.randomUUID().toString()
+        val (updated, clone) = PageOperations.duplicatePage(state.pages, pageId, newId)
+        if (clone == null) return
+
+        flushAllSnapshotsNow()
+        viewModelScope.launch {
+            noteRepository.copyPageInk(pageId, clone.id)
+            noteRepository.savePagesState(doc.id, updated)
+            _uiState.update {
+                it.copy(
+                    pages = updated,
+                    document = it.document?.copy(pageCount = updated.size),
+                    layoutVersion = it.layoutVersion + 1,
+                    statusMessage = "Page duplicated",
+                )
+            }
+        }
+    }
+
+    fun softDeletePage(pageId: String) {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        viewModelScope.launch {
+            val allPages = noteRepository.getAllPages(doc.id)
+            val (updatedAll, deleted) = PageOperations.softDeletePage(allPages, pageId)
+            if (!deleted) {
+                _uiState.update { it.copy(statusMessage = "Cannot delete the last remaining page") }
+                return@launch
+            }
+            noteRepository.savePagesState(doc.id, updatedAll)
+            val active = PageOperations.activeSorted(updatedAll)
+            _uiState.update {
+                it.copy(
+                    pages = active,
+                    document = it.document?.copy(pageCount = active.size),
+                    currentPageIndex = it.currentPageIndex.coerceIn(0, (active.size - 1).coerceAtLeast(0)),
+                    layoutVersion = it.layoutVersion + 1,
+                    lastSoftDeletedPageId = pageId,
+                    statusMessage = "Page removed",
+                )
+            }
+        }
+    }
+
+    fun undoSoftDeletePage() {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        val deletedId = state.lastSoftDeletedPageId ?: return
+        viewModelScope.launch {
+            val allPages = noteRepository.getAllPages(doc.id)
+            val restoredAll = PageOperations.restoreSoftDeletedPage(allPages, deletedId)
+            noteRepository.savePagesState(doc.id, restoredAll)
+            val active = PageOperations.activeSorted(restoredAll)
+            _uiState.update {
+                it.copy(
+                    pages = active,
+                    document = it.document?.copy(pageCount = active.size),
+                    layoutVersion = it.layoutVersion + 1,
+                    lastSoftDeletedPageId = null,
+                    statusMessage = "Page restored",
+                )
+            }
+        }
+    }
+
+    fun toggleBookmark(pageId: String) {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        val updated = PageOperations.toggleBookmark(state.pages, pageId)
+        _uiState.update { it.copy(pages = updated) }
+        viewModelScope.launch { noteRepository.savePagesState(doc.id, updated) }
+    }
+
+    fun jumpToPage(zeroBasedIndex: Int) {
+        val maxIdx = (_uiState.value.pages.size - 1).coerceAtLeast(0)
+        val target = zeroBasedIndex.coerceIn(0, maxIdx)
+        _uiState.update {
+            it.copy(
+                currentPageIndex = target,
+                jumpToPageEvent = (++jumpCounter) to target,
+                activePopover = ActivePopover.NONE,
+            )
+        }
+    }
+
+    fun relinkPdf(uri: Uri, mode: PdfImportMode = PdfImportMode.INTERNAL_COPY) {
+        val doc = _uiState.value.document ?: return
+        viewModelScope.launch {
+            val res = pdfImportManager.relinkDocumentPdf(doc.id, uri, mode)
+            res.onSuccess { newSource ->
+                pdfController.clearSourceMissing(newSource)
+                _uiState.update {
+                    it.copy(
+                        document = it.document?.copy(pdfSourceUri = newSource, pdfImportMode = mode),
+                        isPdfSourceMissing = false,
+                        layoutVersion = it.layoutVersion + 1,
+                        statusMessage = "PDF relinked successfully",
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(statusMessage = err.message ?: "Failed to relink PDF") }
+            }
+        }
+    }
+
+    fun onPdfSourceMissing() {
+        _uiState.update { it.copy(isPdfSourceMissing = true) }
+    }
+
+    // ---- Export (Vector PDF & Current Page Image) ----
+
+    fun exportFullPdf(includeAnnotations: Boolean) {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        runPdfExport(doc, state.pages, includeAnnotations)
+    }
+
+    fun exportRangePdf(rangeInput: String, includeAnnotations: Boolean) {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        when (val parsed = PageRangeParser.parse(rangeInput, state.pages.size)) {
+            is PageRangeResult.Invalid -> {
+                _uiState.update { it.copy(statusMessage = parsed.message) }
+            }
+            is PageRangeResult.Valid -> {
+                val selected = parsed.zeroBasedIndices.mapNotNull { state.pages.getOrNull(it) }
+                runPdfExport(doc, selected, includeAnnotations)
+            }
+        }
+    }
+
+    private fun runPdfExport(doc: com.bodybth.notelab.core.model.Document, pages: List<VirtualPage>, includeAnnotations: Boolean) {
+        flushAllSnapshotsNow()
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isExporting = true,
+                    exportProgressText = "Preparing vector PDF (0 / ${pages.size})…",
+                    lastExportResult = null,
+                )
+            }
+            val result = pdfExportManager.exportPagesToPdf(
+                document = doc,
+                pages = pages,
+                includeAnnotations = includeAnnotations,
+                onProgress = { done, total ->
+                    _uiState.update { it.copy(exportProgressText = "Exporting page $done / $total…") }
+                },
+            )
+            result.onSuccess { exported ->
+                _uiState.update {
+                    it.copy(
+                        isExporting = false,
+                        exportProgressText = null,
+                        lastExportResult = exported,
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isExporting = false,
+                        exportProgressText = null,
+                        statusMessage = err.message ?: "PDF export failed",
+                    )
+                }
+            }
+        }
+    }
+
+    fun exportCurrentPageImage(format: ImageExportFormat, scaleFactor: Float, includeAnnotations: Boolean) {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        val page = state.currentPage ?: return
+        flushAllSnapshotsNow()
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isExporting = true,
+                    exportProgressText = "Rendering ${format.name} image…",
+                    lastExportResult = null,
+                )
+            }
+            val result = pdfExportManager.exportPageToImage(
+                document = doc,
+                page = page,
+                format = format,
+                scaleFactor = scaleFactor,
+                includeAnnotations = includeAnnotations,
+            )
+            result.onSuccess { exported ->
+                _uiState.update {
+                    it.copy(
+                        isExporting = false,
+                        exportProgressText = null,
+                        lastExportResult = exported,
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isExporting = false,
+                        exportProgressText = null,
+                        statusMessage = err.message ?: "Image export failed",
+                    )
+                }
+            }
+        }
+    }
+
+    fun saveExportedFileToUri(sourceFile: File, destUri: Uri) {
+        viewModelScope.launch {
+            val res = pdfExportManager.copyExportToDestinationUri(sourceFile, destUri)
+            res.onSuccess {
+                _uiState.update { it.copy(statusMessage = "Saved to storage") }
+            }.onFailure { err ->
+                _uiState.update { it.copy(statusMessage = err.message ?: "Failed to save file") }
+            }
+        }
+    }
+
+    // ---- Engine Persistence Callbacks ----
+
     fun onWalEvent(pageId: String, record: WalRecord) {
         noteRepository.pageStorage.appendWalAsync(pageId, record)
-        val provider = snapshotProvider
+        val provider = snapshotByPageProvider
         if (provider != null) {
-            noteRepository.pageStorage.scheduleCompaction(pageId, provider)
+            noteRepository.pageStorage.scheduleCompaction(pageId) {
+                provider(pageId) ?: PageSnapshot(pageId, emptyList(), emptyList())
+            }
         }
-        viewModelScope.launch {
-            noteRepository.touchDocument(documentId)
-        }
+        viewModelScope.launch { noteRepository.touchDocument(documentId) }
     }
 
     fun onHistoryStateChanged(canUndo: Boolean, canRedo: Boolean) {
@@ -402,12 +813,18 @@ class EditorViewModel(
         }
     }
 
-    fun onViewportCommitted(viewportX: Float, viewportY: Float, zoom: Float) {
+    fun onActivePageChanged(pageIndex: Int) {
+        _uiState.update {
+            if (it.currentPageIndex == pageIndex) it else it.copy(currentPageIndex = pageIndex)
+        }
+    }
+
+    fun onViewportCommitted(pageIndex: Int, viewportX: Float, viewportY: Float, zoom: Float) {
         val doc = _uiState.value.document ?: return
         viewModelScope.launch {
             noteRepository.updateViewport(
                 documentId = doc.id,
-                pageIndex = doc.lastPageIndex,
+                pageIndex = pageIndex,
                 viewportX = viewportX,
                 viewportY = viewportY,
                 zoom = zoom,
@@ -415,16 +832,22 @@ class EditorViewModel(
         }
     }
 
-    fun flushSnapshotNow() {
-        val provider = snapshotProvider ?: return
-        val snapshot = provider()
-        if (snapshot.pageId.isNotEmpty()) {
-            noteRepository.pageStorage.compactNowAsync(snapshot)
+    fun flushAllSnapshotsNow() {
+        val snapshots = allSnapshotsProvider?.invoke() ?: return
+        for (snap in snapshots) {
+            if (snap.pageId.isNotEmpty()) {
+                noteRepository.pageStorage.compactNowAsync(snap)
+            }
         }
     }
 
     fun setStatusMessage(message: String?) {
-        _uiState.update { it.copy(statusMessage = message) }
+        _uiState.update {
+            it.copy(
+                statusMessage = message,
+                lastSoftDeletedPageId = if (message == null) null else it.lastSoftDeletedPageId,
+            )
+        }
     }
 
     private fun persistActiveToolBrush() {
@@ -442,7 +865,7 @@ class EditorViewModel(
     }
 
     override fun onCleared() {
-        flushSnapshotNow()
+        flushAllSnapshotsNow()
         super.onCleared()
     }
 
@@ -452,6 +875,9 @@ class EditorViewModel(
         private val preferencesRepository: PreferencesRepository,
         private val memoryGovernor: MemoryGovernor,
         private val performanceMonitor: PerformanceMonitor,
+        private val pdfController: PdfDocumentController,
+        private val pdfImportManager: PdfImportManager,
+        private val pdfExportManager: PdfExportManager,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -461,6 +887,9 @@ class EditorViewModel(
                 preferencesRepository = preferencesRepository,
                 memoryGovernor = memoryGovernor,
                 performanceMonitor = performanceMonitor,
+                pdfController = pdfController,
+                pdfImportManager = pdfImportManager,
+                pdfExportManager = pdfExportManager,
             ) as T
         }
     }

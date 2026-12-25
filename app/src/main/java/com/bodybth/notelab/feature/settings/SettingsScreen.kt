@@ -58,7 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.bodybth.notelab.core.engine.MemorySnapshot
 import com.bodybth.notelab.core.model.DockEdge
-import com.bodybth.notelab.core.model.DockOrientation
+import com.bodybth.notelab.core.model.PdfRenderQuality
 import com.bodybth.notelab.core.model.UserSettings
 import com.bodybth.notelab.core.model.WristGuardEdge
 import kotlin.math.roundToInt
@@ -327,21 +327,10 @@ private fun SettingsDetailPane(
 
                 SettingToggleRow(
                     title = "Show Floating Pen Dock",
-                    subtitle = "Independent draggable capsule for saved custom pen presets.",
+                    subtitle = "Independent draggable capsule that automatically switches Horizontal / Vertical near screen edges.",
                     checked = settings.showFloatingPenDock,
                     onCheckedChange = { c -> onUpdateSettings { it.copy(showFloatingPenDock = c) } },
                 )
-
-                Text("Floating Pen Dock Orientation", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    DockOrientation.entries.forEach { orientation ->
-                        FilterChip(
-                            selected = settings.floatingDockOrientation == orientation,
-                            onClick = { onUpdateSettings { it.copy(floatingDockOrientation = orientation) } },
-                            label = { Text(orientation.name.lowercase().replaceFirstChar(Char::uppercase)) },
-                        )
-                    }
-                }
             }
 
             SettingsSection.DOCUMENT -> {
@@ -354,7 +343,7 @@ private fun SettingsDetailPane(
 
                 SettingSliderRow(
                     title = "Minimum Zoom",
-                    subtitle = "Furthest zoom-out scale allowed on the infinite canvas.",
+                    subtitle = "Furthest zoom-out scale allowed on the canvas.",
                     valueLabel = "%.2fx".format(settings.minZoom),
                     value = settings.minZoom,
                     range = 0.15f..0.75f,
@@ -363,7 +352,7 @@ private fun SettingsDetailPane(
 
                 SettingSliderRow(
                     title = "Maximum Zoom",
-                    subtitle = "Deepest zoom-in scale allowed on the infinite canvas.",
+                    subtitle = "Deepest zoom-in scale allowed on the canvas.",
                     valueLabel = "%.1fx".format(settings.maxZoom),
                     value = settings.maxZoom,
                     range = 3.0f..12.0f,
@@ -374,10 +363,38 @@ private fun SettingsDetailPane(
             SettingsSection.PERFORMANCE_DEBUG -> {
                 SettingToggleRow(
                     title = "Debug Performance Overlay",
-                    subtitle = "Display live Input→Draw latency, Frame p50/p95, culling stats, and RAM usage.",
+                    subtitle = "Display live Input→Draw latency, Frame p50/p95, culling stats, Ink & PDF TileCache RAM.",
                     checked = settings.showPerformanceOverlay,
                     onCheckedChange = { c -> onUpdateSettings { it.copy(showPerformanceOverlay = c) } },
                 )
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "PDF Render Quality",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                    )
+                    Text(
+                        text = "Compare crisp ARGB_8888 diagrams against lower-RAM RGB_565 tiles on 3GB devices.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = settings.pdfRenderQuality == PdfRenderQuality.HIGH_ARGB_8888,
+                            onClick = {
+                                onUpdateSettings { it.copy(pdfRenderQuality = PdfRenderQuality.HIGH_ARGB_8888) }
+                            },
+                            label = { Text("High Quality (ARGB_8888)") },
+                        )
+                        FilterChip(
+                            selected = settings.pdfRenderQuality == PdfRenderQuality.MEMORY_SAVER_RGB_565,
+                            onClick = {
+                                onUpdateSettings { it.copy(pdfRenderQuality = PdfRenderQuality.MEMORY_SAVER_RGB_565) }
+                            },
+                            label = { Text("Memory Saver (RGB_565)") },
+                        )
+                    }
+                }
 
                 Card(
                     colors = CardDefaults.cardColors(
@@ -407,9 +424,17 @@ private fun SettingsDetailPane(
                             style = MaterialTheme.typography.bodySmall,
                         )
                         Text(
-                            text = "TileCache: %.1f / %.0f MB  •  Pooled Bitmaps: ${memorySnapshot.pooledBitmapCount}".format(
+                            text = "Ink TileCache: %.1f / %.0f MB  •  Pooled: ${memorySnapshot.pooledBitmapCount}".format(
                                 memorySnapshot.tileCacheUsedMb,
                                 memorySnapshot.tileCacheBudgetMb,
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Text(
+                            text = "PDF TileCache: ${memorySnapshot.pdfTileCount} tiles (%.1f / %.0f MB) [%s]".format(
+                                memorySnapshot.pdfTileUsedMb,
+                                memorySnapshot.pdfTileBudgetMb,
+                                memorySnapshot.pdfBitmapConfig,
                             ),
                             style = MaterialTheme.typography.bodySmall,
                         )

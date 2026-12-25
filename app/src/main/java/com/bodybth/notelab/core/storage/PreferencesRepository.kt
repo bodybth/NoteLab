@@ -13,6 +13,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.bodybth.notelab.core.model.BrushConfig
 import com.bodybth.notelab.core.model.DockEdge
 import com.bodybth.notelab.core.model.DockOrientation
+import com.bodybth.notelab.core.model.PdfRenderQuality
 import com.bodybth.notelab.core.model.PenPreset
 import com.bodybth.notelab.core.model.ToolType
 import com.bodybth.notelab.core.model.UserSettings
@@ -27,59 +28,7 @@ private val Context.noteLabDataStore: DataStore<Preferences> by preferencesDataS
 class PreferencesRepository(context: Context) {
     private val dataStore = context.applicationContext.noteLabDataStore
 
-    val settingsFlow: Flow<UserSettings> = dataStore.data.map { prefs ->
-        val defaults = UserSettings()
-        UserSettings(
-            antiPalmGraceMs = prefs[KEY_ANTI_PALM_GRACE_MS] ?: defaults.antiPalmGraceMs,
-            antiPalmDistanceDp = prefs[KEY_ANTI_PALM_DIST_DP] ?: defaults.antiPalmDistanceDp,
-            wristGuardEnabled = prefs[KEY_WRIST_GUARD_ENABLED] ?: defaults.wristGuardEnabled,
-            wristGuardEdge = prefs[KEY_WRIST_GUARD_EDGE]?.let { runCatching { WristGuardEdge.valueOf(it) }.getOrNull() }
-                ?: defaults.wristGuardEdge,
-            wristGuardSizeDp = prefs[KEY_WRIST_GUARD_SIZE_DP] ?: defaults.wristGuardSizeDp,
-            wristGuardOpacity = prefs[KEY_WRIST_GUARD_OPACITY] ?: defaults.wristGuardOpacity,
-            zoomLockBlocksPan = prefs[KEY_ZOOM_LOCK_BLOCKS_PAN] ?: defaults.zoomLockBlocksPan,
-            adaptiveStrokeWidthDefault = prefs[KEY_ADAPTIVE_WIDTH_DEFAULT] ?: defaults.adaptiveStrokeWidthDefault,
-            toolbarEdge = prefs[KEY_TOOLBAR_EDGE]?.let { runCatching { DockEdge.valueOf(it) }.getOrNull() }
-                ?: defaults.toolbarEdge,
-            showFloatingPenDock = prefs[KEY_SHOW_FLOATING_DOCK] ?: defaults.showFloatingPenDock,
-            floatingDockOrientation = prefs[KEY_FLOATING_DOCK_ORIENTATION]
-                ?.let { runCatching { DockOrientation.valueOf(it) }.getOrNull() }
-                ?: defaults.floatingDockOrientation,
-            floatingDockOffsetX = prefs[KEY_FLOATING_DOCK_X] ?: defaults.floatingDockOffsetX,
-            floatingDockOffsetY = prefs[KEY_FLOATING_DOCK_Y] ?: defaults.floatingDockOffsetY,
-            darkCanvasBackground = prefs[KEY_DARK_CANVAS_BG] ?: defaults.darkCanvasBackground,
-            minZoom = prefs[KEY_MIN_ZOOM] ?: defaults.minZoom,
-            maxZoom = prefs[KEY_MAX_ZOOM] ?: defaults.maxZoom,
-            showPerformanceOverlay = prefs[KEY_SHOW_PERF_OVERLAY] ?: defaults.showPerformanceOverlay,
-            penConfig = BrushConfig(
-                toolType = ToolType.PEN,
-                colorArgb = prefs[KEY_PEN_COLOR] ?: defaults.penConfig.colorArgb,
-                widthPx = prefs[KEY_PEN_WIDTH] ?: defaults.penConfig.widthPx,
-                opacity = prefs[KEY_PEN_OPACITY] ?: defaults.penConfig.opacity,
-                softness = 0f,
-                adaptiveWidth = prefs[KEY_PEN_ADAPTIVE] ?: defaults.penConfig.adaptiveWidth,
-            ),
-            pencilConfig = BrushConfig(
-                toolType = ToolType.PENCIL,
-                colorArgb = prefs[KEY_PENCIL_COLOR] ?: defaults.pencilConfig.colorArgb,
-                widthPx = prefs[KEY_PENCIL_WIDTH] ?: defaults.pencilConfig.widthPx,
-                opacity = prefs[KEY_PENCIL_OPACITY] ?: defaults.pencilConfig.opacity,
-                softness = prefs[KEY_PENCIL_SOFTNESS] ?: defaults.pencilConfig.softness,
-                adaptiveWidth = prefs[KEY_PENCIL_ADAPTIVE] ?: defaults.pencilConfig.adaptiveWidth,
-            ),
-            highlighterConfig = BrushConfig(
-                toolType = ToolType.HIGHLIGHTER,
-                colorArgb = prefs[KEY_HL_COLOR] ?: defaults.highlighterConfig.colorArgb,
-                widthPx = prefs[KEY_HL_WIDTH] ?: defaults.highlighterConfig.widthPx,
-                opacity = prefs[KEY_HL_OPACITY] ?: defaults.highlighterConfig.opacity,
-                softness = 0f,
-                adaptiveWidth = prefs[KEY_HL_ADAPTIVE] ?: defaults.highlighterConfig.adaptiveWidth,
-            ),
-            eraserRadiusPx = prefs[KEY_ERASER_RADIUS] ?: defaults.eraserRadiusPx,
-            recentColors = decodeColorList(prefs[KEY_RECENT_COLORS]) ?: defaults.recentColors,
-            favoriteColors = decodeColorList(prefs[KEY_FAVORITE_COLORS]) ?: defaults.favoriteColors,
-        )
-    }
+    val settingsFlow: Flow<UserSettings> = dataStore.data.map { prefs -> extractSettings(prefs) }
 
     val penPresetsFlow: Flow<List<PenPreset>> = dataStore.data.map { prefs ->
         val raw = prefs[KEY_PEN_PRESETS]
@@ -105,12 +54,13 @@ class PreferencesRepository(context: Context) {
             prefs[KEY_TOOLBAR_EDGE] = next.toolbarEdge.name
             prefs[KEY_SHOW_FLOATING_DOCK] = next.showFloatingPenDock
             prefs[KEY_FLOATING_DOCK_ORIENTATION] = next.floatingDockOrientation.name
-            prefs[KEY_FLOATING_DOCK_X] = next.floatingDockOffsetX
-            prefs[KEY_FLOATING_DOCK_Y] = next.floatingDockOffsetY
+            prefs[KEY_FLOATING_DOCK_NORM_X] = next.floatingDockNormX.coerceIn(0f, 1f)
+            prefs[KEY_FLOATING_DOCK_NORM_Y] = next.floatingDockNormY.coerceIn(0f, 1f)
             prefs[KEY_DARK_CANVAS_BG] = next.darkCanvasBackground
             prefs[KEY_MIN_ZOOM] = next.minZoom
             prefs[KEY_MAX_ZOOM] = next.maxZoom
             prefs[KEY_SHOW_PERF_OVERLAY] = next.showPerformanceOverlay
+            prefs[KEY_PDF_RENDER_QUALITY] = next.pdfRenderQuality.name
 
             prefs[KEY_PEN_COLOR] = next.penConfig.colorArgb
             prefs[KEY_PEN_WIDTH] = next.penConfig.widthPx
@@ -158,12 +108,15 @@ class PreferencesRepository(context: Context) {
             floatingDockOrientation = prefs[KEY_FLOATING_DOCK_ORIENTATION]
                 ?.let { runCatching { DockOrientation.valueOf(it) }.getOrNull() }
                 ?: defaults.floatingDockOrientation,
-            floatingDockOffsetX = prefs[KEY_FLOATING_DOCK_X] ?: defaults.floatingDockOffsetX,
-            floatingDockOffsetY = prefs[KEY_FLOATING_DOCK_Y] ?: defaults.floatingDockOffsetY,
+            floatingDockNormX = (prefs[KEY_FLOATING_DOCK_NORM_X] ?: defaults.floatingDockNormX).coerceIn(0f, 1f),
+            floatingDockNormY = (prefs[KEY_FLOATING_DOCK_NORM_Y] ?: defaults.floatingDockNormY).coerceIn(0f, 1f),
             darkCanvasBackground = prefs[KEY_DARK_CANVAS_BG] ?: defaults.darkCanvasBackground,
             minZoom = prefs[KEY_MIN_ZOOM] ?: defaults.minZoom,
             maxZoom = prefs[KEY_MAX_ZOOM] ?: defaults.maxZoom,
             showPerformanceOverlay = prefs[KEY_SHOW_PERF_OVERLAY] ?: defaults.showPerformanceOverlay,
+            pdfRenderQuality = prefs[KEY_PDF_RENDER_QUALITY]
+                ?.let { runCatching { PdfRenderQuality.valueOf(it) }.getOrNull() }
+                ?: defaults.pdfRenderQuality,
             penConfig = BrushConfig(
                 toolType = ToolType.PEN,
                 colorArgb = prefs[KEY_PEN_COLOR] ?: defaults.penConfig.colorArgb,
@@ -257,12 +210,13 @@ class PreferencesRepository(context: Context) {
         private val KEY_TOOLBAR_EDGE = stringPreferencesKey("toolbar_edge")
         private val KEY_SHOW_FLOATING_DOCK = booleanPreferencesKey("show_floating_dock")
         private val KEY_FLOATING_DOCK_ORIENTATION = stringPreferencesKey("floating_dock_orientation")
-        private val KEY_FLOATING_DOCK_X = floatPreferencesKey("floating_dock_x")
-        private val KEY_FLOATING_DOCK_Y = floatPreferencesKey("floating_dock_y")
+        private val KEY_FLOATING_DOCK_NORM_X = floatPreferencesKey("floating_dock_norm_x")
+        private val KEY_FLOATING_DOCK_NORM_Y = floatPreferencesKey("floating_dock_norm_y")
         private val KEY_DARK_CANVAS_BG = booleanPreferencesKey("dark_canvas_bg")
         private val KEY_MIN_ZOOM = floatPreferencesKey("min_zoom")
         private val KEY_MAX_ZOOM = floatPreferencesKey("max_zoom")
         private val KEY_SHOW_PERF_OVERLAY = booleanPreferencesKey("show_perf_overlay")
+        private val KEY_PDF_RENDER_QUALITY = stringPreferencesKey("pdf_render_quality")
 
         private val KEY_PEN_COLOR = intPreferencesKey("pen_color")
         private val KEY_PEN_WIDTH = floatPreferencesKey("pen_width")

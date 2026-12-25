@@ -1,0 +1,1078 @@
+package com.bodybth.notelab.feature.editor
+
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.NoteAdd
+import androidx.compose.material.icons.automirrored.filled.RotateRight
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BookmarkBorder
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.IosShare
+import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.SaveAlt
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
+import com.bodybth.notelab.core.model.PageGeometry
+import com.bodybth.notelab.core.model.PageInsertPosition
+import com.bodybth.notelab.core.model.PageMargins
+import com.bodybth.notelab.core.model.PdfImportMode
+import com.bodybth.notelab.core.model.VirtualPage
+import com.bodybth.notelab.core.pdf.ExportResult
+import com.bodybth.notelab.core.pdf.ImageExportFormat
+import com.bodybth.notelab.core.pdf.PageRangeParser
+import com.bodybth.notelab.core.pdf.PageRangeResult
+import com.bodybth.notelab.core.pdf.PdfDocumentController
+import com.bodybth.notelab.core.pdf.PendingPdfImport
+import kotlin.math.roundToInt
+
+/**
+ * Explicit PDF Import dialog allowing user to choose between:
+ * 1. Internal Copy (Default — offline forever, immune to external file moves/deletions)
+ * 2. Open without Copy (Storage Saver — SAF persistable URI, disabled cleanly for temporary intents)
+ */
+@Composable
+fun PdfImportDialog(
+    pending: PendingPdfImport,
+    isImporting: Boolean,
+    errorMessage: String?,
+    onConfirm: (title: String, mode: PdfImportMode) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var title by remember(pending.uri) { mutableStateOf(pending.displayName) }
+    var selectedMode by remember(pending.uri) { mutableStateOf(PdfImportMode.INTERNAL_COPY) }
+
+    AlertDialog(
+        onDismissRequest = { if (!isImporting) onDismiss() },
+        title = { Text("Import PDF into NoteLab") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("Document Title") },
+                    singleLine = true,
+                    enabled = !isImporting,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Text(
+                    text = "Storage Mode",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                )
+
+                // Option 1: Internal Copy (Default)
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = !isImporting) { selectedMode = PdfImportMode.INTERNAL_COPY },
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (selectedMode == PdfImportMode.INTERNAL_COPY) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                        },
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(
+                            selected = selectedMode == PdfImportMode.INTERNAL_COPY,
+                            onClick = { if (!isImporting) selectedMode = PdfImportMode.INTERNAL_COPY },
+                        )
+                        Column(modifier = Modifier.padding(start = 6.dp)) {
+                            Text(
+                                "Internal Copy (Recommended)",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            )
+                            Text(
+                                "Copies PDF inside NoteLab so it works 100% offline forever. Never modifies or deletes your original file.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+
+                // Option 2: Open without Copy (Storage Saver)
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = !isImporting && pending.canPersistUriPermission) {
+                            selectedMode = PdfImportMode.LINKED_URI
+                        },
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (selectedMode == PdfImportMode.LINKED_URI) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                        },
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(
+                            selected = selectedMode == PdfImportMode.LINKED_URI,
+                            enabled = !isImporting && pending.canPersistUriPermission,
+                            onClick = {
+                                if (!isImporting && pending.canPersistUriPermission) {
+                                    selectedMode = PdfImportMode.LINKED_URI
+                                }
+                            },
+                        )
+                        Column(modifier = Modifier.padding(start = 6.dp)) {
+                            Text(
+                                "Open without Copy (Storage Saver)",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (pending.canPersistUriPermission) {
+                                    MaterialTheme.colorScheme.onSurface
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
+                                },
+                            )
+                            Text(
+                                text = if (pending.canPersistUriPermission) {
+                                    "Links directly via Android storage permissions without duplicating the PDF."
+                                } else {
+                                    "Unavailable for temporary Share / Open With links. Using Internal Copy keeps your notes permanently accessible."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+
+                if (isImporting) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Text("Importing PDF pages…", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                if (errorMessage != null) {
+                    Text(
+                        text = errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !isImporting,
+                onClick = { onConfirm(title, selectedMode) },
+            ) {
+                Text("Import")
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !isImporting, onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+    )
+}
+
+/**
+ * Page Margin Adjustment Dialog:
+ * - Sliders for Left, Top, Right, Bottom margins (0% to +200% of page content dimensions)
+ * - Quick presets (+50% Right, +100% Right, Reset)
+ * - Toggle: Apply to current page vs Apply to all pages
+ * Anchored origin `(0, 0)` ensures existing strokes NEVER shift when margins expand.
+ */
+@Composable
+fun PageMarginsDialog(
+    page: VirtualPage,
+    onApply: (PageMargins, applyToAll: Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val contentW = PageGeometry.effectiveContentWidth(page)
+    val contentH = PageGeometry.effectiveContentHeight(page)
+
+    var leftPct by remember(page.id) { mutableFloatStateOf((page.margins.left / contentW * 100f).coerceIn(0f, 200f)) }
+    var topPct by remember(page.id) { mutableFloatStateOf((page.margins.top / contentH * 100f).coerceIn(0f, 200f)) }
+    var rightPct by remember(page.id) { mutableFloatStateOf((page.margins.right / contentW * 100f).coerceIn(0f, 200f)) }
+    var bottomPct by remember(page.id) { mutableFloatStateOf((page.margins.bottom / contentH * 100f).coerceIn(0f, 200f)) }
+    var applyToAll by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Page Margins (Note Space)") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "Expand white space around slides for solving problems. Existing strokes stay locked to the slide.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                // Quick presets
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { rightPct = 50f },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                    ) {
+                        Text("+50% R", style = MaterialTheme.typography.labelMedium)
+                    }
+                    OutlinedButton(
+                        onClick = { rightPct = 100f },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                    ) {
+                        Text("+100% R", style = MaterialTheme.typography.labelMedium)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            leftPct = 0f
+                            topPct = 0f
+                            rightPct = 0f
+                            bottomPct = 0f
+                        },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                    ) {
+                        Text("Reset", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+
+                LabeledSlider(
+                    label = "Right Margin",
+                    valueText = "+${rightPct.roundToInt()}%",
+                    value = rightPct,
+                    range = 0f..200f,
+                    onValueChange = { rightPct = it },
+                )
+                LabeledSlider(
+                    label = "Left Margin",
+                    valueText = "+${leftPct.roundToInt()}%",
+                    value = leftPct,
+                    range = 0f..200f,
+                    onValueChange = { leftPct = it },
+                )
+                LabeledSlider(
+                    label = "Bottom Margin",
+                    valueText = "+${bottomPct.roundToInt()}%",
+                    value = bottomPct,
+                    range = 0f..200f,
+                    onValueChange = { bottomPct = it },
+                )
+                LabeledSlider(
+                    label = "Top Margin",
+                    valueText = "+${topPct.roundToInt()}%",
+                    value = topPct,
+                    range = 0f..200f,
+                    onValueChange = { topPct = it },
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Apply to all pages", style = MaterialTheme.typography.bodyMedium)
+                    Switch(checked = applyToAll, onCheckedChange = { applyToAll = it })
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val margins = PageMargins(
+                        left = contentW * (leftPct / 100f),
+                        top = contentH * (topPct / 100f),
+                        right = contentW * (rightPct / 100f),
+                        bottom = contentH * (bottomPct / 100f),
+                    )
+                    onApply(margins, applyToAll)
+                },
+            ) {
+                Text("Apply")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+/**
+ * Quick Add Page Dialog:
+ * - Position: Before / After / Last page
+ * - Actions: Add Blank Page, Import Pages from Another PDF (all or range)
+ */
+@Composable
+fun AddPageDialog(
+    selectedExternalPdfUri: Uri?,
+    selectedExternalPdfName: String?,
+    selectedExternalPdfPageCount: Int,
+    onPickExternalPdf: () -> Unit,
+    onAddBlankPage: (PageInsertPosition) -> Unit,
+    onImportExternalPdfPages: (Uri, PageInsertPosition, pageRange: String?) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var position by remember { mutableStateOf(PageInsertPosition.AFTER) }
+    var importAllPages by remember { mutableStateOf(true) }
+    var rangeText by remember { mutableStateOf("1") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Add Page") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text("Insert Position", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        PageInsertPosition.BEFORE to "Before",
+                        PageInsertPosition.AFTER to "After",
+                        PageInsertPosition.LAST to "Last",
+                    ).forEach { (pos, label) ->
+                        FilterChip(
+                            selected = position == pos,
+                            onClick = { position = pos },
+                            label = { Text(label) },
+                        )
+                    }
+                }
+
+                HorizontalDivider()
+
+                Button(
+                    onClick = { onAddBlankPage(position) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.NoteAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Add Blank Page")
+                }
+
+                HorizontalDivider()
+
+                Text("Import Pages from Another PDF", style = MaterialTheme.typography.labelLarge)
+                OutlinedButton(
+                    onClick = onPickExternalPdf,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Filled.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(selectedExternalPdfName ?: "Choose PDF File…")
+                }
+
+                if (selectedExternalPdfUri != null) {
+                    Text(
+                        text = "Detected $selectedExternalPdfPageCount page(s)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("Import all pages", style = MaterialTheme.typography.bodyMedium)
+                        Switch(checked = importAllPages, onCheckedChange = { importAllPages = it })
+                    }
+                    if (!importAllPages) {
+                        OutlinedTextField(
+                            value = rangeText,
+                            onValueChange = { rangeText = it },
+                            label = { Text("Pages (e.g. 1-3, 5)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    Button(
+                        onClick = {
+                            onImportExternalPdfPages(
+                                selectedExternalPdfUri,
+                                position,
+                                if (importAllPages) null else rangeText,
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Insert Selected PDF Pages")
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        },
+    )
+}
+
+/**
+ * Quick Jump to Page (1..N) Dialog.
+ */
+@Composable
+fun JumpToPageDialog(
+    currentPageNumber: Int,
+    totalPages: Int,
+    onJump: (zeroBasedIndex: Int) -> Unit,
+    onOpenOverview: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var input by remember { mutableStateOf(currentPageNumber.toString()) }
+    val parsed = input.trim().toIntOrNull()
+    val isValid = parsed != null && parsed in 1..totalPages
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Jump to Page") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it.filter(Char::isDigit).take(5) },
+                    label = { Text("Page Number (1–$totalPages)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    isError = input.isNotEmpty() && !isValid,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedButton(
+                    onClick = onOpenOverview,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Open Document Overview Grid")
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = isValid,
+                onClick = {
+                    if (parsed != null) onJump(parsed - 1)
+                },
+            ) {
+                Text("Go")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+/**
+ * Full-screen lazy-loaded Document Overview Grid (150+ pages friendly):
+ * - All Pages / Bookmarks filter tab
+ * - Tap to jump
+ * - Drag-and-drop reorder (long-press drag) + crisp move backward/forward controls
+ * - Rotate 90°, Duplicate, Soft-delete (with Undo), and Toggle Bookmark
+ */
+@Composable
+fun DocumentOverviewScreen(
+    pages: List<VirtualPage>,
+    currentPageIndex: Int,
+    primaryPdfSource: String?,
+    pdfController: PdfDocumentController,
+    onJumpToPage: (Int) -> Unit,
+    onReorderPage: (fromIndex: Int, toIndex: Int) -> Unit,
+    onRotatePage: (String) -> Unit,
+    onDuplicatePage: (String) -> Unit,
+    onDeletePage: (String) -> Unit,
+    onToggleBookmark: (String) -> Unit,
+    onAddPage: () -> Unit,
+    onClose: () -> Unit,
+) {
+    var selectedTab by remember { mutableIntStateOf(0) } // 0 = All Pages, 1 = Bookmarks
+    val gridState = rememberLazyGridState()
+    var draggingPageIndex by remember { mutableStateOf<Int?>(null) }
+
+    val displayedEntries = remember(pages, selectedTab) {
+        if (selectedTab == 0) {
+            pages.mapIndexed { idx, p -> idx to p }
+        } else {
+            pages.mapIndexedNotNull { idx, p -> if (p.isBookmarked) idx to p else null }
+        }
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxSize()
+            .zIndex(18f),
+        color = MaterialTheme.colorScheme.background,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .safeDrawingPadding(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column {
+                    Text(
+                        text = "Document Overview",
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                    )
+                    Text(
+                        text = "${pages.size} pages • Long-press or use arrows to reorder",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(onClick = onAddPage) {
+                        Icon(Icons.AutoMirrored.Filled.NoteAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Add Page")
+                    }
+                    IconButton(onClick = onClose) {
+                        Icon(Icons.Filled.Close, contentDescription = "Close Overview")
+                    }
+                }
+            }
+
+            TabRow(selectedTabIndex = selectedTab) {
+                Tab(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    text = { Text("All Pages (${pages.size})") },
+                )
+                val bookmarkCount = pages.count { it.isBookmarked }
+                Tab(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    text = { Text("Bookmarks ($bookmarkCount)") },
+                )
+            }
+
+            if (displayedEntries.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = "No bookmarked pages yet. Tap the star/bookmark icon on any page.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            } else {
+                LazyVerticalGrid(
+                    state = gridState,
+                    columns = GridCells.Adaptive(minSize = 156.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .pointerInput(selectedTab, pages.size) {
+                            if (selectedTab != 0) return@pointerInput
+                            detectDragGesturesAfterLongPress(
+                                onDragStart = { offset ->
+                                    val hit = gridState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
+                                        offset.x >= item.offset.x &&
+                                            offset.x <= item.offset.x + item.size.width &&
+                                            offset.y >= item.offset.y &&
+                                            offset.y <= item.offset.y + item.size.height
+                                    }
+                                    draggingPageIndex = hit?.index
+                                },
+                                onDragEnd = { draggingPageIndex = null },
+                                onDragCancel = { draggingPageIndex = null },
+                                onDrag = { change, _ ->
+                                    val from = draggingPageIndex ?: return@detectDragGesturesAfterLongPress
+                                    val pos = change.position
+                                    val target = gridState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
+                                        pos.x >= item.offset.x &&
+                                            pos.x <= item.offset.x + item.size.width &&
+                                            pos.y >= item.offset.y &&
+                                            pos.y <= item.offset.y + item.size.height
+                                    }?.index
+                                    if (target != null && target != from) {
+                                        change.consume()
+                                        onReorderPage(from, target)
+                                        draggingPageIndex = target
+                                    }
+                                },
+                            )
+                        },
+                    contentPadding = PaddingValues(14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    itemsIndexed(displayedEntries, key = { _, pair -> pair.second.id }) { _, (actualIdx, page) ->
+                        PageThumbnailCard(
+                            page = page,
+                            pageIndex = actualIdx,
+                            totalPages = pages.size,
+                            isCurrent = actualIdx == currentPageIndex,
+                            isDragging = draggingPageIndex == actualIdx,
+                            allowReorder = selectedTab == 0,
+                            primaryPdfSource = primaryPdfSource,
+                            pdfController = pdfController,
+                            onTap = { onJumpToPage(actualIdx) },
+                            onMoveLeft = { onReorderPage(actualIdx, actualIdx - 1) },
+                            onMoveRight = { onReorderPage(actualIdx, actualIdx + 1) },
+                            onRotate = { onRotatePage(page.id) },
+                            onDuplicate = { onDuplicatePage(page.id) },
+                            onDelete = { onDeletePage(page.id) },
+                            onToggleBookmark = { onToggleBookmark(page.id) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PageThumbnailCard(
+    page: VirtualPage,
+    pageIndex: Int,
+    totalPages: Int,
+    isCurrent: Boolean,
+    isDragging: Boolean,
+    allowReorder: Boolean,
+    primaryPdfSource: String?,
+    pdfController: PdfDocumentController,
+    onTap: () -> Unit,
+    onMoveLeft: () -> Unit,
+    onMoveRight: () -> Unit,
+    onRotate: () -> Unit,
+    onDuplicate: () -> Unit,
+    onDelete: () -> Unit,
+    onToggleBookmark: () -> Unit,
+) {
+    var thumbBitmap by remember(page.id, page.rotation, page.pdfSourcePageIndex) {
+        mutableStateOf<Bitmap?>(null)
+    }
+    val source = page.pdfSourcePath ?: primaryPdfSource
+    val pdfIdx = page.pdfSourcePageIndex
+
+    LaunchedEffect(source, pdfIdx, page.rotation) {
+        thumbBitmap = if (source != null && pdfIdx != null) {
+            pdfController.getOrRenderThumbnail(
+                sourceUriOrPath = source,
+                pdfPageIndex = pdfIdx,
+                rotationDegrees = page.rotation,
+                maxDimensionPx = 220,
+            )
+        } else {
+            null
+        }
+    }
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                width = if (isDragging || isCurrent) 2.dp else 1.dp,
+                color = when {
+                    isDragging -> MaterialTheme.colorScheme.tertiary
+                    isCurrent -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.outlineVariant
+                },
+                shape = RoundedCornerShape(12.dp),
+            )
+            .clickable(onClick = onTap),
+        shape = RoundedCornerShape(12.dp),
+        elevation = CardDefaults.cardElevation(defaultElevation = if (isDragging) 8.dp else 2.dp),
+    ) {
+        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(0.75f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color.White),
+                contentAlignment = Alignment.Center,
+            ) {
+                val bmp = thumbBitmap
+                if (bmp != null && !bmp.isRecycled) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = "Page ${pageIndex + 1}",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(
+                            imageVector = if (pdfIdx != null) Icons.Filled.PictureAsPdf else Icons.Filled.Description,
+                            contentDescription = null,
+                            tint = Color(0xFF94A3B8),
+                            modifier = Modifier.size(28.dp),
+                        )
+                        Text(
+                            text = if (pdfIdx != null) "PDF" else "Blank Page",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF64748B),
+                        )
+                    }
+                }
+
+                // Page number pill
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+                    shape = RoundedCornerShape(6.dp),
+                ) {
+                    Text(
+                        text = "${pageIndex + 1}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+
+                // Bookmark icon
+                IconButton(
+                    onClick = onToggleBookmark,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(32.dp),
+                ) {
+                    Icon(
+                        imageVector = if (page.isBookmarked) Icons.Filled.Bookmark else Icons.Filled.BookmarkBorder,
+                        contentDescription = "Bookmark",
+                        tint = if (page.isBookmarked) Color(0xFFF59E0B) else Color(0xFF64748B),
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+
+            // Action strip: Reorder, Rotate, Duplicate, Soft-delete
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (allowReorder) {
+                    IconButton(
+                        onClick = onMoveLeft,
+                        enabled = pageIndex > 0,
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Move Earlier", modifier = Modifier.size(15.dp))
+                    }
+                    IconButton(
+                        onClick = onMoveRight,
+                        enabled = pageIndex < totalPages - 1,
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Move Later", modifier = Modifier.size(15.dp))
+                    }
+                }
+                IconButton(onClick = onRotate, modifier = Modifier.size(28.dp)) {
+                    Icon(Icons.AutoMirrored.Filled.RotateRight, contentDescription = "Rotate 90°", modifier = Modifier.size(16.dp))
+                }
+                IconButton(onClick = onDuplicate, modifier = Modifier.size(28.dp)) {
+                    Icon(Icons.Filled.ContentCopy, contentDescription = "Duplicate", modifier = Modifier.size(15.dp))
+                }
+                IconButton(
+                    onClick = onDelete,
+                    enabled = totalPages > 1,
+                    modifier = Modifier.size(28.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.Delete,
+                        contentDescription = "Delete Page",
+                        tint = if (totalPages > 1) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.25f),
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+private enum class ExportModeOption {
+    FULL_PDF,
+    RANGE_PDF,
+    CURRENT_IMAGE,
+}
+
+/**
+ * 3-Mode Export Dialog with Vector PDF output, Current Page PNG/JPG output,
+ * Save to Storage (SAF), and Share / Open in PdfLab (FileProvider + ACTION_SEND).
+ */
+@Composable
+fun ExportDialog(
+    isPdfDocument: Boolean,
+    currentPageNumber: Int,
+    totalPages: Int,
+    isExporting: Boolean,
+    progressText: String?,
+    exportResult: ExportResult?,
+    onExportFullPdf: (includeAnnotations: Boolean) -> Unit,
+    onExportRangePdf: (range: String, includeAnnotations: Boolean) -> Unit,
+    onExportCurrentImage: (ImageExportFormat, scale: Float, includeAnnotations: Boolean) -> Unit,
+    onSaveToStorage: (ExportResult) -> Unit,
+    onShareToPdfLab: (ExportResult) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var mode by remember {
+        mutableStateOf(if (isPdfDocument) ExportModeOption.FULL_PDF else ExportModeOption.CURRENT_IMAGE)
+    }
+    var rangeInput by remember { mutableStateOf("1-$totalPages") }
+    var includeAnnotations by remember { mutableStateOf(true) }
+    var imageFormat by remember { mutableStateOf(ImageExportFormat.PNG) }
+    var imageScale by remember { mutableFloatStateOf(2f) }
+
+    val rangeValidation = remember(rangeInput, totalPages) {
+        PageRangeParser.parse(rangeInput, totalPages)
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!isExporting) onDismiss() },
+        title = { Text("Export & Share") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (isPdfDocument) {
+                        FilterChip(
+                            selected = mode == ExportModeOption.FULL_PDF,
+                            onClick = { mode = ExportModeOption.FULL_PDF },
+                            label = { Text("Full PDF") },
+                        )
+                        FilterChip(
+                            selected = mode == ExportModeOption.RANGE_PDF,
+                            onClick = { mode = ExportModeOption.RANGE_PDF },
+                            label = { Text("Pages PDF") },
+                        )
+                    }
+                    FilterChip(
+                        selected = mode == ExportModeOption.CURRENT_IMAGE,
+                        onClick = { mode = ExportModeOption.CURRENT_IMAGE },
+                        label = { Text("Page Image") },
+                    )
+                }
+
+                when (mode) {
+                    ExportModeOption.FULL_PDF -> {
+                        Text(
+                            text = "Exports all $totalPages page(s) as a lossless vector PDF preserving margins, rotations, and editable vector ink paths.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    ExportModeOption.RANGE_PDF -> {
+                        OutlinedTextField(
+                            value = rangeInput,
+                            onValueChange = { rangeInput = it },
+                            label = { Text("Page Range (e.g. 1-5, 8)") },
+                            singleLine = true,
+                            isError = rangeValidation is PageRangeResult.Invalid,
+                            supportingText = {
+                                when (rangeValidation) {
+                                    is PageRangeResult.Valid ->
+                                        Text("${rangeValidation.zeroBasedIndices.size} page(s) selected")
+                                    is PageRangeResult.Invalid ->
+                                        Text(rangeValidation.message)
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
+                    ExportModeOption.CURRENT_IMAGE -> {
+                        Text(
+                            text = "Exports Page $currentPageNumber as a crisp raster image.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ImageExportFormat.entries.forEach { fmt ->
+                                FilterChip(
+                                    selected = imageFormat == fmt,
+                                    onClick = { imageFormat = fmt },
+                                    label = { Text(fmt.name) },
+                                )
+                            }
+                            FilterChip(
+                                selected = imageScale == 1f,
+                                onClick = { imageScale = 1f },
+                                label = { Text("1x") },
+                            )
+                            FilterChip(
+                                selected = imageScale == 2f,
+                                onClick = { imageScale = 2f },
+                                label = { Text("2x HD") },
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Include Annotations", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = if (includeAnnotations) "Export with all strokes" else "Original pages only (no ink)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(checked = includeAnnotations, onCheckedChange = { includeAnnotations = it })
+                }
+
+                if (isExporting) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Text(
+                            text = progressText ?: "Exporting…",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+
+                if (exportResult != null && !isExporting) {
+                    HorizontalDivider()
+                    Text(
+                        text = "Ready: ${exportResult.suggestedFileName}",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { onSaveToStorage(exportResult) },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Filled.SaveAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Save")
+                        }
+                        Button(
+                            onClick = { onShareToPdfLab(exportResult) },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Filled.IosShare, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Share / PdfLab")
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (exportResult == null) {
+                Button(
+                    enabled = !isExporting &&
+                        (mode != ExportModeOption.RANGE_PDF || rangeValidation is PageRangeResult.Valid),
+                    onClick = {
+                        when (mode) {
+                            ExportModeOption.FULL_PDF -> onExportFullPdf(includeAnnotations)
+                            ExportModeOption.RANGE_PDF -> onExportRangePdf(rangeInput, includeAnnotations)
+                            ExportModeOption.CURRENT_IMAGE ->
+                                onExportCurrentImage(imageFormat, imageScale, includeAnnotations)
+                        }
+                    },
+                ) {
+                    Text("Export")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !isExporting, onClick = onDismiss) {
+                Text(if (exportResult != null) "Done" else "Cancel")
+            }
+        },
+    )
+}

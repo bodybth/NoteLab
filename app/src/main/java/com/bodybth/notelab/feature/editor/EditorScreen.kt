@@ -1,18 +1,33 @@
 package com.bodybth.notelab.feature.editor
 
+import android.content.Intent
+import android.net.Uri
 import android.view.Window
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Snackbar
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -22,28 +37,35 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
+import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.bodybth.notelab.core.engine.NoteCanvasView
+import com.bodybth.notelab.core.model.BrowsingMode
 import com.bodybth.notelab.core.model.DockEdge
+import com.bodybth.notelab.core.model.DocumentMode
+import com.bodybth.notelab.core.model.PdfImportMode
+import com.bodybth.notelab.core.pdf.ExportResult
 import com.bodybth.notelab.core.storage.WalRecord
 import com.bodybth.notelab.feature.settings.SettingsScreen
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
- * Main Phase 1 Infinite Canvas Editor Screen.
- * Hosts [NoteCanvasView] inside [AndroidView] and pushes tool/settings changes imperatively
- * without causing Compose recomposition during `ACTION_MOVE`.
+ * Unified Phase 1 + Phase 2 Editor Screen supporting both Infinite Canvas and Multi-Page PDFs.
+ * Hosts [NoteCanvasView] inside [AndroidView] with zero Compose recomposition during `ACTION_MOVE`.
  */
 @Composable
 fun EditorScreen(
@@ -51,26 +73,89 @@ fun EditorScreen(
     window: Window?,
     onBack: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val perfSnapshot by viewModel.performanceMonitor.snapshot.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var canvasViewRef by remember { mutableStateOf<NoteCanvasView?>(null) }
     var lastAppliedLoadVersion by remember { mutableIntStateOf(0) }
+    var lastAppliedLayoutVersion by remember { mutableIntStateOf(0) }
+    var lastAppliedJumpEventId by remember { mutableIntStateOf(0) }
+
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameDraft by remember { mutableStateOf("") }
 
-    // Flush atomic page snapshot on Activity.onPause() for zero data loss
+    // External PDF import state inside AddPageDialog
+    var externalAddPdfUri by remember { mutableStateOf<Uri?>(null) }
+    var externalAddPdfName by remember { mutableStateOf<String?>(null) }
+    var externalAddPdfCount by remember { mutableIntStateOf(0) }
+
+    // Pending SAF Save target for exported file
+    var pendingSaveExport by remember { mutableStateOf<ExportResult?>(null) }
+
+    val relinkPdfLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.relinkPdf(uri, PdfImportMode.INTERNAL_COPY)
+        }
+    }
+
+    val pickExternalPdfForInsertLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            externalAddPdfUri = uri
+            externalAddPdfName = viewModel.pdfImportManager.inspectIncomingUri(uri, fromExternalIntent = false).displayName
+            scope.launch {
+                externalAddPdfCount = viewModel.pdfImportManager.inspectPageCount(uri)
+            }
+        }
+    }
+
+    val savePdfExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/pdf"),
+    ) { destUri ->
+        val src = pendingSaveExport
+        pendingSaveExport = null
+        if (destUri != null && src != null) {
+            viewModel.saveExportedFileToUri(src.file, destUri)
+        }
+    }
+
+    val savePngExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("image/png"),
+    ) { destUri ->
+        val src = pendingSaveExport
+        pendingSaveExport = null
+        if (destUri != null && src != null) {
+            viewModel.saveExportedFileToUri(src.file, destUri)
+        }
+    }
+
+    val saveJpgExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("image/jpeg"),
+    ) { destUri ->
+        val src = pendingSaveExport
+        pendingSaveExport = null
+        if (destUri != null && src != null) {
+            viewModel.saveExportedFileToUri(src.file, destUri)
+        }
+    }
+
+    // Flush atomic page snapshots on Activity.onPause() for zero data loss
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) {
-                viewModel.flushSnapshotNow()
+                viewModel.flushAllSnapshotsNow()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            viewModel.flushSnapshotNow()
+            viewModel.flushAllSnapshotsNow()
         }
     }
 
@@ -102,42 +187,91 @@ fun EditorScreen(
         view.updateUserSettings(uiState.settings)
     }
 
-    // Load page snapshot into NoteCanvasView when ready
-    LaunchedEffect(uiState.loadVersion, canvasViewRef) {
+    // Push Smart Dark Mode imperatively
+    LaunchedEffect(uiState.document?.smartDarkMode, canvasViewRef) {
         val view = canvasViewRef ?: return@LaunchedEffect
-        val snapshot = uiState.loadedSnapshot ?: return@LaunchedEffect
+        val dark = uiState.document?.smartDarkMode ?: false
+        view.updateSmartDarkMode(dark)
+    }
+
+    // Load document or update multi-page layout into NoteCanvasView
+    LaunchedEffect(uiState.loadVersion, uiState.layoutVersion, canvasViewRef) {
+        val view = canvasViewRef ?: return@LaunchedEffect
         val doc = uiState.document ?: return@LaunchedEffect
-        if (uiState.loadVersion != lastAppliedLoadVersion) {
-            lastAppliedLoadVersion = uiState.loadVersion
-            view.loadPageSnapshot(
-                snapshot = snapshot,
+        val isFreshLoad = uiState.loadVersion != lastAppliedLoadVersion
+        val isLayoutChange = uiState.layoutVersion != lastAppliedLayoutVersion
+        if (!isFreshLoad && !isLayoutChange) return@LaunchedEffect
+
+        lastAppliedLoadVersion = uiState.loadVersion
+        lastAppliedLayoutVersion = uiState.layoutVersion
+
+        if (doc.mode == DocumentMode.INFINITE_CANVAS) {
+            val snapshot = uiState.loadedInfiniteSnapshot ?: return@LaunchedEffect
+            if (isFreshLoad) {
+                view.loadInfinitePageSnapshot(
+                    snapshot = snapshot,
+                    initialViewportX = doc.lastViewportX,
+                    initialViewportY = doc.lastViewportY,
+                    initialZoom = doc.lastZoom,
+                )
+            }
+        } else {
+            view.loadMultiPageDocument(
+                pages = uiState.pages,
+                browsingMode = doc.browsingMode,
+                pdfSourceUri = doc.pdfSourceUri,
+                smartDarkMode = doc.smartDarkMode,
+                restoreViewport = isFreshLoad,
+                initialPageIndex = doc.lastPageIndex,
                 initialViewportX = doc.lastViewportX,
                 initialViewportY = doc.lastViewportY,
                 initialZoom = doc.lastZoom,
             )
-            viewModel.registerSnapshotProvider { view.buildCurrentSnapshot() }
+        }
+        viewModel.registerSnapshotProviders(
+            byPage = { pid -> view.buildSnapshotForPage(pid) },
+            allLoaded = { view.buildAllDirtySnapshots() },
+        )
+    }
+
+    // Handle Jump to Page events
+    LaunchedEffect(uiState.jumpToPageEvent, canvasViewRef) {
+        val view = canvasViewRef ?: return@LaunchedEffect
+        val evt = uiState.jumpToPageEvent ?: return@LaunchedEffect
+        if (evt.first != lastAppliedJumpEventId) {
+            lastAppliedJumpEventId = evt.first
+            view.jumpToPage(evt.second, preserveZoom = false)
         }
     }
 
-    // Auto-dismiss transient status banner (e.g. Stress Test complete)
-    LaunchedEffect(uiState.statusMessage) {
+    // Auto-dismiss transient status banner
+    LaunchedEffect(uiState.statusMessage, uiState.lastSoftDeletedPageId) {
         if (uiState.statusMessage != null) {
-            delay(2_500L)
+            delay(if (uiState.lastSoftDeletedPageId != null) 4_500L else 2_500L)
             viewModel.setStatusMessage(null)
         }
     }
 
+    val isPdfDoc = uiState.document?.mode == DocumentMode.PDF
+    val toolbarEdge = uiState.settings.toolbarEdge
+
     val toolbarContent: @Composable () -> Unit = {
         MainToolbar(
             title = uiState.document?.title ?: "Untitled Canvas",
+            isPdfDocument = isPdfDoc,
+            currentPageNumber = (uiState.currentPageIndex + 1).coerceIn(1, uiState.pages.size.coerceAtLeast(1)),
+            totalPageCount = uiState.pages.size.coerceAtLeast(1),
+            isCurrentPageBookmarked = uiState.currentPage?.isBookmarked == true,
+            browsingMode = uiState.document?.browsingMode ?: BrowsingMode.VERTICAL_CONTINUOUS,
+            smartDarkMode = uiState.document?.smartDarkMode == true,
             toolState = uiState.toolState,
             canUndo = uiState.canUndo,
             canRedo = uiState.canRedo,
             wristGuardEnabled = uiState.settings.wristGuardEnabled,
             floatingDockVisible = uiState.settings.showFloatingPenDock,
-            dockEdge = uiState.settings.toolbarEdge,
+            dockEdge = toolbarEdge,
             onBack = {
-                viewModel.flushSnapshotNow()
+                viewModel.flushAllSnapshotsNow()
                 onBack()
             },
             onTitleClick = {
@@ -151,6 +285,21 @@ fun EditorScreen(
             onToggleWristGuard = viewModel::toggleWristGuard,
             onToggleFloatingDock = viewModel::toggleFloatingPenDock,
             onOpenSettings = { viewModel.openPopover(ActivePopover.SETTINGS) },
+            onOpenJumpToPage = { viewModel.openPopover(ActivePopover.JUMP_TO_PAGE) },
+            onOpenOverview = { viewModel.openPopover(ActivePopover.DOCUMENT_OVERVIEW) },
+            onOpenPageMargins = { viewModel.openPopover(ActivePopover.PAGE_MARGINS) },
+            onOpenAddPage = {
+                externalAddPdfUri = null
+                externalAddPdfName = null
+                externalAddPdfCount = 0
+                viewModel.openPopover(ActivePopover.ADD_PAGE)
+            },
+            onToggleBookmark = {
+                uiState.currentPage?.let { viewModel.toggleBookmark(it.id) }
+            },
+            onSelectBrowsingMode = viewModel::setBrowsingMode,
+            onToggleSmartDarkMode = viewModel::toggleSmartDarkMode,
+            onOpenExport = { viewModel.openPopover(ActivePopover.EXPORT) },
         )
     }
 
@@ -164,6 +313,10 @@ fun EditorScreen(
             val containerWidthPx = with(density) { maxWidth.toPx() }
             val containerHeightPx = with(density) { maxHeight.toPx() }
 
+            // Compute safe insets inside canvasArea depending on which edge holds MainToolbar
+            val statusTopPx = if (toolbarEdge == DockEdge.TOP) 0f else WindowInsets.statusBars.getTop(density).toFloat()
+            val navBottomPx = if (toolbarEdge == DockEdge.BOTTOM) 0f else WindowInsets.navigationBars.getBottom(density).toFloat()
+
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
@@ -171,6 +324,8 @@ fun EditorScreen(
                         attachDependencies(
                             memoryGovernor = viewModel.memoryGovernor,
                             performanceMonitor = viewModel.performanceMonitor,
+                            pdfController = viewModel.pdfController,
+                            pageStorage = viewModel.noteRepository.pageStorage,
                             listener = object : NoteCanvasView.EngineListener {
                                 override fun onWalEvent(pageId: String, record: WalRecord) {
                                     viewModel.onWalEvent(pageId, record)
@@ -181,11 +336,20 @@ fun EditorScreen(
                                 }
 
                                 override fun onViewportCommitted(
+                                    pageIndex: Int,
                                     viewportX: Float,
                                     viewportY: Float,
                                     zoom: Float,
                                 ) {
-                                    viewModel.onViewportCommitted(viewportX, viewportY, zoom)
+                                    viewModel.onViewportCommitted(pageIndex, viewportX, viewportY, zoom)
+                                }
+
+                                override fun onActivePageChanged(pageIndex: Int, pageId: String) {
+                                    viewModel.onActivePageChanged(pageIndex)
+                                }
+
+                                override fun onPdfSourceMissing(sourceUriOrPath: String) {
+                                    viewModel.onPdfSourceMissing()
                                 }
                             },
                         )
@@ -193,6 +357,47 @@ fun EditorScreen(
                     }
                 },
             )
+
+            // Non-destructive "PDF Source Missing" Banner with Relink PDF button
+            if (uiState.isPdfSourceMissing) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .padding(12.dp)
+                        .zIndex(7f),
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shadowElevation = 4.dp,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.Warning,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Original linked PDF unavailable",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                            Text(
+                                text = "All your annotations are safe. Relink the PDF to restore pages.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                        Button(onClick = { relinkPdfLauncher.launch(arrayOf("application/pdf")) }) {
+                            Text("Relink PDF")
+                        }
+                    }
+                }
+            }
 
             if (uiState.isLoading) {
                 CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
@@ -208,21 +413,24 @@ fun EditorScreen(
                 )
             }
 
-            // Independent Floating Pen Dock
+            // Smooth 1:1 Draggable & Auto-Orienting Floating Pen Dock
             if (uiState.settings.showFloatingPenDock) {
                 FloatingPenDock(
                     presets = uiState.presets,
                     activePresetId = uiState.toolState.activePresetId,
-                    orientation = uiState.settings.floatingDockOrientation,
-                    initialOffsetX = uiState.settings.floatingDockOffsetX,
-                    initialOffsetY = uiState.settings.floatingDockOffsetY,
+                    persistedOrientation = uiState.settings.floatingDockOrientation,
+                    initialNormX = uiState.settings.floatingDockNormX,
+                    initialNormY = uiState.settings.floatingDockNormY,
                     containerWidthPx = containerWidthPx,
                     containerHeightPx = containerHeightPx,
+                    safeInsetTopPx = statusTopPx,
+                    safeInsetBottomPx = navBottomPx,
+                    safeInsetLeftPx = 0f,
+                    safeInsetRightPx = 0f,
                     onSelectPreset = viewModel::selectPreset,
                     onEditPreset = viewModel::startEditPreset,
                     onAddPreset = viewModel::startCreatePreset,
-                    onToggleOrientation = viewModel::toggleFloatingDockOrientation,
-                    onPositionCommitted = viewModel::updateFloatingDockPosition,
+                    onDockStateCommitted = viewModel::commitFloatingDockState,
                 )
             }
 
@@ -235,7 +443,7 @@ fun EditorScreen(
                     onSelectQuickColor = viewModel::applyColorToActiveTool,
                     onOpenColorPalette = { viewModel.openPopover(ActivePopover.COLOR_PALETTE) },
                     onUpdateEraserRadius = viewModel::updateEraserRadius,
-                    onClearPage = { canvasViewRef?.clearPage() },
+                    onClearPage = { canvasViewRef?.clearCurrentPage() },
                     onDismiss = viewModel::dismissPopovers,
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -276,7 +484,7 @@ fun EditorScreen(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        when (uiState.settings.toolbarEdge) {
+        when (toolbarEdge) {
             DockEdge.TOP -> Column(modifier = Modifier.fillMaxSize()) {
                 toolbarContent()
                 canvasArea(Modifier.weight(1f).fillMaxWidth())
@@ -295,6 +503,31 @@ fun EditorScreen(
             }
         }
 
+        // Document Overview Grid Overlay
+        if (uiState.activePopover == ActivePopover.DOCUMENT_OVERVIEW && isPdfDoc) {
+            DocumentOverviewScreen(
+                pages = uiState.pages,
+                currentPageIndex = uiState.currentPageIndex,
+                primaryPdfSource = uiState.document?.pdfSourceUri,
+                pdfController = viewModel.pdfController,
+                onJumpToPage = viewModel::jumpToPage,
+                onReorderPage = viewModel::reorderPage,
+                onRotatePage = { pid ->
+                    viewModel.rotatePage(pid) { canvasViewRef?.invalidatePdfPageTiles(it) }
+                },
+                onDuplicatePage = viewModel::duplicatePage,
+                onDeletePage = viewModel::softDeletePage,
+                onToggleBookmark = viewModel::toggleBookmark,
+                onAddPage = {
+                    externalAddPdfUri = null
+                    externalAddPdfName = null
+                    externalAddPdfCount = 0
+                    viewModel.openPopover(ActivePopover.ADD_PAGE)
+                },
+                onClose = viewModel::dismissPopovers,
+            )
+        }
+
         // Split-Pane Settings Overlay
         if (uiState.activePopover == ActivePopover.SETTINGS) {
             var memoryRefreshTick by remember { mutableIntStateOf(0) }
@@ -305,33 +538,116 @@ fun EditorScreen(
                 onUpdateSettings = viewModel::updateSettings,
                 onRunStressTest = {
                     val total = canvasViewRef?.generateStressTestStrokes(5_000) ?: 0
-                    viewModel.flushSnapshotNow()
+                    viewModel.flushAllSnapshotsNow()
                     viewModel.dismissPopovers()
                     viewModel.setStatusMessage("Stress test added 5,000 strokes (total: $total)")
                 },
                 onClearTileCache = {
                     canvasViewRef?.clearTileCache()
+                    viewModel.pdfController.clearThumbnails()
                     memoryRefreshTick++
-                    viewModel.setStatusMessage("Tile cache cleared")
+                    viewModel.setStatusMessage("Ink & PDF tile caches cleared")
                 },
                 onClose = viewModel::dismissPopovers,
             )
         }
 
-        // Status snackbar visible over both canvas and Settings overlay
+        // Status snackbar (with Undo button for soft-deleted pages!)
         uiState.statusMessage?.let { msg ->
             Snackbar(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(16.dp)
                     .zIndex(25f),
+                action = if (uiState.lastSoftDeletedPageId != null) {
+                    {
+                        TextButton(onClick = viewModel::undoSoftDeletePage) {
+                            Text("UNDO")
+                        }
+                    }
+                } else {
+                    null
+                },
             ) {
                 Text(msg)
             }
         }
     }
 
-    // Preset Editor Dialog (Add / Edit / Reorder / Delete + Full Color Palette)
+    // Page Margins Dialog
+    if (uiState.activePopover == ActivePopover.PAGE_MARGINS) {
+        uiState.currentPage?.let { activePage ->
+            PageMarginsDialog(
+                page = activePage,
+                onApply = viewModel::updatePageMargins,
+                onDismiss = viewModel::dismissPopovers,
+            )
+        }
+    }
+
+    // Add Page Dialog
+    if (uiState.activePopover == ActivePopover.ADD_PAGE) {
+        AddPageDialog(
+            selectedExternalPdfUri = externalAddPdfUri,
+            selectedExternalPdfName = externalAddPdfName,
+            selectedExternalPdfPageCount = externalAddPdfCount,
+            onPickExternalPdf = { pickExternalPdfForInsertLauncher.launch(arrayOf("application/pdf")) },
+            onAddBlankPage = viewModel::addBlankPage,
+            onImportExternalPdfPages = viewModel::importPagesFromAnotherPdf,
+            onDismiss = viewModel::dismissPopovers,
+        )
+    }
+
+    // Jump to Page Dialog
+    if (uiState.activePopover == ActivePopover.JUMP_TO_PAGE && isPdfDoc) {
+        JumpToPageDialog(
+            currentPageNumber = (uiState.currentPageIndex + 1).coerceIn(1, uiState.pages.size.coerceAtLeast(1)),
+            totalPages = uiState.pages.size.coerceAtLeast(1),
+            onJump = viewModel::jumpToPage,
+            onOpenOverview = { viewModel.openPopover(ActivePopover.DOCUMENT_OVERVIEW) },
+            onDismiss = viewModel::dismissPopovers,
+        )
+    }
+
+    // Export Dialog (Vector PDF + Page Image + Save to Storage + Share to PdfLab)
+    if (uiState.activePopover == ActivePopover.EXPORT) {
+        ExportDialog(
+            isPdfDocument = isPdfDoc,
+            currentPageNumber = (uiState.currentPageIndex + 1).coerceIn(1, uiState.pages.size.coerceAtLeast(1)),
+            totalPages = uiState.pages.size.coerceAtLeast(1),
+            isExporting = uiState.isExporting,
+            progressText = uiState.exportProgressText,
+            exportResult = uiState.lastExportResult,
+            onExportFullPdf = viewModel::exportFullPdf,
+            onExportRangePdf = viewModel::exportRangePdf,
+            onExportCurrentImage = viewModel::exportCurrentPageImage,
+            onSaveToStorage = { exported ->
+                pendingSaveExport = exported
+                when (exported.mimeType) {
+                    "application/pdf" -> savePdfExportLauncher.launch(exported.suggestedFileName)
+                    "image/png" -> savePngExportLauncher.launch(exported.suggestedFileName)
+                    else -> saveJpgExportLauncher.launch(exported.suggestedFileName)
+                }
+            },
+            onShareToPdfLab = { exported ->
+                val contentUri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    exported.file,
+                )
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = exported.mimeType
+                    putExtra(Intent.EXTRA_STREAM, contentUri)
+                    putExtra(Intent.EXTRA_SUBJECT, exported.suggestedFileName)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(shareIntent, "Share / Open in PdfLab"))
+            },
+            onDismiss = viewModel::dismissPopovers,
+        )
+    }
+
+    // Preset Editor Dialog
     uiState.editingPreset?.let { preset ->
         val idx = uiState.presets.indexOfFirst { it.id == preset.id }
         PresetEditorDialog(
@@ -355,7 +671,7 @@ fun EditorScreen(
     if (showRenameDialog) {
         AlertDialog(
             onDismissRequest = { showRenameDialog = false },
-            title = { Text("Rename Canvas") },
+            title = { Text("Rename Document") },
             text = {
                 OutlinedTextField(
                     value = renameDraft,

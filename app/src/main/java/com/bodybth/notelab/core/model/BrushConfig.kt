@@ -170,6 +170,11 @@ enum class DockOrientation {
     VERTICAL,
 }
 
+enum class PdfRenderQuality {
+    HIGH_ARGB_8888,
+    MEMORY_SAVER_RGB_565,
+}
+
 data class UserSettings(
     val antiPalmGraceMs: Long = 80L,
     val antiPalmDistanceDp: Float = 12f,
@@ -182,12 +187,13 @@ data class UserSettings(
     val toolbarEdge: DockEdge = DockEdge.TOP,
     val showFloatingPenDock: Boolean = true,
     val floatingDockOrientation: DockOrientation = DockOrientation.HORIZONTAL,
-    val floatingDockOffsetX: Float = 24f,
-    val floatingDockOffsetY: Float = 96f,
+    val floatingDockNormX: Float = 0.04f,
+    val floatingDockNormY: Float = 0.14f,
     val darkCanvasBackground: Boolean = false,
     val minZoom: Float = 0.25f,
     val maxZoom: Float = 8.0f,
     val showPerformanceOverlay: Boolean = false,
+    val pdfRenderQuality: PdfRenderQuality = PdfRenderQuality.HIGH_ARGB_8888,
     val penConfig: BrushConfig = BrushConfig(
         toolType = ToolType.PEN,
         colorArgb = 0xFF1A1C1E.toInt(),

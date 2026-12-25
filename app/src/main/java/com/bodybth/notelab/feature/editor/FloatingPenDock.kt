@@ -1,5 +1,8 @@
 package com.bodybth.notelab.feature.editor
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -11,7 +14,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -30,7 +32,6 @@ import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DragIndicator
 import androidx.compose.material.icons.filled.Palette
-import androidx.compose.material.icons.filled.ScreenRotationAlt
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
@@ -44,19 +45,27 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -65,80 +74,269 @@ import com.bodybth.notelab.core.model.DockOrientation
 import com.bodybth.notelab.core.model.PenPreset
 import com.bodybth.notelab.core.model.StrokeThickness
 import com.bodybth.notelab.core.model.ToolType
+import kotlinx.coroutines.launch
+import kotlin.math.min
 import kotlin.math.roundToInt
+
+/**
+ * Pure helper computing automatic Horizontal / Vertical dock orientation based on proximity
+ * to the 4 safe edges with hysteresis so the dock never jitters near screen corners.
+ */
+internal fun computeAutoDockOrientation(
+    centerX: Float,
+    centerY: Float,
+    safeMinX: Float,
+    safeMaxX: Float,
+    safeMinY: Float,
+    safeMaxY: Float,
+    currentOrientation: DockOrientation,
+    hysteresisPx: Float,
+): DockOrientation {
+    val distTop = (centerY - safeMinY).coerceAtLeast(0f)
+    val distBottom = (safeMaxY - centerY).coerceAtLeast(0f)
+    val distLeft = (centerX - safeMinX).coerceAtLeast(0f)
+    val distRight = (safeMaxX - centerX).coerceAtLeast(0f)
+
+    val verticalEdgeMin = min(distTop, distBottom) // closest to Top/Bottom -> HORIZONTAL
+    val horizontalEdgeMin = min(distLeft, distRight) // closest to Left/Right -> VERTICAL
+
+    return when (currentOrientation) {
+        DockOrientation.HORIZONTAL -> {
+            if (horizontalEdgeMin + hysteresisPx < verticalEdgeMin) {
+                DockOrientation.VERTICAL
+            } else {
+                DockOrientation.HORIZONTAL
+            }
+        }
+        DockOrientation.VERTICAL -> {
+            if (verticalEdgeMin + hysteresisPx < horizontalEdgeMin) {
+                DockOrientation.HORIZONTAL
+            } else {
+                DockOrientation.VERTICAL
+            }
+        }
+    }
+}
 
 /**
  * Independent, draggable Floating Pen Dock showing saved custom pen presets.
  *
- * Interaction:
- * - Tap inactive preset -> select it immediately.
- * - Tap already-active preset OR long-press any preset -> open Preset Editor (edit/reorder/delete).
- * - Uses [absoluteOffset] so dragging behaves consistently in both LTR and RTL locales.
+ * Phase 1.2 Improvements:
+ * - Smooth 1:1 continuous dragging at 60 FPS using root-space pointer coordinates (`localToRoot`)
+ *   and GPU-only `graphicsLayer` translation — completely immune to offset feedback loops or jumping.
+ * - Automatic Horizontal / Vertical orientation based on nearest safe screen edge with hysteresis,
+ *   immediate re-clamping after orientation flip, and persisted normalized `(0..1)` position.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun FloatingPenDock(
     presets: List<PenPreset>,
     activePresetId: String?,
-    orientation: DockOrientation,
-    initialOffsetX: Float,
-    initialOffsetY: Float,
+    persistedOrientation: DockOrientation,
+    initialNormX: Float,
+    initialNormY: Float,
     containerWidthPx: Float,
     containerHeightPx: Float,
+    safeInsetTopPx: Float,
+    safeInsetBottomPx: Float,
+    safeInsetLeftPx: Float,
+    safeInsetRightPx: Float,
     onSelectPreset: (PenPreset) -> Unit,
     onEditPreset: (PenPreset) -> Unit,
     onAddPreset: () -> Unit,
-    onToggleOrientation: () -> Unit,
-    onPositionCommitted: (Float, Float) -> Unit,
+    onDockStateCommitted: (normX: Float, normY: Float, orientation: DockOrientation) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var offsetX by remember(initialOffsetX) { mutableFloatStateOf(initialOffsetX) }
-    var offsetY by remember(initialOffsetY) { mutableFloatStateOf(initialOffsetY) }
+    val density = LocalDensity.current
+    val marginPx = with(density) { 10.dp.toPx() }
+    val hysteresisPx = with(density) { 36.dp.toPx() }
+    val scope = rememberCoroutineScope()
 
-    val maxX = (containerWidthPx - 120f).coerceAtLeast(16f)
-    val maxY = (containerHeightPx - 120f).coerceAtLeast(16f)
+    var dockSize by remember { mutableStateOf(IntSize.Zero) }
+    var currentOrientation by remember { mutableStateOf(persistedOrientation) }
+    var isDragging by remember { mutableStateOf(false) }
+    var initializedFromStore by remember { mutableStateOf(false) }
+
+    val animX = remember { Animatable(marginPx) }
+    val animY = remember { Animatable(marginPx) }
+
+    val safeMinX = safeInsetLeftPx + marginPx
+    val safeMinY = safeInsetTopPx + marginPx
+    val safeMaxRight = (containerWidthPx - safeInsetRightPx - marginPx).coerceAtLeast(safeMinX + 48f)
+    val safeMaxBottom = (containerHeightPx - safeInsetBottomPx - marginPx).coerceAtLeast(safeMinY + 48f)
+
+    val maxTopLeftX = (safeMaxRight - dockSize.width.toFloat()).coerceAtLeast(safeMinX)
+    val maxTopLeftY = (safeMaxBottom - dockSize.height.toFloat()).coerceAtLeast(safeMinY)
+
+    // Keep latest bounds & callbacks readable inside stable pointerInput(Unit)
+    val latestBounds by rememberUpdatedState(
+        Triple(
+            Pair(safeMinX, maxTopLeftX),
+            Pair(safeMinY, maxTopLeftY),
+            Pair(safeMaxRight, safeMaxBottom),
+        ),
+    )
+    val latestSize by rememberUpdatedState(dockSize)
+    val latestCommit by rememberUpdatedState(onDockStateCommitted)
+
+    // Sync initial persisted position once container & dock dimensions are known
+    LaunchedEffect(containerWidthPx, containerHeightPx, dockSize, initialNormX, initialNormY, persistedOrientation) {
+        if (containerWidthPx <= 0f || containerHeightPx <= 0f || dockSize == IntSize.Zero) return@LaunchedEffect
+        if (!isDragging) {
+            if (!initializedFromStore) {
+                currentOrientation = persistedOrientation
+                val targetX = safeMinX + initialNormX.coerceIn(0f, 1f) * (maxTopLeftX - safeMinX)
+                val targetY = safeMinY + initialNormY.coerceIn(0f, 1f) * (maxTopLeftY - safeMinY)
+                animX.snapTo(targetX.coerceIn(safeMinX, maxTopLeftX))
+                animY.snapTo(targetY.coerceIn(safeMinY, maxTopLeftY))
+                initializedFromStore = true
+            } else {
+                // Re-clamp cleanly whenever orientation flips or tablet rotates
+                val clampedX = animX.value.coerceIn(safeMinX, maxTopLeftX)
+                val clampedY = animY.value.coerceIn(safeMinY, maxTopLeftY)
+                if (clampedX != animX.value) animX.snapTo(clampedX)
+                if (clampedY != animY.value) animY.snapTo(clampedY)
+            }
+        }
+    }
+
+    var dockCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
     Surface(
         modifier = modifier
             .zIndex(5f)
-            .absoluteOffset {
-                IntOffset(
-                    x = offsetX.coerceIn(8f, maxX).roundToInt(),
-                    y = offsetY.coerceIn(8f, maxY).roundToInt(),
-                )
+            .graphicsLayer {
+                translationX = animX.value
+                translationY = animY.value
+            }
+            .onGloballyPositioned { coords -> dockCoords = coords }
+            .onSizeChanged { newSize ->
+                val oldSize = dockSize
+                dockSize = newSize
+                // Preserve dock center when orientation flips so it pivots smoothly in place
+                if (oldSize != IntSize.Zero && oldSize != newSize && initializedFromStore) {
+                    val centerX = animX.value + oldSize.width * 0.5f
+                    val centerY = animY.value + oldSize.height * 0.5f
+                    val newMaxX = (safeMaxRight - newSize.width).coerceAtLeast(safeMinX)
+                    val newMaxY = (safeMaxBottom - newSize.height).coerceAtLeast(safeMinY)
+                    val targetX = (centerX - newSize.width * 0.5f).coerceIn(safeMinX, newMaxX)
+                    val targetY = (centerY - newSize.height * 0.5f).coerceIn(safeMinY, newMaxY)
+                    scope.launch {
+                        animX.snapTo(targetX)
+                        animY.snapTo(targetY)
+                    }
+                }
             },
         shape = RoundedCornerShape(24.dp),
         tonalElevation = 6.dp,
         shadowElevation = 8.dp,
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
     ) {
-        val dragModifier = Modifier.pointerInput(maxX, maxY) {
+        val dragModifier = Modifier.pointerInput(Unit) {
+            var grabOffsetX = 0f
+            var grabOffsetY = 0f
             detectDragGestures(
-                onDragEnd = {
-                    onPositionCommitted(
-                        offsetX.coerceIn(8f, maxX),
-                        offsetY.coerceIn(8f, maxY),
-                    )
+                onDragStart = { localStart ->
+                    val coords = dockCoords ?: return@detectDragGestures
+                    val rootStart = coords.localToRoot(localStart)
+                    isDragging = true
+                    grabOffsetX = rootStart.x - animX.value
+                    grabOffsetY = rootStart.y - animY.value
                 },
-            ) { change, dragAmount ->
+                onDragCancel = {
+                    isDragging = false
+                },
+                onDragEnd = {
+                    isDragging = false
+                    val (xRange, yRange, maxEdges) = latestBounds
+                    val sz = latestSize
+                    val finalX = animX.value.coerceIn(xRange.first, xRange.second)
+                    val finalY = animY.value.coerceIn(yRange.first, yRange.second)
+                    val centerX = finalX + sz.width * 0.5f
+                    val centerY = finalY + sz.height * 0.5f
+                    val nextOrientation = computeAutoDockOrientation(
+                        centerX = centerX,
+                        centerY = centerY,
+                        safeMinX = xRange.first,
+                        safeMaxX = maxEdges.first,
+                        safeMinY = yRange.first,
+                        safeMaxY = maxEdges.second,
+                        currentOrientation = currentOrientation,
+                        hysteresisPx = hysteresisPx * 0.5f,
+                    )
+                    currentOrientation = nextOrientation
+                    scope.launch {
+                        launch {
+                            animX.animateTo(
+                                finalX,
+                                animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                            )
+                        }
+                        launch {
+                            animY.animateTo(
+                                finalY,
+                                animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                            )
+                        }
+                    }
+                    val spanX = (xRange.second - xRange.first).coerceAtLeast(1f)
+                    val spanY = (yRange.second - yRange.first).coerceAtLeast(1f)
+                    val normX = ((finalX - xRange.first) / spanX).coerceIn(0f, 1f)
+                    val normY = ((finalY - yRange.first) / spanY).coerceIn(0f, 1f)
+                    latestCommit(normX, normY, nextOrientation)
+                },
+            ) { change, _ ->
                 change.consume()
-                offsetX = (offsetX + dragAmount.x).coerceIn(8f, maxX)
-                offsetY = (offsetY + dragAmount.y).coerceIn(8f, maxY)
+                val coords = dockCoords ?: return@detectDragGestures
+                val rootPos = coords.localToRoot(change.position)
+                val (xRange, yRange, maxEdges) = latestBounds
+                val sz = latestSize
+                val nextX = (rootPos.x - grabOffsetX).coerceIn(xRange.first, xRange.second)
+                val nextY = (rootPos.y - grabOffsetY).coerceIn(yRange.first, yRange.second)
+                scope.launch {
+                    animX.snapTo(nextX)
+                    animY.snapTo(nextY)
+                }
+                val centerX = nextX + sz.width * 0.5f
+                val centerY = nextY + sz.height * 0.5f
+                val autoOrient = computeAutoDockOrientation(
+                    centerX = centerX,
+                    centerY = centerY,
+                    safeMinX = xRange.first,
+                    safeMaxX = maxEdges.first,
+                    safeMinY = yRange.first,
+                    safeMaxY = maxEdges.second,
+                    currentOrientation = currentOrientation,
+                    hysteresisPx = hysteresisPx,
+                )
+                if (autoOrient != currentOrientation) {
+                    currentOrientation = autoOrient
+                    // Re-anchor grab offset after flip so finger stays centered on drag handle
+                    grabOffsetX = rootPos.x - animX.value
+                    grabOffsetY = rootPos.y - animY.value
+                }
             }
         }
 
-        if (orientation == DockOrientation.HORIZONTAL) {
+        if (currentOrientation == DockOrientation.HORIZONTAL) {
             Row(
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Icon(
-                    imageVector = Icons.Filled.DragIndicator,
-                    contentDescription = "Drag Pen Dock",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = dragModifier.size(20.dp),
-                )
+                Box(
+                    modifier = dragModifier
+                        .size(28.dp)
+                        .clip(CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.DragIndicator,
+                        contentDescription = "Drag Pen Dock",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
                 presets.forEach { preset ->
                     val isSelected = preset.id == activePresetId
                     PresetCapsuleItem(
@@ -152,13 +350,6 @@ fun FloatingPenDock(
                 }
                 IconButton(onClick = onAddPreset, modifier = Modifier.size(32.dp)) {
                     Icon(Icons.Filled.Add, contentDescription = "Add Preset", modifier = Modifier.size(18.dp))
-                }
-                IconButton(onClick = onToggleOrientation, modifier = Modifier.size(32.dp)) {
-                    Icon(
-                        Icons.Filled.ScreenRotationAlt,
-                        contentDescription = "Switch Dock Orientation",
-                        modifier = Modifier.size(16.dp),
-                    )
                 }
             }
         } else {
@@ -167,12 +358,19 @@ fun FloatingPenDock(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Icon(
-                    imageVector = Icons.Filled.DragIndicator,
-                    contentDescription = "Drag Pen Dock",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = dragModifier.size(20.dp),
-                )
+                Box(
+                    modifier = dragModifier
+                        .size(28.dp)
+                        .clip(CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.DragIndicator,
+                        contentDescription = "Drag Pen Dock",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
                 presets.forEach { preset ->
                     val isSelected = preset.id == activePresetId
                     PresetCapsuleItem(
@@ -186,13 +384,6 @@ fun FloatingPenDock(
                 }
                 IconButton(onClick = onAddPreset, modifier = Modifier.size(32.dp)) {
                     Icon(Icons.Filled.Add, contentDescription = "Add Preset", modifier = Modifier.size(18.dp))
-                }
-                IconButton(onClick = onToggleOrientation, modifier = Modifier.size(32.dp)) {
-                    Icon(
-                        Icons.Filled.ScreenRotationAlt,
-                        contentDescription = "Switch Dock Orientation",
-                        modifier = Modifier.size(16.dp),
-                    )
                 }
             }
         }
@@ -349,7 +540,6 @@ fun PresetEditorDialog(
                     }
                 }
 
-                // Quick swatches + Full Color Palette launcher
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),

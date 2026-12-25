@@ -1,6 +1,9 @@
 package com.bodybth.notelab.core.engine
 
 import android.graphics.Canvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
@@ -8,12 +11,13 @@ import android.graphics.RectF
 import com.bodybth.notelab.core.model.StrokeElement
 import com.bodybth.notelab.core.model.ToolType
 import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Viewport transform state:
  *   `screenX = (worldX - viewportX) * zoom`
  *   `screenY = (worldY - viewportY) * zoom`
- * Where `(viewportX, viewportY)` is the world coordinate at screen top-left `(0, 0)`.
  */
 class ViewportState(
     var viewportX: Float = -200f,
@@ -29,9 +33,13 @@ class ViewportState(
 
 /**
  * Active in-progress stroke state owned and reused by [NoteCanvasView] (zero allocation).
+ * Coordinates in [pointBuffer] are stored in page-local anchored world coordinates.
  */
 class ActiveStrokeState {
     var isActive: Boolean = false
+    var targetPageId: String = ""
+    var targetOriginDocX: Float = 0f
+    var targetOriginDocY: Float = 0f
     var toolType: ToolType = ToolType.PEN
     var colorArgb: Int = 0xFF1A1C1E.toInt()
     var widthWorld: Float = 3.5f
@@ -54,11 +62,10 @@ class RenderStats {
 }
 
 /**
- * Renderer abstraction allowing [StandardDualLayerRenderer] in Phase 1 and an optional
- * `FrontBufferedRenderer` toggle in Phase 6 without refactoring [NoteCanvasView].
+ * Renderer abstraction supporting both Infinite Canvas (Phase 1) and Multi-Page PDFs (Phase 2).
  */
 interface CanvasRenderer {
-    fun render(
+    fun renderInfiniteCanvas(
         canvas: Canvas,
         viewWidth: Int,
         viewHeight: Int,
@@ -71,6 +78,23 @@ interface CanvasRenderer {
         statsOut: RenderStats,
     )
 
+    fun renderMultiPageDocument(
+        canvas: Canvas,
+        viewWidth: Int,
+        viewHeight: Int,
+        viewport: ViewportState,
+        layoutEngine: DocumentLayoutEngine,
+        primaryPdfSource: String?,
+        pdfTileCache: PdfTileCache?,
+        smartDarkMode: Boolean,
+        pageGridProvider: (pageId: String) -> SpatialGrid?,
+        totalLoadedStrokes: Int,
+        activeStroke: ActiveStrokeState,
+        eraserCursor: EraserCursorState,
+        surroundColor: Int,
+        statsOut: RenderStats,
+    )
+
     fun onStrokeCommitted(stroke: StrokeElement)
     fun onStrokesRemoved(strokes: List<StrokeElement>)
     fun onSceneReloaded()
@@ -79,10 +103,11 @@ interface CanvasRenderer {
 }
 
 /**
- * Phase 1 Dual-Layer Hardware-Accelerated Renderer:
- * - Static Layer: `512×512` tiled offscreen [TileCache] with dirty-tile invalidation.
- * - Active Layer: Draws the live in-progress stroke directly on the hardware-accelerated View Canvas
- *   for minimal input-to-draw latency.
+ * Phase 1 + Phase 2 Dual-Layer Hardware-Accelerated Renderer:
+ * - Infinite Canvas mode: `512×512` static Ink [TileCache] + HW Active Layer.
+ * - Multi-Page PDF mode: Viewport-only `512×512` [PdfTileCache] (with optional Smart Dark Mode
+ *   inversion + 180° hue-rotation ColorMatrix applied ONLY to PDF background bitmaps) +
+ *   expanded margin paper sheets + SpatialGrid-culled per-page strokes + HW Active Layer.
  */
 class StandardDualLayerRenderer(
     memoryGovernor: MemoryGovernor,
@@ -93,8 +118,34 @@ class StandardDualLayerRenderer(
     private val srcRect = Rect(0, 0, TileCache.TILE_SIZE_PX, TileCache.TILE_SIZE_PX)
     private val dstRectF = RectF()
     private val tileDrawPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val pdfDarkPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+        colorFilter = createSmartDarkColorFilter()
+    }
+
+    private val paperLightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xFFFFFFFF.toInt()
+    }
+    private val paperDarkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xFF1A1C22.toInt()
+    }
+    private val pageShadowBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f
+        color = 0x33000000
+    }
+    private val marginDividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.25f
+        color = 0x4464748B
+        pathEffect = DashPathEffect(floatArrayOf(8f, 6f), 0f)
+    }
+
     private val activePath = Path()
+    private val pageStrokePath = Path()
     private val visibleStrokeScratch = ArrayList<StrokeElement>(256)
+    private val visiblePagesScratch = ArrayList<LaidOutPage>(16)
 
     private val eraserFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -106,7 +157,7 @@ class StandardDualLayerRenderer(
         color = 0xCCEF5350.toInt()
     }
 
-    override fun render(
+    override fun renderInfiniteCanvas(
         canvas: Canvas,
         viewWidth: Int,
         viewHeight: Int,
@@ -154,7 +205,6 @@ class StandardDualLayerRenderer(
                     backgroundColor = backgroundColor,
                     spatialGrid = spatialGrid,
                 )
-                // Expand destination by 0.5px to avoid fractional hairline seams between tiles.
                 dstRectF.set(
                     tScreenLeft - 0.5f,
                     tScreenTop - 0.5f,
@@ -166,45 +216,9 @@ class StandardDualLayerRenderer(
             }
         }
 
-        // Active Layer: draw in-progress stroke directly on HW View Canvas
-        if (activeStroke.isActive && activeStroke.pointBuffer.pointCount > 0) {
-            StrokeSmoother.buildSmoothPath(
-                points = activeStroke.pointBuffer.rawArray,
-                pointCount = activeStroke.pointBuffer.pointCount,
-                outPath = activePath,
-            )
-            canvas.save()
-            canvas.scale(viewport.zoom, viewport.zoom)
-            canvas.translate(-viewport.viewportX, -viewport.viewportY)
-            paintHelper.drawPathStyled(
-                canvas = canvas,
-                path = activePath,
-                toolType = activeStroke.toolType,
-                colorArgb = activeStroke.colorArgb,
-                widthWorld = activeStroke.widthWorld,
-                opacity = activeStroke.opacity,
-                softness = activeStroke.softness,
-            )
-            canvas.restore()
-        }
+        drawActiveStroke(canvas, viewport, activeStroke, darkPdfMode = false)
+        drawEraserCursor(canvas, eraserCursor)
 
-        // Eraser visual cursor
-        if (eraserCursor.isVisible) {
-            canvas.drawCircle(
-                eraserCursor.screenX,
-                eraserCursor.screenY,
-                eraserCursor.radiusScreenPx,
-                eraserFillPaint,
-            )
-            canvas.drawCircle(
-                eraserCursor.screenX,
-                eraserCursor.screenY,
-                eraserCursor.radiusScreenPx,
-                eraserStrokePaint,
-            )
-        }
-
-        // Compute visible culled stroke count cheaply via SpatialGrid for PerformanceMonitor
         spatialGrid.queryRect(
             left = worldLeft,
             top = worldTop,
@@ -215,6 +229,231 @@ class StandardDualLayerRenderer(
         statsOut.totalStrokes = totalStrokes
         statsOut.visibleStrokes = visibleStrokeScratch.size + if (activeStroke.isActive) 1 else 0
         statsOut.tilesDrawn = tilesDrawn
+    }
+
+    override fun renderMultiPageDocument(
+        canvas: Canvas,
+        viewWidth: Int,
+        viewHeight: Int,
+        viewport: ViewportState,
+        layoutEngine: DocumentLayoutEngine,
+        primaryPdfSource: String?,
+        pdfTileCache: PdfTileCache?,
+        smartDarkMode: Boolean,
+        pageGridProvider: (pageId: String) -> SpatialGrid?,
+        totalLoadedStrokes: Int,
+        activeStroke: ActiveStrokeState,
+        eraserCursor: EraserCursorState,
+        surroundColor: Int,
+        statsOut: RenderStats,
+    ) {
+        if (viewWidth <= 0 || viewHeight <= 0) return
+
+        pdfTileCache?.beginFrame()
+        canvas.drawColor(surroundColor)
+
+        val viewDocLeft = viewport.screenToWorldX(0f)
+        val viewDocTop = viewport.screenToWorldY(0f)
+        val viewDocRight = viewport.screenToWorldX(viewWidth.toFloat())
+        val viewDocBottom = viewport.screenToWorldY(viewHeight.toFloat())
+
+        layoutEngine.queryVisiblePages(
+            left = viewDocLeft,
+            top = viewDocTop,
+            right = viewDocRight,
+            bottom = viewDocBottom,
+            outList = visiblePagesScratch,
+        )
+
+        val lodIndex = TileCache.chooseLodIndex(viewport.zoom)
+        val lodScale = TileCache.LOD_SCALES[lodIndex]
+        val worldTileSize = PdfTileCache.TILE_SIZE_PX / lodScale
+        val pdfPaint = if (smartDarkMode) pdfDarkPaint else tileDrawPaint
+        val paperPaint = if (smartDarkMode) paperDarkPaint else paperLightPaint
+
+        var tilesDrawn = 0
+        var visibleStrokesDrawn = 0
+
+        for (pIdx in 0 until visiblePagesScratch.size) {
+            val lp = visiblePagesScratch[pIdx]
+            val page = lp.page
+
+            // 1. Draw full page sheet (including expanded margins) in screen coordinates
+            val sheetLeft = viewport.worldToScreenX(lp.docBounds.left)
+            val sheetTop = viewport.worldToScreenY(lp.docBounds.top)
+            val sheetRight = viewport.worldToScreenX(lp.docBounds.right)
+            val sheetBottom = viewport.worldToScreenY(lp.docBounds.bottom)
+            canvas.drawRect(sheetLeft, sheetTop, sheetRight, sheetBottom, paperPaint)
+            canvas.drawRect(sheetLeft, sheetTop, sheetRight, sheetBottom, pageShadowBorderPaint)
+
+            // 2. Render visible viewport-only PDF tiles clipped to original PDF content area [0..cw, 0..ch]
+            val pdfSource = page.pdfSourcePath ?: primaryPdfSource
+            val pdfPageIdx = page.pdfSourcePageIndex
+            if (pdfSource != null && pdfPageIdx != null && pdfTileCache != null) {
+                val clipLeft = max(lp.contentDocBounds.left, viewDocLeft)
+                val clipTop = max(lp.contentDocBounds.top, viewDocTop)
+                val clipRight = min(lp.contentDocBounds.right, viewDocRight)
+                val clipBottom = min(lp.contentDocBounds.bottom, viewDocBottom)
+
+                if (clipLeft < clipRight && clipTop < clipBottom) {
+                    val localVisLeft = lp.docToLocalX(clipLeft).coerceIn(0f, lp.contentWidth)
+                    val localVisTop = lp.docToLocalY(clipTop).coerceIn(0f, lp.contentHeight)
+                    val localVisRight = lp.docToLocalX(clipRight).coerceIn(0f, lp.contentWidth)
+                    val localVisBottom = lp.docToLocalY(clipBottom).coerceIn(0f, lp.contentHeight)
+
+                    val minTx = floor(localVisLeft / worldTileSize).toInt().coerceAtLeast(0)
+                    val maxTx = floor((localVisRight - 0.01f) / worldTileSize).toInt().coerceAtLeast(minTx)
+                    val minTy = floor(localVisTop / worldTileSize).toInt().coerceAtLeast(0)
+                    val maxTy = floor((localVisBottom - 0.01f) / worldTileSize).toInt().coerceAtLeast(minTy)
+
+                    canvas.save()
+                    canvas.clipRect(
+                        viewport.worldToScreenX(lp.contentDocBounds.left),
+                        viewport.worldToScreenY(lp.contentDocBounds.top),
+                        viewport.worldToScreenX(lp.contentDocBounds.right),
+                        viewport.worldToScreenY(lp.contentDocBounds.bottom),
+                    )
+                    for (tx in minTx..maxTx) {
+                        val tLocalLeft = tx * worldTileSize
+                        val tLocalRight = tLocalLeft + worldTileSize
+                        val tScreenLeft = viewport.worldToScreenX(lp.localToDocX(tLocalLeft))
+                        val tScreenRight = viewport.worldToScreenX(lp.localToDocX(tLocalRight))
+                        for (ty in minTy..maxTy) {
+                            val tLocalTop = ty * worldTileSize
+                            val tLocalBottom = tLocalTop + worldTileSize
+                            val tScreenTop = viewport.worldToScreenY(lp.localToDocY(tLocalTop))
+                            val tScreenBottom = viewport.worldToScreenY(lp.localToDocY(tLocalBottom))
+
+                            val tileBmp = pdfTileCache.getOrRequestTile(
+                                sourceUriOrPath = pdfSource,
+                                pageId = page.id,
+                                pdfPageIndex = pdfPageIdx,
+                                rotationDegrees = page.rotation,
+                                lodIndex = lodIndex,
+                                tileX = tx,
+                                tileY = ty,
+                                srcLeftPt = tLocalLeft,
+                                srcTopPt = tLocalTop,
+                                srcRightPt = tLocalRight,
+                                srcBottomPt = tLocalBottom,
+                            )
+                            if (tileBmp != null) {
+                                dstRectF.set(
+                                    tScreenLeft - 0.5f,
+                                    tScreenTop - 0.5f,
+                                    tScreenRight + 0.5f,
+                                    tScreenBottom + 0.5f,
+                                )
+                                canvas.drawBitmap(tileBmp, srcRect, dstRectF, pdfPaint)
+                                tilesDrawn++
+                            }
+                        }
+                    }
+                    canvas.restore()
+                }
+            }
+
+            // 3. Draw subtle dashed boundary around original PDF edge if expanded margins exist
+            if (page.margins.hasAnyMargin) {
+                canvas.drawRect(
+                    viewport.worldToScreenX(lp.contentDocBounds.left),
+                    viewport.worldToScreenY(lp.contentDocBounds.top),
+                    viewport.worldToScreenX(lp.contentDocBounds.right),
+                    viewport.worldToScreenY(lp.contentDocBounds.bottom),
+                    marginDividerPaint,
+                )
+            }
+
+            // 4. Draw user ink strokes for this page (culled via SpatialGrid, UNAFFECTED by Smart Dark filter!)
+            val pageGrid = pageGridProvider(page.id)
+            if (pageGrid != null && pageGrid.size > 0) {
+                val qLocalLeft = lp.docToLocalX(max(lp.docBounds.left, viewDocLeft))
+                val qLocalTop = lp.docToLocalY(max(lp.docBounds.top, viewDocTop))
+                val qLocalRight = lp.docToLocalX(min(lp.docBounds.right, viewDocRight))
+                val qLocalBottom = lp.docToLocalY(min(lp.docBounds.bottom, viewDocBottom))
+
+                pageGrid.queryRect(
+                    left = qLocalLeft,
+                    top = qLocalTop,
+                    right = qLocalRight,
+                    bottom = qLocalBottom,
+                    outStrokes = visibleStrokeScratch,
+                )
+                if (visibleStrokeScratch.isNotEmpty()) {
+                    canvas.save()
+                    canvas.clipRect(sheetLeft, sheetTop, sheetRight, sheetBottom)
+                    canvas.scale(viewport.zoom, viewport.zoom)
+                    canvas.translate(lp.originDocX - viewport.viewportX, lp.originDocY - viewport.viewportY)
+                    for (sIdx in 0 until visibleStrokeScratch.size) {
+                        val stroke = visibleStrokeScratch[sIdx]
+                        StrokeSmoother.buildSmoothPath(stroke.points, stroke.pointCount, pageStrokePath)
+                        paintHelper.drawStroke(
+                            canvas = canvas,
+                            path = pageStrokePath,
+                            stroke = stroke,
+                            darkPdfMode = smartDarkMode,
+                        )
+                    }
+                    canvas.restore()
+                    visibleStrokesDrawn += visibleStrokeScratch.size
+                }
+            }
+        }
+
+        // 5. Active Layer: live in-progress stroke directly on HW View Canvas
+        drawActiveStroke(canvas, viewport, activeStroke, darkPdfMode = smartDarkMode)
+        drawEraserCursor(canvas, eraserCursor)
+
+        statsOut.totalStrokes = totalLoadedStrokes
+        statsOut.visibleStrokes = visibleStrokesDrawn + if (activeStroke.isActive) 1 else 0
+        statsOut.tilesDrawn = tilesDrawn
+    }
+
+    private fun drawActiveStroke(
+        canvas: Canvas,
+        viewport: ViewportState,
+        activeStroke: ActiveStrokeState,
+        darkPdfMode: Boolean,
+    ) {
+        if (!activeStroke.isActive || activeStroke.pointBuffer.pointCount <= 0) return
+        StrokeSmoother.buildSmoothPath(
+            points = activeStroke.pointBuffer.rawArray,
+            pointCount = activeStroke.pointBuffer.pointCount,
+            outPath = activePath,
+        )
+        canvas.save()
+        canvas.scale(viewport.zoom, viewport.zoom)
+        canvas.translate(
+            activeStroke.targetOriginDocX - viewport.viewportX,
+            activeStroke.targetOriginDocY - viewport.viewportY,
+        )
+        paintHelper.drawPathStyled(
+            canvas = canvas,
+            path = activePath,
+            toolType = activeStroke.toolType,
+            colorArgb = activeStroke.colorArgb,
+            widthWorld = activeStroke.widthWorld,
+            opacity = activeStroke.opacity,
+            softness = activeStroke.softness,
+            darkPdfMode = darkPdfMode,
+        )
+        canvas.restore()
+    }
+
+    private fun drawEraserCursor(canvas: Canvas, eraserCursor: EraserCursorState) {
+        if (!eraserCursor.isVisible) return
+        canvas.drawCircle(
+            eraserCursor.screenX,
+            eraserCursor.screenY,
+            eraserCursor.radiusScreenPx,
+            eraserFillPaint,
+        )
+        canvas.drawCircle(
+            eraserCursor.screenX,
+            eraserCursor.screenY,
+            eraserCursor.radiusScreenPx,
+            eraserStrokePaint,
+        )
     }
 
     override fun onStrokeCommitted(stroke: StrokeElement) {
@@ -237,5 +476,38 @@ class StandardDualLayerRenderer(
 
     override fun release() {
         tileCache.release()
+    }
+
+    companion object {
+        /**
+         * Smart Dark Mode ColorMatrix (applied ONLY to PDF background bitmaps):
+         * Combines full RGB inversion with a 180-degree YIQ/hue rotation so white paper turns
+         * into comfortable dark charcoal, black text turns crisp off-white, and colored diagrams/photos
+         * preserve natural hues!
+         */
+        fun createSmartDarkColorFilter(): ColorMatrixColorFilter {
+            // Invert matrix (slightly softened so white -> dark #1C1E24 instead of harsh #000000)
+            val invert = ColorMatrix(
+                floatArrayOf(
+                    -0.88f, 0f, 0f, 0f, 240f,
+                    0f, -0.88f, 0f, 0f, 242f,
+                    0f, 0f, -0.88f, 0f, 246f,
+                    0f, 0f, 0f, 1f, 0f,
+                ),
+            )
+            // 180-degree hue rotation matrix (exact orthonormal hue flip around luminance axis)
+            val hue180 = ColorMatrix(
+                floatArrayOf(
+                    -0.574f, 1.430f, 0.144f, 0f, 0f,
+                    0.426f, 0.430f, 0.144f, 0f, 0f,
+                    0.426f, 1.430f, -0.856f, 0f, 0f,
+                    0f, 0f, 0f, 1f, 0f,
+                ),
+            )
+            val combined = ColorMatrix()
+            combined.postConcat(invert)
+            combined.postConcat(hue180)
+            return ColorMatrixColorFilter(combined)
+        }
     }
 }

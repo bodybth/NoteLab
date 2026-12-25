@@ -7,6 +7,7 @@ import com.bodybth.notelab.core.model.PenPreset
 import com.bodybth.notelab.core.model.ToolType
 import com.bodybth.notelab.core.model.UserSettings
 import com.bodybth.notelab.core.model.VirtualPage
+import com.bodybth.notelab.core.pdf.ExportResult
 
 /**
  * Single source of truth for the active drawing/navigation tool shared between the
@@ -35,14 +36,22 @@ enum class ActivePopover {
     TOOL_OPTIONS,
     COLOR_PALETTE,
     SETTINGS,
+    PAGE_MARGINS,
+    ADD_PAGE,
+    DOCUMENT_OVERVIEW,
+    JUMP_TO_PAGE,
+    EXPORT,
 }
 
 data class EditorUiState(
     val isLoading: Boolean = true,
     val document: Document? = null,
-    val page: VirtualPage? = null,
-    val loadedSnapshot: PageSnapshot? = null,
+    val pages: List<VirtualPage> = emptyList(),
+    val currentPageIndex: Int = 0,
+    val loadedInfiniteSnapshot: PageSnapshot? = null,
     val loadVersion: Int = 0,
+    val layoutVersion: Int = 0,
+    val jumpToPageEvent: Pair<Int, Int>? = null, // (eventId, targetPageIndex)
     val toolState: ActiveToolState = ActiveToolState(),
     val settings: UserSettings = UserSettings(),
     val presets: List<PenPreset> = PenPreset.defaults(),
@@ -51,5 +60,13 @@ data class EditorUiState(
     val activePopover: ActivePopover = ActivePopover.NONE,
     val editingPreset: PenPreset? = null,
     val isCreatingPreset: Boolean = false,
+    val isPdfSourceMissing: Boolean = false,
+    val lastSoftDeletedPageId: String? = null,
+    val isExporting: Boolean = false,
+    val exportProgressText: String? = null,
+    val lastExportResult: ExportResult? = null,
     val statusMessage: String? = null,
-)
+) {
+    val currentPage: VirtualPage?
+        get() = pages.getOrNull(currentPageIndex) ?: pages.firstOrNull()
+}

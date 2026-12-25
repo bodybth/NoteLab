@@ -14,9 +14,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bodybth.notelab.core.engine.PerformanceSnapshot
+import java.util.Locale
 
 /**
  * Lightweight, toggleable real-time Performance Measurement HUD (off by default).
+ * Displays latency, frame p50/p95 & jank %, culled strokes, Java Heap, Ink TileCache,
+ * and active PDF TileCache count/bytes + Bitmap.Config (`ARGB_8888` / `RGB_565`).
  */
 @Composable
 fun PerformanceOverlayHud(
@@ -40,10 +43,12 @@ fun PerformanceOverlayHud(
                 fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace,
             )
-            PerfLine("Input→Draw", "%.1f ms".format(snapshot.inputToDrawLatencyMs))
+            PerfLine("Input→Draw", String.format(Locale.US, "%.1f ms", snapshot.inputToDrawLatencyMs))
             PerfLine(
                 "Frame p50/p95",
-                "%.1f / %.1f ms (jank %.1f%%)".format(
+                String.format(
+                    Locale.US,
+                    "%.1f / %.1f ms (jank %.1f%%)",
                     snapshot.frameP50Ms,
                     snapshot.frameP95Ms,
                     snapshot.jankPercent,
@@ -55,13 +60,27 @@ fun PerformanceOverlayHud(
             )
             PerfLine(
                 "Heap RAM",
-                "%.1f / %.0f MB".format(snapshot.heapUsedMb, snapshot.heapMaxMb),
+                String.format(Locale.US, "%.1f / %.0f MB", snapshot.heapUsedMb, snapshot.heapMaxMb),
             )
             PerfLine(
-                "TileCache",
-                "%.1f / %.0f MB (pool ${snapshot.pooledBitmapCount})".format(
+                "Ink Tiles",
+                String.format(
+                    Locale.US,
+                    "%.1f / %.0f MB (pool %d)",
                     snapshot.tileCacheUsedMb,
                     snapshot.tileCacheBudgetMb,
+                    snapshot.pooledBitmapCount,
+                ),
+            )
+            PerfLine(
+                "PDF Tiles",
+                String.format(
+                    Locale.US,
+                    "%d (%.1f / %.0f MB) [%s]",
+                    snapshot.pdfTileCount,
+                    snapshot.pdfTileUsedMb,
+                    snapshot.pdfTileBudgetMb,
+                    snapshot.pdfBitmapConfig,
                 ),
             )
         }

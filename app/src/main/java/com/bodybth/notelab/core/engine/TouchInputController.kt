@@ -1,29 +1,19 @@
 package com.bodybth.notelab.core.engine
 
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import com.bodybth.notelab.core.model.ToolType
 import kotlin.math.hypot
 
 /**
- * Capacitive stylus & finger input state machine.
- *
- * Key UX guarantees:
- * 1. Explicit Pen Mode vs Hand Mode:
- *    - Pen Mode (Pen / Pencil / Highlighter / Eraser): 1 pointer draws/erases; 2 pointers pan & zoom.
- *    - Hand Mode: 1 pointer pans; 2 pointers pan & zoom.
- * 2. Anti-Palm-Jump Filter:
- *    - Once a 1-pointer stroke in Pen Mode moves > [antiPalmDistancePx] (default 12dp) OR
- *      lasts > [antiPalmGraceMs] (default 80ms), any subsequent `ACTION_POINTER_DOWN` is ignored
- *      until the primary pointer lifts (`ACTION_UP`).
- *    - If a 2nd finger lands within the grace window (< 80ms AND < 12dp), the tiny dot is cancelled
- *      and input transitions seamlessly into 2-finger Pan/Zoom.
- * 3. Full `MotionEvent.historySize` extraction on `ACTION_MOVE` for smooth high-rate curves.
- * 4. Focal-point pinch zoom + Zoom Lock support.
+ * Capacitive stylus & finger input state machine with inertial fling tracking for Hand Mode
+ * and 2-finger PDF scrolling.
  */
 class TouchInputController(
     private val callbacks: Callbacks,
 ) {
     interface Callbacks {
+        fun onTouchStartStopFling()
         fun onStrokeBegin(screenX: Float, screenY: Float, eventTimeMs: Long)
         fun onStrokePoint(screenX: Float, screenY: Float, eventTimeMs: Long)
         fun onStrokeCommit(eventTimeMs: Long)
@@ -42,6 +32,7 @@ class TouchInputController(
             panDeltaY: Float,
             eventTimeMs: Long,
         )
+        fun onViewportFling(velocityScreenX: Float, velocityScreenY: Float)
         fun onViewportGestureEnd()
     }
 
@@ -74,12 +65,15 @@ class TouchInputController(
     private var prevFocusY: Float = 0f
     private var prevSpan: Float = 0f
 
+    private var velocityTracker: VelocityTracker? = null
+
     fun onTouchEvent(event: MotionEvent): Boolean {
         val actionMasked = event.actionMasked
         val eventTime = event.eventTime
 
         when (actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                callbacks.onTouchStartStopFling()
                 val pointerId = event.getPointerId(0)
                 val x = event.getX(0)
                 val y = event.getY(0)
@@ -92,7 +86,10 @@ class TouchInputController(
                 lastPanY = y
 
                 mode = when (activeTool) {
-                    ToolType.HAND -> Mode.HAND_PAN
+                    ToolType.HAND -> {
+                        initVelocityTracker(event)
+                        Mode.HAND_PAN
+                    }
                     ToolType.ERASER -> {
                         callbacks.onEraseBegin(x, y, eventTime)
                         Mode.PENDING_GRACE
@@ -110,10 +107,7 @@ class TouchInputController(
                 val newPointerId = event.getPointerId(actionIndex)
 
                 when (mode) {
-                    Mode.COMMITTED_DRAW, Mode.ERASING -> {
-                        // Anti-Palm-Jump Filter: primary stroke already committed -> ignore palm touch!
-                        return true
-                    }
+                    Mode.COMMITTED_DRAW, Mode.ERASING -> return true
 
                     Mode.PENDING_GRACE -> {
                         val elapsed = eventTime - downTimeMs
@@ -128,12 +122,10 @@ class TouchInputController(
                         }
 
                         if (elapsed > antiPalmGraceMs || moved > antiPalmDistancePx) {
-                            // Promote immediately and ignore secondary palm pointer
                             mode = if (activeTool == ToolType.ERASER) Mode.ERASING else Mode.COMMITTED_DRAW
                             return true
                         }
 
-                        // Within grace window: discard tiny dot/erase start and switch to 2-finger pan/zoom
                         if (activeTool == ToolType.ERASER) {
                             callbacks.onEraseEnd()
                         } else {
@@ -143,14 +135,13 @@ class TouchInputController(
                             mode = Mode.IDLE
                             return true
                         }
+                        initVelocityTracker(event)
                         startTwoFingerNav(event, newPointerId)
                         return true
                     }
 
                     Mode.HAND_PAN -> {
-                        if (zoomLocked && zoomLockBlocksPan) {
-                            return true
-                        }
+                        if (zoomLocked && zoomLockBlocksPan) return true
                         startTwoFingerNav(event, newPointerId)
                         return true
                     }
@@ -211,6 +202,7 @@ class TouchInputController(
 
                     Mode.HAND_PAN -> {
                         if (zoomLocked && zoomLockBlocksPan) return true
+                        velocityTracker?.addMovement(event)
                         val pIdx = event.findPointerIndex(primaryPointerId)
                         if (pIdx < 0) return true
                         val cx = event.getX(pIdx)
@@ -225,6 +217,7 @@ class TouchInputController(
 
                     Mode.TWO_FINGER_NAV -> {
                         if (zoomLocked && zoomLockBlocksPan) return true
+                        velocityTracker?.addMovement(event)
                         val idx1 = event.findPointerIndex(primaryPointerId)
                         val idx2 = event.findPointerIndex(secondaryPointerId)
                         if (idx1 < 0 || idx2 < 0) return true
@@ -274,18 +267,15 @@ class TouchInputController(
 
                 if (mode == Mode.COMMITTED_DRAW || mode == Mode.PENDING_GRACE || mode == Mode.ERASING) {
                     if (upPointerId == primaryPointerId) {
-                        finishActiveAction(eventTime)
+                        finishActiveAction(eventTime, allowFling = false)
                         resetState()
                     }
-                    // If secondary palm pointer lifts, keep drawing seamlessly with primary!
                     return true
                 }
 
                 if (mode == Mode.TWO_FINGER_NAV &&
                     (upPointerId == primaryPointerId || upPointerId == secondaryPointerId)
                 ) {
-                    callbacks.onViewportGestureEnd()
-                    // Keep remaining finger as gentle pan if in Hand mode, otherwise wait until all lift
                     if (activeTool == ToolType.HAND) {
                         val remainingId = if (upPointerId == primaryPointerId) secondaryPointerId else primaryPointerId
                         val rIdx = event.findPointerIndex(remainingId)
@@ -298,6 +288,7 @@ class TouchInputController(
                             return true
                         }
                     }
+                    dispatchFlingOrEnd()
                     resetState()
                     return true
                 }
@@ -305,7 +296,7 @@ class TouchInputController(
             }
 
             MotionEvent.ACTION_UP -> {
-                finishActiveAction(eventTime)
+                finishActiveAction(eventTime, allowFling = true)
                 resetState()
                 return true
             }
@@ -330,6 +321,11 @@ class TouchInputController(
         return false
     }
 
+    private fun initVelocityTracker(event: MotionEvent) {
+        velocityTracker?.recycle()
+        velocityTracker = VelocityTracker.obtain().apply { addMovement(event) }
+    }
+
     private fun startTwoFingerNav(event: MotionEvent, newPointerId: Int) {
         val idx1 = event.findPointerIndex(primaryPointerId)
         val idx2 = event.findPointerIndex(newPointerId)
@@ -346,7 +342,7 @@ class TouchInputController(
         mode = Mode.TWO_FINGER_NAV
     }
 
-    private fun finishActiveAction(eventTime: Long) {
+    private fun finishActiveAction(eventTime: Long, allowFling: Boolean) {
         when (mode) {
             Mode.PENDING_GRACE, Mode.COMMITTED_DRAW -> {
                 if (activeTool == ToolType.ERASER) {
@@ -356,9 +352,25 @@ class TouchInputController(
                 }
             }
             Mode.ERASING -> callbacks.onEraseEnd()
-            Mode.HAND_PAN, Mode.TWO_FINGER_NAV -> callbacks.onViewportGestureEnd()
+            Mode.HAND_PAN, Mode.TWO_FINGER_NAV -> {
+                if (allowFling) dispatchFlingOrEnd() else callbacks.onViewportGestureEnd()
+            }
             Mode.IDLE -> Unit
         }
+    }
+
+    private fun dispatchFlingOrEnd() {
+        val vt = velocityTracker
+        if (vt != null && !(zoomLocked && zoomLockBlocksPan)) {
+            vt.computeCurrentVelocity(1000, 12_000f)
+            val vx = vt.xVelocity
+            val vy = vt.yVelocity
+            if (hypot(vx.toDouble(), vy.toDouble()) > 260.0) {
+                callbacks.onViewportFling(vx, vy)
+                return
+            }
+        }
+        callbacks.onViewportGestureEnd()
     }
 
     private fun resetState() {
@@ -366,5 +378,7 @@ class TouchInputController(
         primaryPointerId = MotionEvent.INVALID_POINTER_ID
         secondaryPointerId = MotionEvent.INVALID_POINTER_ID
         prevSpan = 0f
+        velocityTracker?.recycle()
+        velocityTracker = null
     }
 }

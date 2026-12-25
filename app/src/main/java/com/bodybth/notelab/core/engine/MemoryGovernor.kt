@@ -14,9 +14,15 @@ data class MemorySnapshot(
     val tileCacheUsedBytes: Long,
     val tileCacheBudgetBytes: Long,
     val pooledBitmapCount: Int,
+    val pdfTileCount: Int = 0,
+    val pdfTileUsedBytes: Long = 0L,
+    val pdfTileBudgetBytes: Long = 0L,
+    val pdfBitmapConfig: String = "ARGB_8888",
 ) {
     val tileCacheUsedMb: Float get() = tileCacheUsedBytes / (1024f * 1024f)
     val tileCacheBudgetMb: Float get() = tileCacheBudgetBytes / (1024f * 1024f)
+    val pdfTileUsedMb: Float get() = pdfTileUsedBytes / (1024f * 1024f)
+    val pdfTileBudgetMb: Float get() = pdfTileBudgetBytes / (1024f * 1024f)
 }
 
 /**
@@ -49,9 +55,6 @@ class BitmapPool(
         return Bitmap.createBitmap(tileSizePx, tileSizePx, Bitmap.Config.ARGB_8888)
     }
 
-    /**
-     * Stages an evicted bitmap for reuse on a subsequent frame (or recycles immediately if pool is full).
-     */
     @Synchronized
     fun releaseDeferred(bitmap: Bitmap) {
         if (bitmap.isRecycled) return
@@ -62,10 +65,6 @@ class BitmapPool(
         }
     }
 
-    /**
-     * Moves bitmaps staged during previous frames into the active reusable pool.
-     * Call at the beginning of a new frame after the prior frame has been submitted.
-     */
     @Synchronized
     fun promoteStaged() {
         for (i in 0 until stagedForNextFrame.size) {
@@ -94,7 +93,7 @@ class BitmapPool(
 }
 
 /**
- * Inspects device RAM class at startup and enforces strict TileCache budgets so NoteLab
+ * Inspects device RAM class at startup and enforces strict Ink + PDF TileCache budgets so NoteLab
  * stays comfortably within 120–180MB on 3GB tablets (Galaxy Tab A7) while scaling smoothly
  * on 8GB devices (Galaxy A15).
  */
@@ -106,17 +105,25 @@ class MemoryGovernor(context: Context) {
     val isLowRamDevice: Boolean = activityManager.isLowRamDevice
 
     /**
-     * Strict tile cache budget in bytes:
-     * - Low-RAM / <= 192MB heap class (e.g. 3GB Tab A7): 36 MB
-     * - <= 256MB heap class: 48 MB
-     * - <= 384MB heap class: 72 MB
-     * - > 384MB heap class (e.g. 8GB A15): 112 MB
+     * Strict Ink TileCache budget in bytes.
      */
     val tileCacheBudgetBytes: Int = when {
-        isLowRamDevice || memoryClassMb <= 192 -> 36 * MB
-        memoryClassMb <= 256 -> 48 * MB
-        memoryClassMb <= 384 -> 72 * MB
-        else -> 112 * MB
+        isLowRamDevice || memoryClassMb <= 192 -> 32 * MB
+        memoryClassMb <= 256 -> 44 * MB
+        memoryClassMb <= 384 -> 64 * MB
+        else -> 96 * MB
+    }
+
+    /**
+     * Strict PDF viewport TileCache budget in bytes:
+     * ~24MB on 3GB tablets (Tab A7) -> ~24 ARGB_8888 tiles or ~48 RGB_565 tiles;
+     * up to 56MB on 8GB phones (A15).
+     */
+    val pdfTileCacheBudgetBytes: Int = when {
+        isLowRamDevice || memoryClassMb <= 192 -> 24 * MB
+        memoryClassMb <= 256 -> 32 * MB
+        memoryClassMb <= 384 -> 44 * MB
+        else -> 56 * MB
     }
 
     val bitmapPool: BitmapPool = BitmapPool(
@@ -125,7 +132,9 @@ class MemoryGovernor(context: Context) {
     )
 
     private val trimListeners = mutableListOf<(Int) -> Unit>()
+    private val pdfTrimListeners = mutableListOf<(Int) -> Unit>()
     private var tileCacheUsageProvider: (() -> Long)? = null
+    private var pdfTileStatsProvider: (() -> PdfTileStats)? = null
 
     fun registerTileCache(usageProvider: () -> Long, onTrim: (Int) -> Unit) {
         tileCacheUsageProvider = usageProvider
@@ -136,23 +145,33 @@ class MemoryGovernor(context: Context) {
         trimListeners.remove(onTrim)
     }
 
+    fun registerPdfTileCache(statsProvider: () -> PdfTileStats, onTrim: (Int) -> Unit) {
+        pdfTileStatsProvider = statsProvider
+        pdfTrimListeners.add(onTrim)
+    }
+
+    fun unregisterPdfTileCache(onTrim: (Int) -> Unit) {
+        pdfTrimListeners.remove(onTrim)
+    }
+
     @Suppress("DEPRECATION")
     fun onTrimMemory(level: Int) {
         when {
             level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
                 level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
                 trimListeners.forEach { it(0) }
+                pdfTrimListeners.forEach { it(0) }
                 bitmapPool.clear()
             }
             level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
                 level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
-                val targetBytes = tileCacheBudgetBytes / 3
-                trimListeners.forEach { it(targetBytes) }
+                trimListeners.forEach { it(tileCacheBudgetBytes / 3) }
+                pdfTrimListeners.forEach { it(pdfTileCacheBudgetBytes / 3) }
                 bitmapPool.clear()
             }
             level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> {
-                val targetBytes = tileCacheBudgetBytes / 2
-                trimListeners.forEach { it(targetBytes) }
+                trimListeners.forEach { it(tileCacheBudgetBytes / 2) }
+                pdfTrimListeners.forEach { it(pdfTileCacheBudgetBytes / 2) }
             }
         }
     }
@@ -161,6 +180,9 @@ class MemoryGovernor(context: Context) {
         val runtime = Runtime.getRuntime()
         val heapUsed = (runtime.totalMemory() - runtime.freeMemory()) / (1024f * 1024f)
         val heapMax = runtime.maxMemory() / (1024f * 1024f)
+        val pdfStats = pdfTileStatsProvider?.invoke() ?: PdfTileStats(
+            budgetBytes = pdfTileCacheBudgetBytes.toLong(),
+        )
         return MemorySnapshot(
             deviceMemoryClassMb = memoryClassMb,
             isLowRamDevice = isLowRamDevice,
@@ -169,6 +191,10 @@ class MemoryGovernor(context: Context) {
             tileCacheUsedBytes = tileCacheUsageProvider?.invoke() ?: 0L,
             tileCacheBudgetBytes = tileCacheBudgetBytes.toLong(),
             pooledBitmapCount = bitmapPool.count,
+            pdfTileCount = pdfStats.tileCount,
+            pdfTileUsedBytes = pdfStats.usedBytes,
+            pdfTileBudgetBytes = pdfStats.budgetBytes,
+            pdfBitmapConfig = pdfStats.bitmapConfigName,
         )
     }
 

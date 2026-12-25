@@ -2,8 +2,10 @@ package com.bodybth.notelab.core.storage
 
 import androidx.room.Entity
 import androidx.room.PrimaryKey
+import com.bodybth.notelab.core.model.BrowsingMode
 import com.bodybth.notelab.core.model.Document
 import com.bodybth.notelab.core.model.DocumentMode
+import com.bodybth.notelab.core.model.PdfImportMode
 
 /**
  * Room metadata table for documents. Stroke arrays are NEVER stored in SQLite.
@@ -20,6 +22,11 @@ data class DocumentEntity(
     val lastViewportX: Float,
     val lastViewportY: Float,
     val lastZoom: Float,
+    val pdfSourceUri: String? = null,
+    val pdfImportMode: Int = PdfImportMode.INTERNAL_COPY.code,
+    val pageCount: Int = 1,
+    val browsingMode: Int = BrowsingMode.VERTICAL_CONTINUOUS.code,
+    val smartDarkMode: Boolean = false,
 ) {
     fun toModel(): Document = Document(
         id = id,
@@ -32,6 +39,11 @@ data class DocumentEntity(
         lastViewportX = lastViewportX,
         lastViewportY = lastViewportY,
         lastZoom = lastZoom,
+        pdfSourceUri = pdfSourceUri,
+        pdfImportMode = PdfImportMode.fromCode(pdfImportMode),
+        pageCount = pageCount,
+        browsingMode = BrowsingMode.fromCode(browsingMode),
+        smartDarkMode = smartDarkMode,
     )
 
     companion object {
@@ -46,6 +58,11 @@ data class DocumentEntity(
             lastViewportX = doc.lastViewportX,
             lastViewportY = doc.lastViewportY,
             lastZoom = doc.lastZoom,
+            pdfSourceUri = doc.pdfSourceUri,
+            pdfImportMode = doc.pdfImportMode.code,
+            pageCount = doc.pageCount,
+            browsingMode = doc.browsingMode.code,
+            smartDarkMode = doc.smartDarkMode,
         )
     }
 }

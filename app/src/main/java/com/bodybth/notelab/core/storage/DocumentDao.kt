@@ -33,6 +33,26 @@ interface DocumentDao {
         updatedAt: Long,
     )
 
+    @Query("UPDATE documents SET pageCount = :pageCount, updatedAt = :updatedAt WHERE id = :documentId")
+    suspend fun updatePageCount(documentId: String, pageCount: Int, updatedAt: Long)
+
+    @Query("UPDATE documents SET browsingMode = :browsingMode, updatedAt = :updatedAt WHERE id = :documentId")
+    suspend fun updateBrowsingMode(documentId: String, browsingMode: Int, updatedAt: Long)
+
+    @Query("UPDATE documents SET smartDarkMode = :enabled, updatedAt = :updatedAt WHERE id = :documentId")
+    suspend fun updateSmartDarkMode(documentId: String, enabled: Boolean, updatedAt: Long)
+
+    @Query(
+        "UPDATE documents SET pdfSourceUri = :sourceUri, pdfImportMode = :importMode, " +
+            "updatedAt = :updatedAt WHERE id = :documentId",
+    )
+    suspend fun updatePdfSource(
+        documentId: String,
+        sourceUri: String,
+        importMode: Int,
+        updatedAt: Long,
+    )
+
     @Query("UPDATE documents SET updatedAt = :updatedAt WHERE id = :documentId")
     suspend fun touch(documentId: String, updatedAt: Long)
 

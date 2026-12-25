@@ -27,16 +27,29 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.AddBox
 import androidx.compose.material.icons.filled.AutoFixNormal
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.BorderColor
 import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Create
+import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Dock
+import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Margin
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.ViewAgenda
+import androidx.compose.material.icons.filled.ViewCarousel
+import androidx.compose.material.icons.filled.ViewColumn
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -44,6 +57,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,21 +70,25 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import com.bodybth.notelab.core.model.BrowsingMode
 import com.bodybth.notelab.core.model.DockEdge
 import com.bodybth.notelab.core.model.ToolType
 
 /**
  * Always-visible, StarNote-inspired Main Toolbar supporting Top, Bottom, Left, and Right docking.
- * Uses explicit fixed bar thickness (`56.dp`), WindowInsets padding, and highest `zIndex` so it is
- * never clipped under system bars, never collapses, and is never painted over by `NoteCanvasView`.
- *
- * Order:
- * Back | Doc Title | Undo | Redo | Pen | Pencil | Highlighter | Eraser | Hand Mode |
- * Zoom Lock | Wrist Guard | Toggle Pen Dock | Settings
+ * Keeps the core writing row clutter-free; PDF page study actions (Margins, Add Page, Document
+ * Overview, Browsing Mode, Smart Dark Mode, Export) live cleanly in the compact `More` menu
+ * plus an interactive page indicator pill (`3 / 150`) when viewing a multi-page PDF.
  */
 @Composable
 fun MainToolbar(
     title: String,
+    isPdfDocument: Boolean,
+    currentPageNumber: Int,
+    totalPageCount: Int,
+    isCurrentPageBookmarked: Boolean,
+    browsingMode: BrowsingMode,
+    smartDarkMode: Boolean,
     toolState: ActiveToolState,
     canUndo: Boolean,
     canRedo: Boolean,
@@ -83,6 +104,14 @@ fun MainToolbar(
     onToggleWristGuard: () -> Unit,
     onToggleFloatingDock: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenJumpToPage: () -> Unit,
+    onOpenOverview: () -> Unit,
+    onOpenPageMargins: () -> Unit,
+    onOpenAddPage: () -> Unit,
+    onToggleBookmark: () -> Unit,
+    onSelectBrowsingMode: (BrowsingMode) -> Unit,
+    onToggleSmartDarkMode: () -> Unit,
+    onOpenExport: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val isHorizontal = dockEdge == DockEdge.TOP || dockEdge == DockEdge.BOTTOM
@@ -93,6 +122,129 @@ fun MainToolbar(
             .statusBarsPadding()
             .navigationBarsPadding()
             .displayCutoutPadding()
+    }
+
+    var moreMenuExpanded by remember { mutableStateOf(false) }
+
+    val moreMenuAnchor: @Composable () -> Unit = {
+        Box {
+            ToolbarIconButton(
+                icon = Icons.Filled.MoreVert,
+                contentDescription = "Page & Export Options",
+                onClick = { moreMenuExpanded = true },
+            )
+            DropdownMenu(
+                expanded = moreMenuExpanded,
+                onDismissRequest = { moreMenuExpanded = false },
+            ) {
+                if (isPdfDocument) {
+                    DropdownMenuItem(
+                        text = { Text("Document Overview (Grid)") },
+                        leadingIcon = { Icon(Icons.Filled.GridView, contentDescription = null) },
+                        onClick = {
+                            moreMenuExpanded = false
+                            onOpenOverview()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Jump to Page ($currentPageNumber / $totalPageCount)") },
+                        leadingIcon = { Icon(Icons.Filled.ViewAgenda, contentDescription = null) },
+                        onClick = {
+                            moreMenuExpanded = false
+                            onOpenJumpToPage()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (isCurrentPageBookmarked) "Remove Bookmark" else "Bookmark This Page") },
+                        leadingIcon = {
+                            Icon(
+                                if (isCurrentPageBookmarked) Icons.Filled.Bookmark else Icons.Filled.BookmarkBorder,
+                                contentDescription = null,
+                            )
+                        },
+                        onClick = {
+                            moreMenuExpanded = false
+                            onToggleBookmark()
+                        },
+                    )
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text("Page Margins") },
+                        leadingIcon = { Icon(Icons.Filled.Margin, contentDescription = null) },
+                        onClick = {
+                            moreMenuExpanded = false
+                            onOpenPageMargins()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Add Page") },
+                        leadingIcon = { Icon(Icons.Filled.AddBox, contentDescription = null) },
+                        onClick = {
+                            moreMenuExpanded = false
+                            onOpenAddPage()
+                        },
+                    )
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                "Vertical Scroll" +
+                                    if (browsingMode == BrowsingMode.VERTICAL_CONTINUOUS) " ✓" else "",
+                            )
+                        },
+                        leadingIcon = { Icon(Icons.Filled.ViewAgenda, contentDescription = null) },
+                        onClick = {
+                            moreMenuExpanded = false
+                            onSelectBrowsingMode(BrowsingMode.VERTICAL_CONTINUOUS)
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                "Horizontal Single-Page" +
+                                    if (browsingMode == BrowsingMode.HORIZONTAL_SINGLE) " ✓" else "",
+                            )
+                        },
+                        leadingIcon = { Icon(Icons.Filled.ViewCarousel, contentDescription = null) },
+                        onClick = {
+                            moreMenuExpanded = false
+                            onSelectBrowsingMode(BrowsingMode.HORIZONTAL_SINGLE)
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                "Two-Page Spread" +
+                                    if (browsingMode == BrowsingMode.TWO_PAGE_SPREAD) " ✓" else "",
+                            )
+                        },
+                        leadingIcon = { Icon(Icons.Filled.ViewColumn, contentDescription = null) },
+                        onClick = {
+                            moreMenuExpanded = false
+                            onSelectBrowsingMode(BrowsingMode.TWO_PAGE_SPREAD)
+                        },
+                    )
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text("Smart Dark Mode (PDF)" + if (smartDarkMode) " ✓" else "") },
+                        leadingIcon = { Icon(Icons.Filled.DarkMode, contentDescription = null) },
+                        onClick = {
+                            moreMenuExpanded = false
+                            onToggleSmartDarkMode()
+                        },
+                    )
+                    HorizontalDivider()
+                }
+                DropdownMenuItem(
+                    text = { Text("Export / Share to PdfLab") },
+                    leadingIcon = { Icon(Icons.Filled.IosShare, contentDescription = null) },
+                    onClick = {
+                        moreMenuExpanded = false
+                        onOpenExport()
+                    },
+                )
+            }
+        }
     }
 
     Surface(
@@ -135,11 +287,27 @@ fun MainToolbar(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
-                            .widthIn(min = 60.dp, max = 160.dp)
+                            .widthIn(min = 54.dp, max = 140.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .clickable(onClick = onTitleClick)
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
                     )
+                    if (isPdfDocument) {
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(onClick = onOpenJumpToPage),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text(
+                                text = "$currentPageNumber / $totalPageCount",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            )
+                        }
+                    }
                     ToolbarDividerVertical()
                     ToolbarIconButton(
                         icon = Icons.AutoMirrored.Filled.Undo,
@@ -167,6 +335,7 @@ fun MainToolbar(
                         onToggleWristGuard = onToggleWristGuard,
                         onToggleFloatingDock = onToggleFloatingDock,
                         onOpenSettings = onOpenSettings,
+                        moreMenuButton = moreMenuAnchor,
                     )
                 }
                 if (dockEdge == DockEdge.TOP) {
@@ -196,6 +365,22 @@ fun MainToolbar(
                         contentDescription = "Back",
                         onClick = onBack,
                     )
+                    if (isPdfDocument) {
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onOpenJumpToPage),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = RoundedCornerShape(8.dp),
+                        ) {
+                            Text(
+                                text = "$currentPageNumber/$totalPageCount",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
                     ToolbarDividerHorizontal()
                     ToolbarIconButton(
                         icon = Icons.AutoMirrored.Filled.Undo,
@@ -223,6 +408,7 @@ fun MainToolbar(
                         onToggleWristGuard = onToggleWristGuard,
                         onToggleFloatingDock = onToggleFloatingDock,
                         onOpenSettings = onOpenSettings,
+                        moreMenuButton = moreMenuAnchor,
                     )
                 }
                 if (dockEdge == DockEdge.LEFT) {
@@ -304,6 +490,7 @@ private fun UtilityButtons(
     onToggleWristGuard: () -> Unit,
     onToggleFloatingDock: () -> Unit,
     onOpenSettings: () -> Unit,
+    moreMenuButton: @Composable () -> Unit,
 ) {
     ToolbarIconButton(
         icon = if (zoomLocked) Icons.Filled.Lock else Icons.Filled.LockOpen,
@@ -323,6 +510,7 @@ private fun UtilityButtons(
         selected = floatingDockVisible,
         onClick = onToggleFloatingDock,
     )
+    moreMenuButton()
     Spacer(modifier = Modifier.size(2.dp))
     ToolbarIconButton(
         icon = Icons.Filled.Settings,

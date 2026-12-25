@@ -40,6 +40,8 @@ data class PageMetaEntity(
     val templateType: Int,
     val pdfSourcePageIndex: Int?,
     val isDeleted: Boolean,
+    val pdfSourcePath: String? = null,
+    val isBookmarked: Boolean = false,
 ) {
     fun toModel(): VirtualPage = VirtualPage(
         id = id,
@@ -54,6 +56,8 @@ data class PageMetaEntity(
         rotation = rotation,
         templateType = PageTemplateType.fromCode(templateType),
         pdfSourcePageIndex = pdfSourcePageIndex,
+        pdfSourcePath = pdfSourcePath,
+        isBookmarked = isBookmarked,
         isDeleted = isDeleted,
     )
 
@@ -75,6 +79,8 @@ data class PageMetaEntity(
             templateType = page.templateType.code,
             pdfSourcePageIndex = page.pdfSourcePageIndex,
             isDeleted = page.isDeleted,
+            pdfSourcePath = page.pdfSourcePath,
+            isBookmarked = page.isBookmarked,
         )
     }
 }

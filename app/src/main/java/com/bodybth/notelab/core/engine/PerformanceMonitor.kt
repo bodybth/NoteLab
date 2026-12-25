@@ -22,16 +22,14 @@ data class PerformanceSnapshot(
     val tileCacheBudgetMb: Float = 0f,
     val deviceMemoryClassMb: Int = 0,
     val pooledBitmapCount: Int = 0,
+    val pdfTileCount: Int = 0,
+    val pdfTileUsedMb: Float = 0f,
+    val pdfTileBudgetMb: Float = 0f,
+    val pdfBitmapConfig: String = "ARGB_8888",
 )
 
 /**
  * Lightweight, toggleable performance telemetry monitor.
- *
- * When disabled, performs zero work on the UI thread. When enabled, measures:
- * - Input-to-Draw Latency (`MotionEvent.eventTime` -> `onDraw` completion in `uptimeMillis`).
- * - Rolling p50/p95 frame duration (ms) & jank % (>16.66ms) via [Window.OnFrameMetricsAvailableListener].
- * - Scene total vs visible culled stroke count.
- * - Java Heap used/max MB & TileCache native Bitmap MB / budget MB.
  */
 class PerformanceMonitor(
     private val memoryGovernor: MemoryGovernor,
@@ -134,6 +132,10 @@ class PerformanceMonitor(
             tileCacheBudgetMb = mem.tileCacheBudgetMb,
             deviceMemoryClassMb = mem.deviceMemoryClassMb,
             pooledBitmapCount = mem.pooledBitmapCount,
+            pdfTileCount = mem.pdfTileCount,
+            pdfTileUsedMb = mem.pdfTileUsedMb,
+            pdfTileBudgetMb = mem.pdfTileBudgetMb,
+            pdfBitmapConfig = mem.pdfBitmapConfig,
         )
     }
 

@@ -76,6 +76,7 @@ class PreferencesRepository(context: Context) {
             prefs[KEY_WRIST_GUARD_EDGE] = next.wristGuardEdge.name
             prefs[KEY_WRIST_GUARD_SIZE_DP] = next.wristGuardSizeDp
             prefs[KEY_WRIST_GUARD_OPACITY] = next.wristGuardOpacity
+            prefs[KEY_EDITOR_IMMERSIVE_MODE] = next.editorImmersiveMode
             prefs[KEY_ZOOM_LOCK_BLOCKS_PAN] = next.zoomLockBlocksPan
             prefs[KEY_ADAPTIVE_WIDTH_DEFAULT] = next.adaptiveStrokeWidthDefault
             prefs[KEY_TOOLBAR_EDGE] = next.toolbarEdge.name
@@ -138,6 +139,7 @@ class PreferencesRepository(context: Context) {
                 ?: defaults.wristGuardEdge,
             wristGuardSizeDp = prefs[KEY_WRIST_GUARD_SIZE_DP] ?: defaults.wristGuardSizeDp,
             wristGuardOpacity = prefs[KEY_WRIST_GUARD_OPACITY] ?: defaults.wristGuardOpacity,
+            editorImmersiveMode = prefs[KEY_EDITOR_IMMERSIVE_MODE] ?: defaults.editorImmersiveMode,
             zoomLockBlocksPan = prefs[KEY_ZOOM_LOCK_BLOCKS_PAN] ?: defaults.zoomLockBlocksPan,
             adaptiveStrokeWidthDefault = prefs[KEY_ADAPTIVE_WIDTH_DEFAULT] ?: defaults.adaptiveStrokeWidthDefault,
             toolbarEdge = prefs[KEY_TOOLBAR_EDGE]?.let { runCatching { DockEdge.valueOf(it) }.getOrNull() }
@@ -267,6 +269,7 @@ class PreferencesRepository(context: Context) {
         private val KEY_WRIST_GUARD_EDGE = stringPreferencesKey("wrist_guard_edge")
         private val KEY_WRIST_GUARD_SIZE_DP = floatPreferencesKey("wrist_guard_size_dp")
         private val KEY_WRIST_GUARD_OPACITY = floatPreferencesKey("wrist_guard_opacity")
+        private val KEY_EDITOR_IMMERSIVE_MODE = booleanPreferencesKey("editor_immersive_mode")
         private val KEY_ZOOM_LOCK_BLOCKS_PAN = booleanPreferencesKey("zoom_lock_blocks_pan")
         private val KEY_ADAPTIVE_WIDTH_DEFAULT = booleanPreferencesKey("adaptive_width_default")
         private val KEY_TOOLBAR_EDGE = stringPreferencesKey("toolbar_edge")

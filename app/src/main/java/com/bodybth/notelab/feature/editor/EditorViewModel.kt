@@ -330,7 +330,19 @@ class EditorViewModel(
         _uiState.update {
             it.copy(
                 activePopover = popover,
+                exportInitialPageRange = if (popover == ActivePopover.EXPORT) null else it.exportInitialPageRange,
                 lastExportResult = if (popover == ActivePopover.EXPORT) null else it.lastExportResult,
+                exportProgressText = null,
+            )
+        }
+    }
+
+    fun openExportWithPageRange(pageRange: String) {
+        _uiState.update {
+            it.copy(
+                activePopover = ActivePopover.EXPORT,
+                exportInitialPageRange = pageRange.ifBlank { null },
+                lastExportResult = null,
                 exportProgressText = null,
             )
         }
@@ -340,6 +352,7 @@ class EditorViewModel(
         _uiState.update {
             it.copy(
                 activePopover = ActivePopover.NONE,
+                exportInitialPageRange = null,
                 editingPreset = null,
                 isCreatingPreset = false,
             )
@@ -678,54 +691,81 @@ class EditorViewModel(
     }
 
     fun rotatePage(pageId: String, onTilesInvalidate: (String) -> Unit) {
+        rotatePagesBatch(setOf(pageId), onTilesInvalidate)
+    }
+
+    fun rotatePagesBatch(pageIds: Set<String>, onTilesInvalidate: (String) -> Unit) {
+        if (pageIds.isEmpty()) return
         val state = _uiState.value
         val doc = state.document ?: return
-        val updated = PageOperations.rotatePage(state.pages, pageId, deltaDegrees = 90)
+        val updated = PageOperations.rotatePages(state.pages, pageIds, deltaDegrees = 90)
         _uiState.update {
             it.copy(
                 pages = updated,
                 layoutVersion = it.layoutVersion + 1,
+                statusMessage = if (pageIds.size > 1) "Rotated ${pageIds.size} pages" else null,
             )
         }
-        onTilesInvalidate(pageId)
+        for (pid in pageIds) {
+            onTilesInvalidate(pid)
+        }
         viewModelScope.launch { noteRepository.savePagesState(doc.id, updated) }
     }
 
     fun duplicatePage(pageId: String) {
+        duplicatePagesBatch(setOf(pageId))
+    }
+
+    fun duplicatePagesBatch(pageIds: Set<String>) {
+        if (pageIds.isEmpty()) return
         val state = _uiState.value
         val doc = state.document ?: return
-        val newId = UUID.randomUUID().toString()
-        val (updated, clone) = PageOperations.duplicatePage(state.pages, pageId, newId)
-        if (clone == null) return
+        val (updated, clonePairs) = PageOperations.duplicatePages(state.pages, pageIds) {
+            UUID.randomUUID().toString()
+        }
+        if (clonePairs.isEmpty()) return
 
         flushAllSnapshotsNow()
         viewModelScope.launch {
-            noteRepository.copyPageInk(pageId, clone.id)
+            for ((srcId, cloneId) in clonePairs) {
+                noteRepository.copyPageInk(srcId, cloneId)
+            }
             noteRepository.savePagesState(doc.id, updated)
             _uiState.update {
                 it.copy(
                     pages = updated,
                     document = it.document?.copy(pageCount = updated.size),
                     layoutVersion = it.layoutVersion + 1,
-                    statusMessage = "Page duplicated",
+                    statusMessage = if (clonePairs.size == 1) "Page duplicated" else "Duplicated ${clonePairs.size} pages",
                 )
             }
         }
     }
 
     fun softDeletePage(pageId: String) {
-        val state = _uiState.value
-        val doc = state.document ?: return
+        softDeletePagesBatch(setOf(pageId), keepFirstIfAllSelected = false)
+    }
+
+    fun softDeletePagesBatch(pageIds: Set<String>, keepFirstIfAllSelected: Boolean = false) {
+        if (pageIds.isEmpty()) return
+        val doc = _uiState.value.document ?: return
         viewModelScope.launch {
             val allPages = noteRepository.getAllPages(doc.id)
-            val (updatedAll, deleted) = PageOperations.softDeletePage(allPages, pageId)
-            if (!deleted) {
-                _uiState.update { it.copy(statusMessage = "Cannot delete the last remaining page") }
+            val result = PageOperations.softDeletePages(
+                allPages = allPages,
+                pageIds = pageIds,
+                keepFirstIfAllSelected = keepFirstIfAllSelected,
+            )
+            if (result.blockedAllPages || result.deletedPageIds.isEmpty()) {
+                _uiState.update {
+                    it.copy(statusMessage = "Cannot delete all pages — at least 1 page must remain")
+                }
                 return@launch
             }
-            noteRepository.savePagesState(doc.id, updatedAll)
-            val active = PageOperations.activeSorted(updatedAll)
-            val trashed = PageOperations.deletedSorted(updatedAll)
+            noteRepository.savePagesState(doc.id, result.updatedPages)
+            val active = PageOperations.activeSorted(result.updatedPages)
+            val trashed = PageOperations.deletedSorted(result.updatedPages)
+            val count = result.deletedPageIds.size
             _uiState.update {
                 it.copy(
                     pages = active,
@@ -733,16 +773,38 @@ class EditorViewModel(
                     document = it.document?.copy(pageCount = active.size),
                     currentPageIndex = it.currentPageIndex.coerceIn(0, (active.size - 1).coerceAtLeast(0)),
                     layoutVersion = it.layoutVersion + 1,
-                    lastSoftDeletedPageId = pageId,
-                    statusMessage = "Page moved to Deleted Pages",
+                    lastSoftDeletedPageIds = result.deletedPageIds,
+                    statusMessage = if (count == 1) {
+                        "Page moved to Deleted Pages"
+                    } else {
+                        "$count pages moved to Deleted Pages"
+                    },
                 )
             }
         }
     }
 
     fun undoSoftDeletePage() {
-        val deletedId = _uiState.value.lastSoftDeletedPageId ?: return
-        restoreDeletedPage(deletedId)
+        val deletedIds = _uiState.value.lastSoftDeletedPageIds
+        if (deletedIds.isEmpty()) return
+        val doc = _uiState.value.document ?: return
+        viewModelScope.launch {
+            val allPages = noteRepository.getAllPages(doc.id)
+            val restoredAll = PageOperations.restoreSoftDeletedPages(allPages, deletedIds)
+            noteRepository.savePagesState(doc.id, restoredAll)
+            val active = PageOperations.activeSorted(restoredAll)
+            val trashed = PageOperations.deletedSorted(restoredAll)
+            _uiState.update {
+                it.copy(
+                    pages = active,
+                    deletedPages = trashed,
+                    document = it.document?.copy(pageCount = active.size),
+                    layoutVersion = it.layoutVersion + 1,
+                    lastSoftDeletedPageIds = emptyList(),
+                    statusMessage = if (deletedIds.size == 1) "Page restored" else "${deletedIds.size} pages restored",
+                )
+            }
+        }
     }
 
     fun restoreDeletedPage(pageId: String) {
@@ -759,7 +821,7 @@ class EditorViewModel(
                     deletedPages = trashed,
                     document = it.document?.copy(pageCount = active.size),
                     layoutVersion = it.layoutVersion + 1,
-                    lastSoftDeletedPageId = if (it.lastSoftDeletedPageId == pageId) null else it.lastSoftDeletedPageId,
+                    lastSoftDeletedPageIds = it.lastSoftDeletedPageIds - pageId,
                     statusMessage = "Page restored",
                 )
             }
@@ -774,7 +836,7 @@ class EditorViewModel(
             _uiState.update {
                 it.copy(
                     deletedPages = trashed,
-                    lastSoftDeletedPageId = if (it.lastSoftDeletedPageId == pageId) null else it.lastSoftDeletedPageId,
+                    lastSoftDeletedPageIds = it.lastSoftDeletedPageIds - pageId,
                     statusMessage = "Page deleted permanently",
                 )
             }
@@ -788,7 +850,7 @@ class EditorViewModel(
             _uiState.update {
                 it.copy(
                     deletedPages = emptyList(),
-                    lastSoftDeletedPageId = null,
+                    lastSoftDeletedPageIds = emptyList(),
                     statusMessage = if (count > 0) "Deleted $count trashed page(s) permanently" else null,
                 )
             }
@@ -1002,7 +1064,7 @@ class EditorViewModel(
         _uiState.update {
             it.copy(
                 statusMessage = message,
-                lastSoftDeletedPageId = if (message == null) null else it.lastSoftDeletedPageId,
+                lastSoftDeletedPageIds = if (message == null) emptyList() else it.lastSoftDeletedPageIds,
             )
         }
     }

@@ -594,6 +594,13 @@ private fun SettingsDetailPane(
                     range = 0.15f..0.75f,
                     onValueChange = { v -> onUpdateSettings { it.copy(wristGuardOpacity = v) } },
                 )
+
+                SettingToggleRow(
+                    title = "Immersive Mode (Hide Nav Bar in Editor)",
+                    subtitle = "Hides Android system navigation buttons while writing (automatically active whenever Wrist Guard is ON). Swipe up from the edge to reveal temporarily.",
+                    checked = settings.editorImmersiveMode,
+                    onCheckedChange = { c -> onUpdateSettings { it.copy(editorImmersiveMode = c) } },
+                )
             }
 
             SettingsSection.TOOLBAR_LAYOUT -> {

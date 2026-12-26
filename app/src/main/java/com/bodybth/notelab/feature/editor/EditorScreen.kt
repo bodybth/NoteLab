@@ -48,6 +48,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -169,6 +172,36 @@ fun EditorScreen(
         }
     }
 
+    // Automatic Immersive Sticky Mode: hide Android system navigation bar whenever Wrist Guard
+    // OR general Editor Immersive Mode is enabled, and cleanly restore on disable or exit.
+    val hideSystemNavBars = uiState.settings.wristGuardEnabled || uiState.settings.editorImmersiveMode
+    DisposableEffect(window, hideSystemNavBars) {
+        val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
+        if (controller != null) {
+            if (hideSystemNavBars) {
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.navigationBars())
+            } else {
+                controller.show(WindowInsetsCompat.Type.navigationBars())
+            }
+        }
+        onDispose {
+            if (controller != null && hideSystemNavBars) {
+                controller.show(WindowInsetsCompat.Type.navigationBars())
+            }
+        }
+    }
+
+    var liveWristGuardRect by remember { mutableStateOf<com.bodybth.notelab.core.engine.ScreenRect?>(null) }
+
+    // Sync live Wrist Guard bounds into NoteCanvasView whenever enabled, resized, or view attaches
+    LaunchedEffect(uiState.settings.wristGuardEnabled, liveWristGuardRect, canvasViewRef) {
+        canvasViewRef?.setWristGuardRect(
+            if (uiState.settings.wristGuardEnabled) liveWristGuardRect else null,
+        )
+    }
+
     // Push tool changes imperatively to NoteCanvasView
     LaunchedEffect(uiState.toolState, canvasViewRef) {
         val view = canvasViewRef ?: return@LaunchedEffect
@@ -246,9 +279,9 @@ fun EditorScreen(
     }
 
     // Auto-dismiss transient status banner
-    LaunchedEffect(uiState.statusMessage, uiState.lastSoftDeletedPageId) {
+    LaunchedEffect(uiState.statusMessage, uiState.lastSoftDeletedPageIds) {
         if (uiState.statusMessage != null) {
-            delay(if (uiState.lastSoftDeletedPageId != null) 4_500L else 2_500L)
+            delay(if (uiState.hasUndoableDeletedPages) 4_500L else 2_500L)
             viewModel.setStatusMessage(null)
         }
     }
@@ -321,9 +354,13 @@ fun EditorScreen(
             val containerWidthPx = with(density) { maxWidth.toPx() }
             val containerHeightPx = with(density) { maxHeight.toPx() }
 
-            // Compute safe insets inside canvasArea depending on which edge holds MainToolbar
+            // Compute safe insets inside canvasArea depending on toolbar edge and immersive mode
             val statusTopPx = if (toolbarEdge == DockEdge.TOP) 0f else WindowInsets.statusBars.getTop(density).toFloat()
-            val navBottomPx = if (toolbarEdge == DockEdge.BOTTOM) 0f else WindowInsets.navigationBars.getBottom(density).toFloat()
+            val navBottomPx = if (hideSystemNavBars || toolbarEdge == DockEdge.BOTTOM) {
+                0f
+            } else {
+                WindowInsets.navigationBars.getBottom(density).toFloat()
+            }
 
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
@@ -415,12 +452,15 @@ fun EditorScreen(
                 CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
             }
 
-            // Capacitive Wrist Guard Shield
+            // Two-Layer Bulletproof Capacitive Wrist Guard Shield (docked flush against physical edge)
             if (uiState.settings.wristGuardEnabled) {
                 WristGuardOverlay(
                     edge = uiState.settings.wristGuardEdge,
                     sizeDp = uiState.settings.wristGuardSizeDp,
                     opacity = uiState.settings.wristGuardOpacity,
+                    containerWidthPx = containerWidthPx,
+                    containerHeightPx = containerHeightPx,
+                    onBoundsChanged = { rect -> liveWristGuardRect = rect },
                     onSizeCommitted = viewModel::updateWristGuardSizeDp,
                 )
             }
@@ -519,7 +559,6 @@ fun EditorScreen(
         if (uiState.activePopover == ActivePopover.DOCUMENT_OVERVIEW && isMultiPageDoc) {
             DocumentOverviewScreen(
                 pages = uiState.pages,
-                deletedPagesCount = uiState.deletedPages.size,
                 currentPageIndex = uiState.currentPageIndex,
                 primaryPdfSource = uiState.document?.pdfSourceUri,
                 pdfController = viewModel.pdfController,
@@ -530,6 +569,12 @@ fun EditorScreen(
                 },
                 onDuplicatePage = viewModel::duplicatePage,
                 onDeletePage = viewModel::softDeletePage,
+                onBatchRotatePages = { ids ->
+                    viewModel.rotatePagesBatch(ids) { canvasViewRef?.invalidatePdfPageTiles(it) }
+                },
+                onBatchDuplicatePages = viewModel::duplicatePagesBatch,
+                onBatchDeletePages = viewModel::softDeletePagesBatch,
+                onBatchExportPages = viewModel::openExportWithPageRange,
                 onToggleBookmark = viewModel::toggleBookmark,
                 onAddPage = {
                     externalAddPdfUri = null
@@ -537,7 +582,6 @@ fun EditorScreen(
                     externalAddPdfCount = 0
                     viewModel.openPopover(ActivePopover.ADD_PAGE)
                 },
-                onOpenDeletedPages = { viewModel.openPopover(ActivePopover.DELETED_PAGES) },
                 onClose = viewModel::dismissPopovers,
             )
         }
@@ -579,14 +623,14 @@ fun EditorScreen(
             )
         }
 
-        // Status snackbar (with Undo button for soft-deleted pages!)
+        // Status snackbar (with Undo button for single or batch soft-deleted pages!)
         uiState.statusMessage?.let { msg ->
             Snackbar(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(16.dp)
                     .zIndex(25f),
-                action = if (uiState.lastSoftDeletedPageId != null) {
+                action = if (uiState.hasUndoableDeletedPages) {
                     {
                         TextButton(onClick = viewModel::undoSoftDeletePage) {
                             Text("UNDO")
@@ -706,6 +750,7 @@ fun EditorScreen(
                 context.startActivity(Intent.createChooser(shareIntent, "Share / Open in PdfLab"))
             },
             onDismiss = viewModel::dismissPopovers,
+            initialPageRange = uiState.exportInitialPageRange,
         )
     }
 

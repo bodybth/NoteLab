@@ -65,7 +65,8 @@ data class EditorUiState(
     val editingPreset: PenPreset? = null,
     val isCreatingPreset: Boolean = false,
     val isPdfSourceMissing: Boolean = false,
-    val lastSoftDeletedPageId: String? = null,
+    val lastSoftDeletedPageIds: List<String> = emptyList(),
+    val exportInitialPageRange: String? = null,
     val isExporting: Boolean = false,
     val exportProgressText: String? = null,
     val lastExportResult: ExportResult? = null,
@@ -73,4 +74,7 @@ data class EditorUiState(
 ) {
     val currentPage: VirtualPage?
         get() = pages.getOrNull(currentPageIndex) ?: pages.firstOrNull()
+
+    val hasUndoableDeletedPages: Boolean
+        get() = lastSoftDeletedPageIds.isNotEmpty()
 }

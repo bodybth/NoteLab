@@ -182,6 +182,7 @@ data class UserSettings(
     val wristGuardEdge: WristGuardEdge = WristGuardEdge.BOTTOM,
     val wristGuardSizeDp: Float = 140f,
     val wristGuardOpacity: Float = 0.35f,
+    val editorImmersiveMode: Boolean = false,
     val zoomLockBlocksPan: Boolean = false,
     val adaptiveStrokeWidthDefault: Boolean = false,
     val toolbarEdge: DockEdge = DockEdge.TOP,

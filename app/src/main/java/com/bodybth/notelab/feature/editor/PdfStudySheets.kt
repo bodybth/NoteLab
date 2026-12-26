@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -40,6 +41,8 @@ import androidx.compose.material.icons.automirrored.filled.NoteAdd
 import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
@@ -51,6 +54,7 @@ import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.RestoreFromTrash
 import androidx.compose.material.icons.filled.SaveAlt
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -91,9 +95,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import com.bodybth.notelab.core.model.OverviewSelectionState
 import com.bodybth.notelab.core.model.PageGeometry
 import com.bodybth.notelab.core.model.PageInsertPosition
 import com.bodybth.notelab.core.model.PageMargins
+import com.bodybth.notelab.core.model.PageOperations
 import com.bodybth.notelab.core.model.PageTemplateType
 import com.bodybth.notelab.core.model.PaperTint
 import com.bodybth.notelab.core.model.PdfImportMode
@@ -647,7 +653,6 @@ fun JumpToPageDialog(
 @Composable
 fun DocumentOverviewScreen(
     pages: List<VirtualPage>,
-    deletedPagesCount: Int,
     currentPageIndex: Int,
     primaryPdfSource: String?,
     pdfController: PdfDocumentController,
@@ -656,14 +661,25 @@ fun DocumentOverviewScreen(
     onRotatePage: (String) -> Unit,
     onDuplicatePage: (String) -> Unit,
     onDeletePage: (String) -> Unit,
+    onBatchRotatePages: (Set<String>) -> Unit,
+    onBatchDuplicatePages: (Set<String>) -> Unit,
+    onBatchDeletePages: (Set<String>, keepFirstIfAllSelected: Boolean) -> Unit,
+    onBatchExportPages: (pageRange: String) -> Unit,
     onToggleBookmark: (String) -> Unit,
     onAddPage: () -> Unit,
-    onOpenDeletedPages: () -> Unit,
     onClose: () -> Unit,
 ) {
     var selectedTab by remember { mutableIntStateOf(0) } // 0 = All Pages, 1 = Bookmarks
     val gridState = rememberLazyGridState()
     var draggingPageIndex by remember { mutableStateOf<Int?>(null) }
+    var selection by remember { mutableStateOf(OverviewSelectionState()) }
+    var showDeleteAllGuardDialog by remember { mutableStateOf(false) }
+
+    // Keep selection pruned if pages list changes (e.g., after batch delete)
+    val activeIdSet = remember(pages) { pages.map { it.id }.toSet() }
+    LaunchedEffect(activeIdSet) {
+        selection = selection.prune(activeIdSet)
+    }
 
     val displayedEntries = remember(pages, selectedTab) {
         if (selectedTab == 0) {
@@ -672,6 +688,8 @@ fun DocumentOverviewScreen(
             pages.mapIndexedNotNull { idx, p -> if (p.isBookmarked) idx to p else null }
         }
     }
+    val visiblePageIds = remember(displayedEntries) { displayedEntries.map { it.second.id } }
+    val allVisibleSelected = selection.isAllSelected(visiblePageIds)
 
     Surface(
         modifier = Modifier
@@ -697,16 +715,19 @@ fun DocumentOverviewScreen(
                         style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
                     )
                     Text(
-                        text = "${pages.size} pages • Long-press or use arrows to reorder",
+                        text = "${pages.size} pages • Tap checkbox or Select All for batch actions",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedButton(onClick = onOpenDeletedPages) {
-                        Icon(Icons.Filled.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                    OutlinedButton(
+                        enabled = visiblePageIds.isNotEmpty(),
+                        onClick = { selection = selection.toggleSelectAll(visiblePageIds) },
+                    ) {
+                        Icon(Icons.Filled.SelectAll, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text(if (deletedPagesCount > 0) "Trash ($deletedPagesCount)" else "Trash")
+                        Text(if (allVisibleSelected) "Deselect All" else "Select All")
                     }
                     OutlinedButton(onClick = onAddPage) {
                         Icon(Icons.AutoMirrored.Filled.NoteAdd, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -733,6 +754,88 @@ fun DocumentOverviewScreen(
                 )
             }
 
+            // Compact Batch Action Bar when 1 or more pages are selected
+            if (selection.isSelecting) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                    tonalElevation = 2.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "${selection.count} selected",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        OutlinedButton(
+                            onClick = {
+                                val ids = selection.selectedPageIds
+                                if (ids.size >= pages.size) {
+                                    showDeleteAllGuardDialog = true
+                                } else {
+                                    onBatchDeletePages(ids, false)
+                                    selection = selection.deselectAll()
+                                }
+                            },
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Delete")
+                        }
+                        OutlinedButton(
+                            onClick = { onBatchRotatePages(selection.selectedPageIds) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.RotateRight, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Rotate 90°")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onBatchDuplicatePages(selection.selectedPageIds)
+                                selection = selection.deselectAll()
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Duplicate")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val range = PageOperations.formatSelectedPageRange(pages, selection.selectedPageIds)
+                                if (range.isNotEmpty()) {
+                                    onBatchExportPages(range)
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Icon(Icons.Filled.IosShare, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Export")
+                        }
+                        Button(
+                            onClick = { selection = selection.deselectAll() },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text("Done")
+                        }
+                    }
+                }
+            }
+
             if (displayedEntries.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
@@ -748,8 +851,8 @@ fun DocumentOverviewScreen(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .pointerInput(selectedTab, pages.size) {
-                            if (selectedTab != 0) return@pointerInput
+                        .pointerInput(selectedTab, pages.size, selection.isSelecting) {
+                            if (selectedTab != 0 || selection.isSelecting) return@pointerInput
                             detectDragGesturesAfterLongPress(
                                 onDragStart = { offset ->
                                     val hit = gridState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
@@ -784,16 +887,26 @@ fun DocumentOverviewScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     itemsIndexed(displayedEntries, key = { _, pair -> pair.second.id }) { _, (actualIdx, page) ->
+                        val isSelected = selection.selectedPageIds.contains(page.id)
                         PageThumbnailCard(
                             page = page,
                             pageIndex = actualIdx,
                             totalPages = pages.size,
                             isCurrent = actualIdx == currentPageIndex,
                             isDragging = draggingPageIndex == actualIdx,
-                            allowReorder = selectedTab == 0,
+                            isSelected = isSelected,
+                            isSelectingMode = selection.isSelecting,
+                            allowReorder = selectedTab == 0 && !selection.isSelecting,
                             primaryPdfSource = primaryPdfSource,
                             pdfController = pdfController,
-                            onTap = { onJumpToPage(actualIdx) },
+                            onTap = {
+                                if (selection.isSelecting) {
+                                    selection = selection.toggle(page.id)
+                                } else {
+                                    onJumpToPage(actualIdx)
+                                }
+                            },
+                            onToggleSelect = { selection = selection.toggle(page.id) },
                             onMoveLeft = { onReorderPage(actualIdx, actualIdx - 1) },
                             onMoveRight = { onReorderPage(actualIdx, actualIdx + 1) },
                             onRotate = { onRotatePage(page.id) },
@@ -806,6 +919,42 @@ fun DocumentOverviewScreen(
             }
         }
     }
+
+    if (showDeleteAllGuardDialog) {
+        val canKeepFirst = pages.size > 1
+        AlertDialog(
+            onDismissRequest = { showDeleteAllGuardDialog = false },
+            title = { Text("Cannot Delete All Pages") },
+            text = {
+                Text(
+                    if (canKeepFirst) {
+                        "A document must keep at least 1 page. Would you like to keep Page 1 and move the other ${pages.size - 1} page(s) to Deleted Pages?"
+                    } else {
+                        "A document must keep at least 1 page."
+                    },
+                )
+            },
+            confirmButton = {
+                if (canKeepFirst) {
+                    Button(
+                        onClick = {
+                            showDeleteAllGuardDialog = false
+                            onBatchDeletePages(selection.selectedPageIds, true)
+                            selection = selection.deselectAll()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    ) {
+                        Text("Keep Page 1 & Delete Others")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteAllGuardDialog = false }) {
+                    Text(if (canKeepFirst) "Cancel" else "OK")
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -815,10 +964,13 @@ private fun PageThumbnailCard(
     totalPages: Int,
     isCurrent: Boolean,
     isDragging: Boolean,
+    isSelected: Boolean,
+    isSelectingMode: Boolean,
     allowReorder: Boolean,
     primaryPdfSource: String?,
     pdfController: PdfDocumentController,
     onTap: () -> Unit,
+    onToggleSelect: () -> Unit,
     onMoveLeft: () -> Unit,
     onMoveRight: () -> Unit,
     onRotate: () -> Unit,
@@ -849,16 +1001,24 @@ private fun PageThumbnailCard(
         modifier = Modifier
             .fillMaxWidth()
             .border(
-                width = if (isDragging || isCurrent) 2.dp else 1.dp,
+                width = if (isSelected || isDragging || isCurrent) 2.5.dp else 1.dp,
                 color = when {
+                    isSelected -> MaterialTheme.colorScheme.primary
                     isDragging -> MaterialTheme.colorScheme.tertiary
-                    isCurrent -> MaterialTheme.colorScheme.primary
+                    isCurrent -> MaterialTheme.colorScheme.secondary
                     else -> MaterialTheme.colorScheme.outlineVariant
                 },
                 shape = RoundedCornerShape(12.dp),
             )
             .clickable(onClick = onTap),
         shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isSelected) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+            } else {
+                MaterialTheme.colorScheme.surface
+            },
+        ),
         elevation = CardDefaults.cardElevation(defaultElevation = if (isDragging) 8.dp else 2.dp),
     ) {
         Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -896,19 +1056,42 @@ private fun PageThumbnailCard(
                     }
                 }
 
-                // Page number pill
-                Surface(
+                // Selection checkbox + Page number pill (top-start)
+                Row(
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .padding(6.dp),
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
-                    shape = RoundedCornerShape(6.dp),
+                        .padding(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Text(
-                        text = "${pageIndex + 1}",
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                    )
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onToggleSelect),
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.90f),
+                        shape = RoundedCornerShape(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isSelected) Icons.Filled.CheckBox else Icons.Filled.CheckBoxOutlineBlank,
+                                contentDescription = if (isSelected) "Deselect Page ${pageIndex + 1}" else "Select Page ${pageIndex + 1}",
+                                tint = if (isSelected) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = "${pageIndex + 1}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            )
+                        }
+                    }
                 }
 
                 // Bookmark icon
@@ -927,45 +1110,47 @@ private fun PageThumbnailCard(
                 }
             }
 
-            // Action strip: Reorder, Rotate, Duplicate, Soft-delete
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (allowReorder) {
-                    IconButton(
-                        onClick = onMoveLeft,
-                        enabled = pageIndex > 0,
-                        modifier = Modifier.size(28.dp),
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Move Earlier", modifier = Modifier.size(15.dp))
-                    }
-                    IconButton(
-                        onClick = onMoveRight,
-                        enabled = pageIndex < totalPages - 1,
-                        modifier = Modifier.size(28.dp),
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Move Later", modifier = Modifier.size(15.dp))
-                    }
-                }
-                IconButton(onClick = onRotate, modifier = Modifier.size(28.dp)) {
-                    Icon(Icons.AutoMirrored.Filled.RotateRight, contentDescription = "Rotate 90°", modifier = Modifier.size(16.dp))
-                }
-                IconButton(onClick = onDuplicate, modifier = Modifier.size(28.dp)) {
-                    Icon(Icons.Filled.ContentCopy, contentDescription = "Duplicate", modifier = Modifier.size(15.dp))
-                }
-                IconButton(
-                    onClick = onDelete,
-                    enabled = totalPages > 1,
-                    modifier = Modifier.size(28.dp),
+            // Action strip: Reorder, Rotate, Duplicate, Soft-delete (hidden during multi-select to keep cards clean)
+            if (!isSelectingMode) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        Icons.Filled.Delete,
-                        contentDescription = "Delete Page",
-                        tint = if (totalPages > 1) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.25f),
-                        modifier = Modifier.size(15.dp),
-                    )
+                    if (allowReorder) {
+                        IconButton(
+                            onClick = onMoveLeft,
+                            enabled = pageIndex > 0,
+                            modifier = Modifier.size(28.dp),
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Move Earlier", modifier = Modifier.size(15.dp))
+                        }
+                        IconButton(
+                            onClick = onMoveRight,
+                            enabled = pageIndex < totalPages - 1,
+                            modifier = Modifier.size(28.dp),
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Move Later", modifier = Modifier.size(15.dp))
+                        }
+                    }
+                    IconButton(onClick = onRotate, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.AutoMirrored.Filled.RotateRight, contentDescription = "Rotate 90°", modifier = Modifier.size(16.dp))
+                    }
+                    IconButton(onClick = onDuplicate, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Filled.ContentCopy, contentDescription = "Duplicate", modifier = Modifier.size(15.dp))
+                    }
+                    IconButton(
+                        onClick = onDelete,
+                        enabled = totalPages > 1,
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.Delete,
+                            contentDescription = "Delete Page",
+                            tint = if (totalPages > 1) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.25f),
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
                 }
             }
         }
@@ -996,11 +1181,20 @@ fun ExportDialog(
     onSaveToStorage: (ExportResult) -> Unit,
     onShareToPdfLab: (ExportResult) -> Unit,
     onDismiss: () -> Unit,
+    initialPageRange: String? = null,
 ) {
-    var mode by remember {
-        mutableStateOf(if (isPdfDocument) ExportModeOption.FULL_PDF else ExportModeOption.CURRENT_IMAGE)
+    var mode by remember(initialPageRange) {
+        mutableStateOf(
+            when {
+                !initialPageRange.isNullOrBlank() && isPdfDocument -> ExportModeOption.RANGE_PDF
+                isPdfDocument -> ExportModeOption.FULL_PDF
+                else -> ExportModeOption.CURRENT_IMAGE
+            },
+        )
     }
-    var rangeInput by remember { mutableStateOf("1-$totalPages") }
+    var rangeInput by remember(initialPageRange, totalPages) {
+        mutableStateOf(initialPageRange?.takeIf { it.isNotBlank() } ?: "1-$totalPages")
+    }
     var includeAnnotations by remember { mutableStateOf(true) }
     var imageFormat by remember { mutableStateOf(ImageExportFormat.PNG) }
     var imageScale by remember { mutableFloatStateOf(2f) }

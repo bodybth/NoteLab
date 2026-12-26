@@ -628,6 +628,14 @@ class NoteCanvasView @JvmOverloads constructor(
         touchController.zoomLocked = zoomLocked
     }
 
+    /**
+     * Updates the live Wrist Guard protected rectangle in [NoteCanvasView] local pixel coordinates
+     * (`null` when Wrist Guard is disabled) for engine-level primary & secondary palm rejection.
+     */
+    fun setWristGuardRect(rect: ScreenRect?) {
+        touchController.wristGuardRect = rect
+    }
+
     fun updateUserSettings(settings: UserSettings) {
         touchController.antiPalmGraceMs = settings.antiPalmGraceMs
         touchController.antiPalmDistancePx = settings.antiPalmDistanceDp * density

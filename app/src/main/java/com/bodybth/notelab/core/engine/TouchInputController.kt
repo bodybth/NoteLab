@@ -17,15 +17,19 @@ data class ScreenRect(
 ) {
     fun contains(x: Float, y: Float): Boolean =
         x >= left && x <= right && y >= top && y <= bottom
+
+    fun containsBuffered(x: Float, y: Float, bufferPx: Float): Boolean =
+        x >= left - bufferPx && x <= right + bufferPx && y >= top - bufferPx && y <= bottom + bufferPx
 }
 
 /**
  * Capacitive stylus & finger input state machine with:
  * - Zero heap allocations on the `ACTION_MOVE` hot path.
- * - Anti-Palm-Jump grace window (ignores accidental palm touches mid-stroke).
- * - Engine-level Wrist Guard coordinate rejection (rejects primary & secondary touches inside
- *   [wristGuardRect] while allowing uninterrupted drawing outside it—even if a palm rests inside
- *   the guard first and the stylus lands on the canvas above it).
+ * - Strict `pointerId` tracking (`activeDrawingPointerId`) — NEVER reads `event.x`/`event.y` or
+ *   raw index `0` during multi-touch `ACTION_MOVE`.
+ * - Anti-Palm-Jump grace window + sticky ignored pointer set (once ignored, never promoted).
+ * - Wrist Guard coordinate rejection with a 16dp edge safety buffer for secondary palm contacts.
+ * - Anti-Teleport Spike Guard rejecting single-frame capacitive bleed jumps (`> 110dp` in `< 40ms`).
  * - Inertial fling tracking for Hand Mode and 2-finger PDF/Notebook scrolling.
  */
 class TouchInputController(
@@ -71,21 +75,39 @@ class TouchInputController(
     var antiPalmDistancePx: Float = 24f
 
     /**
+     * Safety buffer (~16dp) expanding the Wrist Guard boundary for secondary contacts
+     * (`ACTION_POINTER_DOWN`) so palm flesh near the top lip never starts a phantom stroke.
+     */
+    var guardEdgeBufferPx: Float = 24f
+
+    /**
+     * Maximum believable single-sample travel (~110dp) within [antiTeleportWindowMs] (< 40ms).
+     * Rejects capacitive touch-controller bleed spikes that otherwise draw sudden long straight lines.
+     */
+    var antiTeleportJumpPx: Float = 220f
+    var antiTeleportWindowMs: Long = 40L
+
+    /**
      * Live Wrist Guard protected region in [NoteCanvasView] local pixel coordinates (`null` when hidden).
      */
     var wristGuardRect: ScreenRect? = null
 
     private var mode: Mode = Mode.IDLE
-    private var primaryPointerId: Int = INVALID_POINTER_ID
+    private var activeDrawingPointerId: Int = INVALID_POINTER_ID
     private var secondaryPointerId: Int = INVALID_POINTER_ID
 
-    // Pre-allocated primitive array tracking pointers rejected by wristGuardRect (zero GC allocations)
+    // Pre-allocated primitive array tracking pointers rejected by wristGuardRect or mid-stroke palm
     private val ignoredGuardPointerIds = IntArray(MAX_IGNORED_GUARD_POINTERS)
     private var ignoredGuardPointerCount: Int = 0
 
     private var downTimeMs: Long = 0L
     private var downX: Float = 0f
     private var downY: Float = 0f
+    private var lastAcceptedStrokeX: Float = 0f
+    private var lastAcceptedStrokeY: Float = 0f
+    private var lastAcceptedStrokeTimeMs: Long = 0L
+    private var hasLastAcceptedSample: Boolean = false
+
     private var lastPanX: Float = 0f
     private var lastPanY: Float = 0f
 
@@ -95,8 +117,13 @@ class TouchInputController(
 
     private var velocityTracker: VelocityTracker? = null
 
+    fun currentActiveDrawingPointerId(): Int = activeDrawingPointerId
+
     fun isInsideWristGuard(x: Float, y: Float): Boolean =
         wristGuardRect?.contains(x, y) == true
+
+    fun isInsideWristGuardBuffered(x: Float, y: Float): Boolean =
+        wristGuardRect?.containsBuffered(x, y, guardEdgeBufferPx) == true
 
     fun isIgnoredGuardPointer(pointerId: Int): Boolean {
         for (i in 0 until ignoredGuardPointerCount) {
@@ -111,10 +138,11 @@ class TouchInputController(
 
         return when (actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                val actionIdx = event.actionIndex
                 onPrimaryDown(
-                    pointerId = event.getPointerId(0),
-                    x = event.getX(0),
-                    y = event.getY(0),
+                    pointerId = event.getPointerId(actionIdx),
+                    x = event.getX(actionIdx),
+                    y = event.getY(actionIdx),
                     eventTime = eventTime,
                     rawEvent = event,
                 )
@@ -125,13 +153,13 @@ class TouchInputController(
                 val newPointerId = event.getPointerId(actionIndex)
                 val newX = event.getX(actionIndex)
                 val newY = event.getY(actionIndex)
-                val primaryIdx = if (primaryPointerId != INVALID_POINTER_ID) {
-                    event.findPointerIndex(primaryPointerId)
+                val activeIdx = if (activeDrawingPointerId != INVALID_POINTER_ID) {
+                    event.findPointerIndex(activeDrawingPointerId)
                 } else {
                     -1
                 }
-                val primaryX = if (primaryIdx >= 0) event.getX(primaryIdx) else null
-                val primaryY = if (primaryIdx >= 0) event.getY(primaryIdx) else null
+                val primaryX = if (activeIdx >= 0) event.getX(activeIdx) else null
+                val primaryY = if (activeIdx >= 0) event.getY(activeIdx) else null
 
                 onSecondaryPointerDown(
                     newPointerId = newPointerId,
@@ -147,42 +175,49 @@ class TouchInputController(
             MotionEvent.ACTION_MOVE -> {
                 when (mode) {
                     Mode.PENDING_GRACE, Mode.COMMITTED_DRAW, Mode.ERASING -> {
-                        val pIdx = event.findPointerIndex(primaryPointerId)
-                        if (pIdx < 0) return true
+                        // STRICT pointerId lookup: NEVER read event.x / event.y or index 0!
+                        if (activeDrawingPointerId == INVALID_POINTER_ID) return true
+                        val activeIdx = event.findPointerIndex(activeDrawingPointerId)
+                        if (activeIdx < 0) return true
 
                         val historySize = event.historySize
                         for (h in 0 until historySize) {
-                            val hx = event.getHistoricalX(pIdx, h)
-                            val hy = event.getHistoricalY(pIdx, h)
+                            val hx = event.getHistoricalX(activeIdx, h)
+                            val hy = event.getHistoricalY(activeIdx, h)
                             val hTime = event.getHistoricalEventTime(h)
-                            if (activeTool == ToolType.ERASER || mode == Mode.ERASING) {
-                                callbacks.onEraseMove(hx, hy, hTime)
-                            } else {
-                                callbacks.onStrokePoint(hx, hy, hTime)
-                            }
+                            onPrimaryMoveForPointer(
+                                pointerId = activeDrawingPointerId,
+                                x = hx,
+                                y = hy,
+                                eventTime = hTime,
+                                rawEvent = null,
+                            )
                         }
 
-                        onPrimaryMove(
-                            x = event.getX(pIdx),
-                            y = event.getY(pIdx),
+                        onPrimaryMoveForPointer(
+                            pointerId = activeDrawingPointerId,
+                            x = event.getX(activeIdx),
+                            y = event.getY(activeIdx),
                             eventTime = eventTime,
                             rawEvent = event,
                         )
                     }
 
                     Mode.HAND_PAN -> {
-                        val pIdx = event.findPointerIndex(primaryPointerId)
-                        if (pIdx < 0) return true
-                        onPrimaryMove(
-                            x = event.getX(pIdx),
-                            y = event.getY(pIdx),
+                        if (activeDrawingPointerId == INVALID_POINTER_ID) return true
+                        val activeIdx = event.findPointerIndex(activeDrawingPointerId)
+                        if (activeIdx < 0) return true
+                        onPrimaryMoveForPointer(
+                            pointerId = activeDrawingPointerId,
+                            x = event.getX(activeIdx),
+                            y = event.getY(activeIdx),
                             eventTime = eventTime,
                             rawEvent = event,
                         )
                     }
 
                     Mode.TWO_FINGER_NAV -> {
-                        val idx1 = event.findPointerIndex(primaryPointerId)
+                        val idx1 = event.findPointerIndex(activeDrawingPointerId)
                         val idx2 = event.findPointerIndex(secondaryPointerId)
                         if (idx1 < 0 || idx2 < 0) return true
                         onTwoFingerMove(
@@ -203,8 +238,8 @@ class TouchInputController(
                 val upIndex = event.actionIndex
                 val upPointerId = event.getPointerId(upIndex)
                 val remainingId = when (upPointerId) {
-                    primaryPointerId -> secondaryPointerId
-                    secondaryPointerId -> primaryPointerId
+                    activeDrawingPointerId -> secondaryPointerId
+                    secondaryPointerId -> activeDrawingPointerId
                     else -> INVALID_POINTER_ID
                 }
                 val rIdx = if (remainingId != INVALID_POINTER_ID) event.findPointerIndex(remainingId) else -1
@@ -220,7 +255,12 @@ class TouchInputController(
             }
 
             MotionEvent.ACTION_UP -> {
-                val upPointerId = if (event.pointerCount > 0) event.getPointerId(0) else INVALID_POINTER_ID
+                val upIdx = event.actionIndex
+                val upPointerId = if (upIdx in 0 until event.pointerCount) {
+                    event.getPointerId(upIdx)
+                } else {
+                    INVALID_POINTER_ID
+                }
                 onFinalUp(upPointerId, eventTime)
             }
 
@@ -243,7 +283,7 @@ class TouchInputController(
         if (isInsideWristGuard(x, y)) {
             addIgnoredGuardPointer(pointerId)
             mode = Mode.IDLE
-            primaryPointerId = INVALID_POINTER_ID
+            activeDrawingPointerId = INVALID_POINTER_ID
             secondaryPointerId = INVALID_POINTER_ID
             return true
         }
@@ -260,8 +300,8 @@ class TouchInputController(
         eventTime: Long,
         rawEvent: MotionEvent? = null,
     ): Boolean {
-        // Strictly reject any secondary palm/wrist touch landing inside the Wrist Guard!
-        if (isIgnoredGuardPointer(newPointerId) || isInsideWristGuard(newX, newY)) {
+        // Strictly reject any secondary palm/wrist touch landing inside the Wrist Guard OR its 16dp buffer!
+        if (isIgnoredGuardPointer(newPointerId) || isInsideWristGuardBuffered(newX, newY)) {
             addIgnoredGuardPointer(newPointerId)
             return true
         }
@@ -273,7 +313,11 @@ class TouchInputController(
                 true
             }
 
-            Mode.COMMITTED_DRAW, Mode.ERASING -> true
+            // Already committed to drawing/erasing -> permanently ignore this secondary palm pointer until lift
+            Mode.COMMITTED_DRAW, Mode.ERASING -> {
+                addIgnoredGuardPointer(newPointerId)
+                true
+            }
 
             Mode.PENDING_GRACE -> {
                 val elapsed = eventTime - downTimeMs
@@ -285,6 +329,7 @@ class TouchInputController(
 
                 if (elapsed > antiPalmGraceMs || moved > antiPalmDistancePx) {
                     mode = if (activeTool == ToolType.ERASER) Mode.ERASING else Mode.COMMITTED_DRAW
+                    addIgnoredGuardPointer(newPointerId)
                     return true
                 }
 
@@ -312,18 +357,50 @@ class TouchInputController(
                 true
             }
 
-            Mode.TWO_FINGER_NAV -> true
+            Mode.TWO_FINGER_NAV -> {
+                addIgnoredGuardPointer(newPointerId)
+                true
+            }
         }
     }
 
+    /**
+     * Convenience overload for existing unit tests: delivers a move event for the currently active
+     * drawing pointer.
+     */
     fun onPrimaryMove(
         x: Float,
         y: Float,
         eventTime: Long,
         rawEvent: MotionEvent? = null,
+    ): Boolean = onPrimaryMoveForPointer(
+        pointerId = activeDrawingPointerId,
+        x = x,
+        y = y,
+        eventTime = eventTime,
+        rawEvent = rawEvent,
+    )
+
+    /**
+     * Strict pointerId-checked move handler. Rejects moves from ignored pointers or mismatched
+     * pointer IDs, and filters anomalous capacitive teleport spikes (`> 110dp` in `< 40ms`).
+     */
+    fun onPrimaryMoveForPointer(
+        pointerId: Int,
+        x: Float,
+        y: Float,
+        eventTime: Long,
+        rawEvent: MotionEvent? = null,
     ): Boolean {
+        if (pointerId == INVALID_POINTER_ID || isIgnoredGuardPointer(pointerId) || pointerId != activeDrawingPointerId) {
+            return ignoredGuardPointerCount > 0
+        }
+
         return when (mode) {
             Mode.PENDING_GRACE, Mode.COMMITTED_DRAW -> {
+                if (isAnomalousTeleportSpike(x, y, eventTime)) {
+                    return true
+                }
                 if (mode == Mode.PENDING_GRACE) {
                     val elapsed = eventTime - downTimeMs
                     val dist = hypot((x - downX).toDouble(), (y - downY).toDouble()).toFloat()
@@ -331,6 +408,7 @@ class TouchInputController(
                         mode = if (activeTool == ToolType.ERASER) Mode.ERASING else Mode.COMMITTED_DRAW
                     }
                 }
+                recordAcceptedSample(x, y, eventTime)
                 if (activeTool == ToolType.ERASER) {
                     callbacks.onEraseMove(x, y, eventTime)
                 } else {
@@ -340,6 +418,10 @@ class TouchInputController(
             }
 
             Mode.ERASING -> {
+                if (isAnomalousTeleportSpike(x, y, eventTime)) {
+                    return true
+                }
+                recordAcceptedSample(x, y, eventTime)
                 callbacks.onEraseMove(x, y, eventTime)
                 true
             }
@@ -413,7 +495,7 @@ class TouchInputController(
         }
 
         if (mode == Mode.COMMITTED_DRAW || mode == Mode.PENDING_GRACE || mode == Mode.ERASING) {
-            if (upPointerId == primaryPointerId) {
+            if (upPointerId == activeDrawingPointerId) {
                 finishActiveAction(eventTime, allowFling = false)
                 resetActiveGestureOnly()
             }
@@ -421,11 +503,11 @@ class TouchInputController(
         }
 
         if (mode == Mode.TWO_FINGER_NAV &&
-            (upPointerId == primaryPointerId || upPointerId == secondaryPointerId)
+            (upPointerId == activeDrawingPointerId || upPointerId == secondaryPointerId)
         ) {
             if (activeTool == ToolType.HAND && remainingX != null && remainingY != null) {
-                val remainingId = if (upPointerId == primaryPointerId) secondaryPointerId else primaryPointerId
-                primaryPointerId = remainingId
+                val remainingId = if (upPointerId == activeDrawingPointerId) secondaryPointerId else activeDrawingPointerId
+                activeDrawingPointerId = remainingId
                 secondaryPointerId = INVALID_POINTER_ID
                 lastPanX = remainingX
                 lastPanY = remainingY
@@ -441,7 +523,9 @@ class TouchInputController(
 
     fun onFinalUp(upPointerId: Int, eventTime: Long): Boolean {
         val wasBlocked = removeIgnoredGuardPointer(upPointerId)
-        if (!wasBlocked && mode != Mode.IDLE) {
+        if (!wasBlocked && mode != Mode.IDLE &&
+            (upPointerId == activeDrawingPointerId || upPointerId == secondaryPointerId || upPointerId == INVALID_POINTER_ID)
+        ) {
             finishActiveAction(eventTime, allowFling = true)
         }
         resetAllState()
@@ -465,6 +549,27 @@ class TouchInputController(
         return true
     }
 
+    private fun isAnomalousTeleportSpike(x: Float, y: Float, eventTime: Long): Boolean {
+        if (!hasLastAcceptedSample) return false
+        val dt = eventTime - lastAcceptedStrokeTimeMs
+        val jump = hypot((x - lastAcceptedStrokeX).toDouble(), (y - lastAcceptedStrokeY).toDouble()).toFloat()
+        if (jump > antiTeleportJumpPx && dt in 0L..antiTeleportWindowMs) {
+            return true
+        }
+        // Also discard any sudden jump directly into the wrist guard while a palm is resting on it
+        if (ignoredGuardPointerCount > 0 && isInsideWristGuard(x, y) && jump > antiPalmDistancePx * 1.5f) {
+            return true
+        }
+        return false
+    }
+
+    private fun recordAcceptedSample(x: Float, y: Float, eventTime: Long) {
+        lastAcceptedStrokeX = x
+        lastAcceptedStrokeY = y
+        lastAcceptedStrokeTimeMs = eventTime
+        hasLastAcceptedSample = true
+    }
+
     private fun beginPrimaryGesture(
         pointerId: Int,
         x: Float,
@@ -473,11 +578,12 @@ class TouchInputController(
         rawEvent: MotionEvent?,
     ) {
         callbacks.onTouchStartStopFling()
-        primaryPointerId = pointerId
+        activeDrawingPointerId = pointerId
         secondaryPointerId = INVALID_POINTER_ID
         downTimeMs = eventTime
         downX = x
         downY = y
+        recordAcceptedSample(x, y, eventTime)
         lastPanX = x
         lastPanY = y
 
@@ -554,8 +660,9 @@ class TouchInputController(
 
     private fun resetActiveGestureOnly() {
         mode = Mode.IDLE
-        primaryPointerId = INVALID_POINTER_ID
+        activeDrawingPointerId = INVALID_POINTER_ID
         secondaryPointerId = INVALID_POINTER_ID
+        hasLastAcceptedSample = false
         prevSpan = 0f
         velocityTracker?.recycle()
         velocityTracker = null

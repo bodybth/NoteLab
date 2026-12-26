@@ -575,7 +575,7 @@ private fun SettingsDetailPane(
 
                 SettingToggleRow(
                     title = "Auto Shape Snap (Hold-to-Snap)",
-                    subtitle = "Hold the stylus stationary at the end of a rough line, arrow, box, triangle, circle, or XY axes to snap into crisp vector geometry.",
+                    subtitle = "Hold the stylus stationary at the end of a rough line, arrow, double arrow, arc, semicircle, box, diamond, parallelogram, triangle, circle, or XY axes to snap into crisp vector geometry.",
                     checked = settings.autoShapeSnapEnabled,
                     onCheckedChange = { c -> onUpdateSettings { it.copy(autoShapeSnapEnabled = c) } },
                 )
@@ -614,8 +614,8 @@ private fun SettingsDetailPane(
                 )
 
                 SettingToggleRow(
-                    title = "Immersive Mode (Hide Nav Bar in Editor)",
-                    subtitle = "Hides Android system navigation buttons while writing (automatically active whenever Wrist Guard is ON). Swipe up from the edge to reveal temporarily.",
+                    title = "Hide System Navigation Bar",
+                    subtitle = "Automatically hides Android's bottom navigation buttons across NoteLab (default ON). Swipe up from the bottom edge to reveal temporarily.",
                     checked = settings.editorImmersiveMode,
                     onCheckedChange = { c -> onUpdateSettings { it.copy(editorImmersiveMode = c) } },
                 )

@@ -245,6 +245,7 @@ class SpatialGrid(
                     val hit = when (element) {
                         is StrokeElement -> isPointNearStroke(worldX, worldY, element.points, thresholdSq)
                         is ShapeElement -> isPointNearShape(worldX, worldY, element, thresholdSq)
+                        is com.bodybth.notelab.core.model.TextElement -> element.boundingBox.intersects(qLeft, qTop, qRight, qBottom)
                     }
                     if (hit) {
                         outHits.add(element)

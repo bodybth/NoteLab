@@ -31,6 +31,16 @@ data class Layer(
 }
 
 /**
+ * Result of an opacity-preserving Layer Merge Down operation.
+ */
+data class LayerMergeDownResult(
+    val nextLayers: List<Layer>,
+    val targetLayerId: String,
+    val removedElements: List<Element>,
+    val addedElements: List<Element>,
+)
+
+/**
  * Pure-Kotlin multi-layer management operations capped at [Layer.MAX_LAYERS_PER_PAGE].
  */
 object LayerOperations {
@@ -94,5 +104,61 @@ object LayerOperations {
         val sorted = normalized(layers, pageId)
         val idx = sorted.indexOfFirst { it.id == layerId }
         return if (idx > 0) sorted[idx - 1] else null
+    }
+
+    /**
+     * Merges [sourceLayerId] down into the layer immediately below it while baking both layers'
+     * effective opacities into their elements so the visual appearance is 100% identical before
+     * and after merging (including in Vector PDF Export), and fully reversible via Undo.
+     */
+    fun mergeDown(
+        layers: List<Layer>,
+        elements: Collection<Element>,
+        sourceLayerId: String,
+        pageId: String,
+    ): LayerMergeDownResult? {
+        val sorted = normalized(layers, pageId)
+        val srcIdx = sorted.indexOfFirst { it.id == sourceLayerId }
+        if (srcIdx <= 0) return null
+
+        val sourceLayer = sorted[srcIdx]
+        val targetLayer = sorted[srcIdx - 1]
+        val sourceOpacity = sourceLayer.opacity.coerceIn(0.01f, 1f)
+        val targetOpacity = targetLayer.opacity.coerceIn(0.01f, 1f)
+        val bakeTargetOpacity = targetOpacity < 0.999f
+
+        val removed = ArrayList<Element>()
+        val added = ArrayList<Element>()
+
+        for (el in elements) {
+            when (el.layerId) {
+                sourceLayer.id -> {
+                    removed.add(el)
+                    val bakedOpacity = (el.opacity * sourceOpacity).coerceIn(0.01f, 1f)
+                    added.add(el.withLayer(targetLayer.id).withOpacity(bakedOpacity))
+                }
+                targetLayer.id -> {
+                    if (bakeTargetOpacity) {
+                        removed.add(el)
+                        val bakedOpacity = (el.opacity * targetOpacity).coerceIn(0.01f, 1f)
+                        added.add(el.withOpacity(bakedOpacity))
+                    }
+                }
+            }
+        }
+
+        val nextLayers = sorted
+            .filterNot { it.id == sourceLayer.id }
+            .mapIndexed { idx, l ->
+                val adjusted = if (l.id == targetLayer.id && bakeTargetOpacity) l.copy(opacity = 1f) else l
+                adjusted.copy(orderIndex = idx)
+            }
+
+        return LayerMergeDownResult(
+            nextLayers = nextLayers,
+            targetLayerId = targetLayer.id,
+            removedElements = removed,
+            addedElements = added,
+        )
     }
 }

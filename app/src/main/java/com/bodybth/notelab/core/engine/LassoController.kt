@@ -3,8 +3,8 @@ package com.bodybth.notelab.core.engine
 import com.bodybth.notelab.core.model.Element
 import com.bodybth.notelab.core.model.ShapeElement
 import com.bodybth.notelab.core.model.StrokeElement
+import com.bodybth.notelab.core.model.TextElement
 import com.bodybth.notelab.core.model.WorldBounds
-import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
@@ -13,13 +13,14 @@ import kotlin.math.min
 import kotlin.math.round
 
 /**
- * Pure-Kotlin Lasso freehand selection & transform controller.
+ * Pure-Kotlin Lasso freehand & 1-tap object/group selection and transform controller.
  *
  * Manages:
  * - Freehand polygon capture & ray-casting hit-testing against unlocked visible elements
- * - Selection bounding box + 4 corner scale handles + top rotation handle
- * - Smooth 60 FPS live preview transform (`translateX`, `translateY`, `scale`, `rotationRad`)
- *   without touching static tiles until commit
+ *   (automatically expanding to full persistent groups via [Element.groupId]).
+ * - 1-tap selection of grouped objects, individual [ShapeElement]s, and [TextElement]s.
+ * - Selection bounding box + 4 corner scale handles + top rotation handle.
+ * - Smooth 60 FPS live preview transform (`translateX`, `translateY`, `scale`, `rotationRad`).
  */
 class LassoController {
 
@@ -33,7 +34,6 @@ class LassoController {
         ROTATE_TOP,
     }
 
-    // Active freehand loop points in page/world coordinates (pre-allocated growable array)
     var loopPoints = FloatArray(512)
         private set
     var loopPointCount: Int = 0
@@ -41,7 +41,6 @@ class LassoController {
     var isDrawingLoop: Boolean = false
         private set
 
-    // Active selection state
     var selectedPageId: String? = null
         private set
     val selectedIds = LinkedHashSet<String>()
@@ -50,7 +49,6 @@ class LassoController {
     var baseBounds: WorldBounds = WorldBounds.EMPTY
         private set
 
-    // Live transform deltas relative to baseBounds center
     var translateX: Float = 0f
         private set
     var translateY: Float = 0f
@@ -73,6 +71,16 @@ class LassoController {
 
     val isTransforming: Boolean
         get() = activeHandle != DragHandle.NONE
+
+    val isGroupedSelection: Boolean
+        get() {
+            if (originalElements.isEmpty()) return false
+            val firstGroup = originalElements.first().groupId ?: return false
+            return originalElements.all { it.groupId == firstGroup }
+        }
+
+    val singleSelectedTextElement: TextElement?
+        get() = originalElements.singleOrNull() as? TextElement
 
     val currentBounds: WorldBounds
         get() {
@@ -111,26 +119,47 @@ class LassoController {
     }
 
     /**
-     * Closes the freehand loop and selects all [candidates] on [allowedLayerIds] that intersect
-     * or lie inside the polygon.
+     * Completes a Lasso gesture:
+     * - If the user performed a short tap (small loop extent < [tapMaxWorldExtent]), performs
+     *   **1-Tap Object/Group Selection** (immediately selecting any tapped group, `ShapeElement`,
+     *   or `TextElement`).
+     * - Otherwise closes the freehand polygon, selects intersecting elements on [allowedLayerIds],
+     *   and automatically expands any partially touched group to include all its members.
      */
     fun finishLoopAndSelect(
         pageId: String,
         candidates: List<Element>,
         allowedLayerIds: Set<String>,
+        tapMaxWorldExtent: Float = 16f,
     ): List<Element> {
         isDrawingLoop = false
-        if (loopPointCount < 3) {
-            loopPointCount = 0
+        if (loopPointCount <= 0) {
             clearSelection()
             return emptyList()
         }
-        val selected = selectElementsInPolygon(
-            polygonPoints = loopPoints,
-            polygonPointCount = loopPointCount,
-            candidates = candidates,
-            allowedLayerIds = allowedLayerIds,
-        )
+
+        val tapX = loopPoints[0]
+        val tapY = loopPoints[1]
+        val isTap = loopPointCount < 3 || computeLoopExtent(loopPoints, loopPointCount) <= tapMaxWorldExtent
+
+        val selected = if (isTap) {
+            selectBySingleTap(
+                worldX = tapX,
+                worldY = tapY,
+                hitRadiusWorld = max(tapMaxWorldExtent, 14f),
+                candidates = candidates,
+                allowedLayerIds = allowedLayerIds,
+            )
+        } else {
+            val direct = selectElementsInPolygon(
+                polygonPoints = loopPoints,
+                polygonPointCount = loopPointCount,
+                candidates = candidates,
+                allowedLayerIds = allowedLayerIds,
+            )
+            expandSelectionToWholeGroups(direct, candidates, allowedLayerIds)
+        }
+
         loopPointCount = 0
         if (selected.isEmpty()) {
             clearSelection()
@@ -167,9 +196,6 @@ class LassoController {
         activeHandle = DragHandle.NONE
     }
 
-    /**
-     * Hit-tests the current selection box and its 5 handles (4 corners + top rotation knob).
-     */
     fun hitTestHandle(worldX: Float, worldY: Float, handleRadiusWorld: Float): DragHandle {
         if (!hasSelection) return DragHandle.NONE
         val b = currentBounds
@@ -216,7 +242,6 @@ class LassoController {
             DragHandle.ROTATE_TOP -> {
                 val curAngle = atan2((worldY - pivotY).toDouble(), (worldX - pivotX).toDouble()).toFloat()
                 val rawDelta = curAngle - initialAngleFromPivot
-                // Gentle +/- 6 degree snap at 0 / 90 / 180 / 270 degrees
                 val deg = Math.toDegrees(rawDelta.toDouble()).toFloat()
                 val nearest90 = round(deg / 90f) * 90f
                 val snappedDeg = if (abs(deg - nearest90) <= 6f) nearest90 else deg
@@ -229,9 +254,6 @@ class LassoController {
     fun hasPendingTransform(): Boolean =
         abs(translateX) > 0.25f || abs(translateY) > 0.25f || abs(scale - 1f) > 0.005f || abs(rotationRad) > 0.005f
 
-    /**
-     * Bakes the current live transform into a new list of transformed [Element]s.
-     */
     fun commitTransformedElements(): List<Element> {
         val pivotX = baseBounds.centerX
         val pivotY = baseBounds.centerY
@@ -252,6 +274,72 @@ class LassoController {
     }
 
     companion object {
+        /**
+         * 1-Tap selection in Lasso mode:
+         * - Tapping any element belonging to a persistent group (`groupId != null`) selects the entire group.
+         * - Tapping any individual [ShapeElement] or [TextElement] selects that object immediately.
+         */
+        fun selectBySingleTap(
+            worldX: Float,
+            worldY: Float,
+            hitRadiusWorld: Float,
+            candidates: List<Element>,
+            allowedLayerIds: Set<String>,
+        ): List<Element> {
+            val r = hitRadiusWorld.coerceAtLeast(6f)
+            // Iterate top-most first (reverse insertion order)
+            for (i in candidates.indices.reversed()) {
+                val el = candidates[i]
+                if (el.layerId !in allowedLayerIds) continue
+                if (!el.boundingBox.expandedBy(r).intersects(worldX, worldY, worldX, worldY)) continue
+
+                val isDirectHit = when (el) {
+                    is TextElement -> true
+                    is ShapeElement -> {
+                        val thresh = r + el.widthWorld * 0.5f
+                        SpatialGrid.isPointNearShape(worldX, worldY, el, thresh * thresh) ||
+                            (el.shapeType.supportsFill && el.boundingBox.intersects(worldX, worldY, worldX, worldY))
+                    }
+                    is StrokeElement -> {
+                        if (el.groupId == null) {
+                            false
+                        } else {
+                            val thresh = r + el.widthWorld * 0.5f
+                            SpatialGrid.isPointNearStroke(worldX, worldY, el.points, thresh * thresh)
+                        }
+                    }
+                }
+                if (isDirectHit) {
+                    val gid = el.groupId
+                    return if (gid != null) {
+                        candidates.filter { it.groupId == gid && it.layerId in allowedLayerIds }
+                    } else {
+                        listOf(el)
+                    }
+                }
+            }
+            return emptyList()
+        }
+
+        fun expandSelectionToWholeGroups(
+            directSelected: List<Element>,
+            allCandidates: List<Element>,
+            allowedLayerIds: Set<String>,
+        ): List<Element> {
+            if (directSelected.isEmpty()) return emptyList()
+            val touchedGroupIds = directSelected.mapNotNullTo(HashSet()) { it.groupId }
+            if (touchedGroupIds.isEmpty()) return directSelected
+            val selectedIds = directSelected.mapTo(HashSet()) { it.id }
+            val result = ArrayList<Element>(directSelected)
+            for (el in allCandidates) {
+                if (el.id !in selectedIds && el.layerId in allowedLayerIds && el.groupId in touchedGroupIds) {
+                    selectedIds.add(el.id)
+                    result.add(el)
+                }
+            }
+            return result
+        }
+
         fun selectElementsInPolygon(
             polygonPoints: FloatArray,
             polygonPointCount: Int,
@@ -299,7 +387,35 @@ class LassoController {
                         polylineIntersectsPolygon(sub, poly, polyCount)
                     }
                 }
+                is TextElement -> {
+                    val b = element.boundingBox
+                    val rectPoly = floatArrayOf(
+                        b.left, b.top,
+                        b.right, b.top,
+                        b.right, b.bottom,
+                        b.left, b.bottom,
+                        b.left, b.top,
+                    )
+                    pointInPolygon(b.centerX, b.centerY, poly, polyCount) ||
+                        polylineIntersectsPolygon(rectPoly, poly, polyCount)
+                }
             }
+        }
+
+        private fun computeLoopExtent(pts: FloatArray, count: Int): Float {
+            var minX = Float.POSITIVE_INFINITY
+            var minY = Float.POSITIVE_INFINITY
+            var maxX = Float.NEGATIVE_INFINITY
+            var maxY = Float.NEGATIVE_INFINITY
+            for (i in 0 until count) {
+                val x = pts[i * 2]
+                val y = pts[i * 2 + 1]
+                if (x < minX) minX = x
+                if (x > maxX) maxX = x
+                if (y < minY) minY = y
+                if (y > maxY) maxY = y
+            }
+            return hypot((maxX - minX).toDouble(), (maxY - minY).toDouble()).toFloat()
         }
 
         private fun polylineIntersectsPolygon(
@@ -309,13 +425,11 @@ class LassoController {
         ): Boolean {
             val n = pts.size / 2
             if (n <= 0) return false
-            // Check vertices inside polygon
             for (i in 0 until n) {
                 if (pointInPolygon(pts[i * 2], pts[i * 2 + 1], poly, polyCount)) {
                     return true
                 }
             }
-            // Check segment intersections with polygon edges
             for (i in 0 until n - 1) {
                 val ax = pts[i * 2]
                 val ay = pts[i * 2 + 1]
@@ -333,9 +447,6 @@ class LassoController {
             return false
         }
 
-        /**
-         * Standard ray-casting point-in-polygon test.
-         */
         fun pointInPolygon(px: Float, py: Float, poly: FloatArray, polyCount: Int): Boolean {
             var inside = false
             var j = polyCount - 1

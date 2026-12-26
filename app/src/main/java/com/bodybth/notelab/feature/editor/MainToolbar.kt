@@ -50,10 +50,10 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material.icons.filled.ViewCarousel
 import androidx.compose.material.icons.filled.ViewColumn
-import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -82,7 +82,7 @@ import com.bodybth.notelab.core.model.ToolType
 
 /**
  * Always-visible, StarNote-inspired Main Toolbar supporting Top, Bottom, Left, and Right docking.
- * Exposes core writing + Phase 4 pro tools (Shapes, Lasso, Laser, Zoom Box, Layers) cleanly in
+ * Exposes core writing + Phase 4 pro tools (Shapes, Lasso, Laser, Layers) cleanly in
  * a scrollable bar without cluttering the canvas.
  */
 @Composable
@@ -102,19 +102,19 @@ fun MainToolbar(
     canRedo: Boolean,
     wristGuardEnabled: Boolean,
     floatingDockVisible: Boolean,
-    zoomBoxEnabled: Boolean,
     layersPanelOpen: Boolean,
+    hasSystemClipboardText: Boolean,
     dockEdge: DockEdge,
     onBack: () -> Unit,
     onTitleClick: () -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onToolTap: (ToolType) -> Unit,
-    onToggleZoomBox: () -> Unit,
     onToggleLayersPanel: () -> Unit,
     onToggleZoomLock: () -> Unit,
     onToggleWristGuard: () -> Unit,
     onToggleFloatingDock: () -> Unit,
+    onPasteSystemText: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenJumpToPage: () -> Unit,
     onOpenOverview: () -> Unit,
@@ -282,6 +282,16 @@ fun MainToolbar(
                     }
                     HorizontalDivider()
                 }
+                if (hasSystemClipboardText) {
+                    DropdownMenuItem(
+                        text = { Text("Paste Clipboard Text") },
+                        leadingIcon = { Icon(Icons.Filled.ContentPaste, contentDescription = null) },
+                        onClick = {
+                            moreMenuExpanded = false
+                            onPasteSystemText()
+                        },
+                    )
+                }
                 DropdownMenuItem(
                     text = { Text("Export / Share to PdfLab") },
                     leadingIcon = { Icon(Icons.Filled.IosShare, contentDescription = null) },
@@ -375,12 +385,10 @@ fun MainToolbar(
                     )
                     ToolbarDividerVertical()
                     UtilityButtons(
-                        zoomBoxEnabled = zoomBoxEnabled,
                         layersPanelOpen = layersPanelOpen,
                         zoomLocked = toolState.zoomLocked,
                         wristGuardEnabled = wristGuardEnabled,
                         floatingDockVisible = floatingDockVisible,
-                        onToggleZoomBox = onToggleZoomBox,
                         onToggleLayersPanel = onToggleLayersPanel,
                         onToggleZoomLock = onToggleZoomLock,
                         onToggleWristGuard = onToggleWristGuard,
@@ -452,12 +460,10 @@ fun MainToolbar(
                     )
                     ToolbarDividerHorizontal()
                     UtilityButtons(
-                        zoomBoxEnabled = zoomBoxEnabled,
                         layersPanelOpen = layersPanelOpen,
                         zoomLocked = toolState.zoomLocked,
                         wristGuardEnabled = wristGuardEnabled,
                         floatingDockVisible = floatingDockVisible,
-                        onToggleZoomBox = onToggleZoomBox,
                         onToggleLayersPanel = onToggleLayersPanel,
                         onToggleZoomLock = onToggleZoomLock,
                         onToggleWristGuard = onToggleWristGuard,
@@ -558,12 +564,10 @@ private fun ToolModeButtons(
 
 @Composable
 private fun UtilityButtons(
-    zoomBoxEnabled: Boolean,
     layersPanelOpen: Boolean,
     zoomLocked: Boolean,
     wristGuardEnabled: Boolean,
     floatingDockVisible: Boolean,
-    onToggleZoomBox: () -> Unit,
     onToggleLayersPanel: () -> Unit,
     onToggleZoomLock: () -> Unit,
     onToggleWristGuard: () -> Unit,
@@ -571,12 +575,6 @@ private fun UtilityButtons(
     onOpenSettings: () -> Unit,
     moreMenuButton: @Composable () -> Unit,
 ) {
-    ToolbarIconButton(
-        icon = Icons.Filled.ZoomIn,
-        contentDescription = "Zoom Box",
-        selected = zoomBoxEnabled,
-        onClick = onToggleZoomBox,
-    )
     ToolbarIconButton(
         icon = Icons.Filled.Layers,
         contentDescription = "Layers",

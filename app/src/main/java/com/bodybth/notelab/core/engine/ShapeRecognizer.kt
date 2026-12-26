@@ -18,12 +18,9 @@ import kotlin.math.sqrt
  * and canonical angle snapping for the dedicated Shapes tool.
  *
  * Recognizes:
- * - [ShapeType.LINE]
- * - [ShapeType.ARROW]
- * - [ShapeType.AXES] (single-stroke L-shaped perpendicular XY axes)
- * - [ShapeType.CIRCLE_ELLIPSE]
- * - [ShapeType.TRIANGLE]
- * - [ShapeType.RECTANGLE]
+ * - Open shapes: [ShapeType.LINE], [ShapeType.ARROW], [ShapeType.DOUBLE_ARROW], [ShapeType.AXES], [ShapeType.ARC]
+ * - Closed shapes: [ShapeType.CIRCLE_ELLIPSE], [ShapeType.SEMICIRCLE], [ShapeType.TRIANGLE],
+ *   [ShapeType.RECTANGLE], [ShapeType.DIAMOND], [ShapeType.PARALLELOGRAM]
  *
  * Explicitly tuned to reject ordinary handwriting and scribble strokes.
  */
@@ -77,11 +74,10 @@ object ShapeRecognizer {
         val ex = points[(pointCount - 1) * 2]
         val ey = points[(pointCount - 1) * 2 + 1]
         val endGap = dist(sx, sy, ex, ey)
-        val isClosed = endGap <= max(diag * 0.28f, 22f) && totalLen >= diag * 1.9f
+        val isClosed = endGap <= max(diag * 0.28f, 22f) && totalLen >= diag * 1.85f
 
-        // 1. Open shapes: LINE, ARROW, AXES
+        // 1. Open shapes: LINE, DOUBLE_ARROW, AXES, ARROW, ARC
         if (!isClosed) {
-            // Check straight line first
             val straightness = endGap / totalLen
             val maxPerp = maxPerpendicularDeviation(points, pointCount, sx, sy, ex, ey)
             if (straightness >= 0.91f && maxPerp <= max(diag * 0.09f, 6f)) {
@@ -96,11 +92,15 @@ object ShapeRecognizer {
                 )
             }
 
-            // Simplify polyline with Douglas-Peucker for multi-segment open shapes
-            val simplified = douglasPeucker(points, pointCount, epsilon = max(diag * 0.065f, 5f))
+            val simplified = douglasPeucker(points, pointCount, epsilon = max(diag * 0.06f, 5f))
             val sCount = simplified.size / 2
 
-            // Check single-stroke XY Axes (3 simplified points: top -> corner -> right, ~90 deg)
+            // Double-headed arrow: short start hook -> long straight shaft -> short end hook
+            if (sCount in 4..6) {
+                tryRecognizeDoubleArrow(points, pointCount, simplified, sCount, diag, totalLen)?.let { return it }
+            }
+
+            // Single-stroke XY Axes (3 simplified points: top -> corner -> right, ~90 deg)
             if (sCount == 3) {
                 val ax = simplified[0]
                 val ay = simplified[1]
@@ -133,14 +133,13 @@ object ShapeRecognizer {
                 }
             }
 
-            // Check single-stroke Arrow: long straight shaft + sharp hook/v-head at the end
+            // Single-stroke Arrow: long straight shaft + sharp hook/v-head at the end
             if (sCount in 3..5) {
                 val tipX = simplified[2]
                 val tipY = simplified[3]
                 val shaftLen = dist(sx, sy, tipX, tipY)
                 val headLen = totalLen - shaftLen
                 if (shaftLen >= diag * 0.65f && headLen in (shaftLen * 0.12f)..(shaftLen * 0.65f)) {
-                    // Ensure first portion is straight up to the tip
                     val tipIndex = nearestPointIndex(points, pointCount, tipX, tipY)
                     if (tipIndex >= 2) {
                         val shaftDev = maxPerpendicularDeviation(points, tipIndex + 1, sx, sy, tipX, tipY)
@@ -162,11 +161,13 @@ object ShapeRecognizer {
                 }
             }
 
+            // Open smooth circular/elliptical Arc (single consistent bend, zero inflections)
+            tryRecognizeArc(points, pointCount, sx, sy, ex, ey, endGap, totalLen, diag)?.let { return it }
+
             return null
         }
 
-        // 2. Closed shapes: CIRCLE_ELLIPSE, TRIANGLE, RECTANGLE
-        // Reject scribbles/handwriting whose path length is excessively longer than perimeter
+        // 2. Closed shapes: SEMICIRCLE, TRIANGLE, DIAMOND, RECTANGLE, PARALLELOGRAM, CIRCLE_ELLIPSE
         val bboxPerimeter = 2f * (width + height)
         if (totalLen > bboxPerimeter * 1.45f) return null
 
@@ -175,13 +176,14 @@ object ShapeRecognizer {
         val rx = (width * 0.5f).coerceAtLeast(1f)
         val ry = (height * 0.5f).coerceAtLeast(1f)
 
-        // Check Ellipse / Circle fit using normalized radial deviation
+        // Check Semicircle (flat diameter chord + arched dome on one side)
+        tryRecognizeSemicircle(points, pointCount, minX, minY, maxX, maxY, totalLen, diag)?.let { return it }
+
         val ellipseError = computeEllipseNormalizedError(points, pointCount, cx, cy, rx, ry)
         val simplifiedClosed = simplifyClosedPolygon(points, pointCount, epsilon = max(diag * 0.075f, 6f))
         val vertexCount = simplifiedClosed.size / 2
 
         if (vertexCount == 3) {
-            // Verify 3 distinct vertices with reasonable triangle perimeter match
             val pTri = polygonPerimeter(simplifiedClosed, 3)
             if (pTri > 0f && abs(totalLen - pTri) / pTri < 0.25f) {
                 return RecognizedShape(
@@ -196,24 +198,50 @@ object ShapeRecognizer {
         }
 
         if (vertexCount == 4) {
-            val rightAngleCount = countRightAngles(simplifiedClosed, 4, toleranceDeg = 24f)
             val pQuad = polygonPerimeter(simplifiedClosed, 4)
-            if (rightAngleCount >= 3 && pQuad > 0f && abs(totalLen - pQuad) / pQuad < 0.22f) {
-                return RecognizedShape(
-                    shapeType = ShapeType.RECTANGLE,
-                    startX = minX,
-                    startY = minY,
-                    endX = maxX,
-                    endY = maxY,
-                    confidence = 0.90f,
-                )
+            if (pQuad > 0f && abs(totalLen - pQuad) / pQuad < 0.24f) {
+                // Check Diamond (vertices near edge midpoints of bounding box)
+                if (isDiamondQuad(simplifiedClosed, minX, minY, maxX, maxY)) {
+                    return RecognizedShape(
+                        shapeType = ShapeType.DIAMOND,
+                        startX = minX,
+                        startY = minY,
+                        endX = maxX,
+                        endY = maxY,
+                        confidence = 0.89f,
+                    )
+                }
+
+                // Check Rectangle (axis-aligned ~90 deg corners)
+                val rightAngleCount = countRightAngles(simplifiedClosed, 4, toleranceDeg = 20f)
+                if (rightAngleCount >= 3) {
+                    return RecognizedShape(
+                        shapeType = ShapeType.RECTANGLE,
+                        startX = minX,
+                        startY = minY,
+                        endX = maxX,
+                        endY = maxY,
+                        confidence = 0.90f,
+                    )
+                }
+
+                // Check Parallelogram (opposite sides parallel, slanted non-90 angles)
+                if (isParallelogramQuad(simplifiedClosed)) {
+                    return RecognizedShape(
+                        shapeType = ShapeType.PARALLELOGRAM,
+                        startX = minX,
+                        startY = minY,
+                        endX = maxX,
+                        endY = maxY,
+                        confidence = 0.87f,
+                    )
+                }
             }
         }
 
-        // Check circle/ellipse when radial error is tight and aspect ratio isn't degenerate
+        // Check Circle / Ellipse
         val aspect = min(rx, ry) / max(rx, ry)
         if (ellipseError <= 0.145f && aspect >= 0.25f) {
-            // If almost circular, snap to clean circle
             val isNearCircle = aspect >= 0.84f
             val finalRx = if (isNearCircle) (rx + ry) * 0.5f else rx
             val finalRy = if (isNearCircle) finalRx else ry
@@ -254,6 +282,379 @@ object ShapeRecognizer {
         return endX to endY
     }
 
+    private fun tryRecognizeDoubleArrow(
+        points: FloatArray,
+        pointCount: Int,
+        simplified: FloatArray,
+        sCount: Int,
+        diag: Float,
+        totalLen: Float,
+    ): RecognizedShape? {
+        // Expect: [wingStart, tipStart, tipEnd, wingEnd] (or 1 extra wing segment at start/end)
+        // Find the longest segment in simplified polyline -> candidate shaft
+        var bestSeg = -1
+        var bestLen = 0f
+        for (i in 0 until sCount - 1) {
+            val len = dist(simplified[i * 2], simplified[i * 2 + 1], simplified[(i + 1) * 2], simplified[(i + 1) * 2 + 1])
+            if (len > bestLen) {
+                bestLen = len
+                bestSeg = i
+            }
+        }
+        if (bestSeg < 1 || bestSeg > sCount - 3) return null
+        if (bestLen < diag * 0.62f || totalLen > bestLen * 1.95f) return null
+
+        val ax = simplified[bestSeg * 2]
+        val ay = simplified[bestSeg * 2 + 1]
+        val bx = simplified[(bestSeg + 1) * 2]
+        val by = simplified[(bestSeg + 1) * 2 + 1]
+        val prevX = simplified[(bestSeg - 1) * 2]
+        val prevY = simplified[(bestSeg - 1) * 2 + 1]
+        val nextX = simplified[(bestSeg + 2) * 2]
+        val nextY = simplified[(bestSeg + 2) * 2 + 1]
+
+        val hookStartLen = dist(prevX, prevY, ax, ay)
+        val hookEndLen = dist(bx, by, nextX, nextY)
+        if (hookStartLen !in (bestLen * 0.08f)..(bestLen * 0.45f)) return null
+        if (hookEndLen !in (bestLen * 0.08f)..(bestLen * 0.45f)) return null
+
+        val angleA = angleBetweenDeg(bx - ax, by - ay, prevX - ax, prevY - ay)
+        val angleB = angleBetweenDeg(ax - bx, ay - by, nextX - bx, nextY - by)
+        if (angleA !in 12f..62f || angleB !in 12f..62f) return null
+
+        val idxA = nearestPointIndex(points, pointCount, ax, ay)
+        val idxB = nearestPointIndex(points, pointCount, bx, by)
+        if (idxB <= idxA + 1) return null
+        var maxShaftDev = 0f
+        for (i in idxA..idxB) {
+            val d = pointToLineDist(points[i * 2], points[i * 2 + 1], ax, ay, bx, by)
+            if (d > maxShaftDev) maxShaftDev = d
+        }
+        if (maxShaftDev > max(bestLen * 0.09f, 6f)) return null
+
+        val (snappedBx, snappedBy) = snapAngleIfClose(ax, ay, bx, by, thresholdDeg = 6f)
+        return RecognizedShape(
+            shapeType = ShapeType.DOUBLE_ARROW,
+            startX = ax,
+            startY = ay,
+            endX = snappedBx,
+            endY = snappedBy,
+            confidence = 0.87f,
+        )
+    }
+
+    private fun tryRecognizeArc(
+        points: FloatArray,
+        pointCount: Int,
+        sx: Float,
+        sy: Float,
+        ex: Float,
+        ey: Float,
+        chordLen: Float,
+        totalLen: Float,
+        diag: Float,
+    ): RecognizedShape? {
+        if (pointCount < 8 || chordLen < diag * 0.50f) return null
+        // Arc path length must be cleanly longer than chord (not a straight line) and not a loop/scribble
+        if (totalLen < chordLen * 1.07f || totalLen > chordLen * 2.15f) return null
+
+        // Check all points lie consistently on ONE side of the chord (zero inflections -> rejects waves!)
+        val cdx = ex - sx
+        val cdy = ey - sy
+        var posMax = 0f
+        var negMax = 0f
+        var apexIdx = pointCount / 2
+        var maxSignedAbs = 0f
+        for (i in 1 until pointCount - 1) {
+            val px = points[i * 2]
+            val py = points[i * 2 + 1]
+            val cross = (cdx * (py - sy) - cdy * (px - sx)) / chordLen
+            if (cross > posMax) posMax = cross
+            if (cross < negMax) negMax = cross
+            if (abs(cross) > maxSignedAbs) {
+                maxSignedAbs = abs(cross)
+                apexIdx = i
+            }
+        }
+        // Reject waves/S-curves that cross back across the chord significantly
+        val minorSide = min(posMax, -negMax)
+        if (minorSide > maxSignedAbs * 0.14f) return null
+
+        // Bow height (sagitta) must be clear arc proportions
+        if (maxSignedAbs < chordLen * 0.14f || maxSignedAbs > chordLen * 0.78f) return null
+
+        // Verify monotonic curvature (turning sign along evenly spaced samples does not flip)
+        val sampleCount = min(pointCount, 12)
+        var posTurns = 0
+        var negTurns = 0
+        for (k in 1 until sampleCount - 1) {
+            val i0 = ((k - 1) * (pointCount - 1)) / (sampleCount - 1)
+            val i1 = (k * (pointCount - 1)) / (sampleCount - 1)
+            val i2 = ((k + 1) * (pointCount - 1)) / (sampleCount - 1)
+            val ux = points[i1 * 2] - points[i0 * 2]
+            val uy = points[i1 * 2 + 1] - points[i0 * 2 + 1]
+            val vx = points[i2 * 2] - points[i1 * 2]
+            val vy = points[i2 * 2 + 1] - points[i1 * 2 + 1]
+            val z = ux * vy - uy * vx
+            if (z > 1f) posTurns++ else if (z < -1f) negTurns++
+        }
+        if (posTurns > 1 && negTurns > 1) return null
+
+        // Fit circumcircle through (start, apex, end) and measure radial error
+        val mx = points[apexIdx * 2]
+        val my = points[apexIdx * 2 + 1]
+        val circle = fitCircleThreePoints(sx, sy, mx, my, ex, ey) ?: return null
+        val (ccx, ccy, radius) = circle
+        if (radius < 12f || radius > diag * 6f) return null
+
+        var sumErr = 0f
+        for (i in 0 until pointCount) {
+            val d = dist(points[i * 2], points[i * 2 + 1], ccx, ccy)
+            sumErr += abs(d - radius) / radius
+        }
+        val avgErr = sumErr / pointCount
+        if (avgErr > 0.14f) return null
+
+        // Orient our canonical top-arching ARC shape along the chord angle (flipping 180° if arching downward)
+        val chordMidX = (sx + ex) * 0.5f
+        val chordMidY = (sy + ey) * 0.5f
+        val archDown = posMax > -negMax
+        val baseAngleRad = atan2(cdy.toDouble(), cdx.toDouble())
+        val rotRad = if (archDown) baseAngleRad + PI else baseAngleRad
+        val rotDeg = Math.toDegrees(rotRad).toFloat()
+
+        // Normal pointing from chord midpoint toward apex
+        val nx = -sin(rotRad).toFloat() * (-1f) // top of unrotated arc is -Y
+        val ny = cos(rotRad).toFloat() * (-1f)
+        val boxCenterX = chordMidX + nx * (maxSignedAbs * 0.5f)
+        val boxCenterY = chordMidY + ny * (maxSignedAbs * 0.5f)
+        val halfW = chordLen * 0.5f
+        val halfH = maxSignedAbs * 0.5f
+
+        return RecognizedShape(
+            shapeType = ShapeType.ARC,
+            startX = boxCenterX - halfW,
+            startY = boxCenterY - halfH,
+            endX = boxCenterX + halfW,
+            endY = boxCenterY + halfH,
+            rotationDeg = rotDeg,
+            confidence = (1f - avgErr * 3f).coerceIn(0.65f, 0.95f),
+        )
+    }
+
+    private fun tryRecognizeSemicircle(
+        points: FloatArray,
+        pointCount: Int,
+        minX: Float,
+        minY: Float,
+        maxX: Float,
+        maxY: Float,
+        totalLen: Float,
+        diag: Float,
+    ): RecognizedShape? {
+        if (pointCount < 12) return null
+        // Look for a prominent straight flat chord spanning >= 28% of the perimeter
+        val simplified = douglasPeucker(points, pointCount, epsilon = max(diag * 0.045f, 4f))
+        val sCount = simplified.size / 2
+        if (sCount < 4) return null
+
+        var bestChordLen = 0f
+        var bestChordIdx = -1
+        for (i in 0 until sCount - 1) {
+            val len = dist(simplified[i * 2], simplified[i * 2 + 1], simplified[(i + 1) * 2], simplified[(i + 1) * 2 + 1])
+            if (len > bestChordLen) {
+                bestChordLen = len
+                bestChordIdx = i
+            }
+        }
+        // Also check closing chord from last to first
+        val closeLen = dist(simplified[(sCount - 1) * 2], simplified[(sCount - 1) * 2 + 1], simplified[0], simplified[1])
+        val chordAx: Float
+        val chordAy: Float
+        val chordBx: Float
+        val chordBy: Float
+        if (closeLen > bestChordLen) {
+            bestChordLen = closeLen
+            chordAx = simplified[(sCount - 1) * 2]
+            chordAy = simplified[(sCount - 1) * 2 + 1]
+            chordBx = simplified[0]
+            chordBy = simplified[1]
+        } else if (bestChordIdx >= 0) {
+            chordAx = simplified[bestChordIdx * 2]
+            chordAy = simplified[bestChordIdx * 2 + 1]
+            chordBx = simplified[(bestChordIdx + 1) * 2]
+            chordBy = simplified[(bestChordIdx + 1) * 2 + 1]
+        } else {
+            return null
+        }
+
+        // Semicircle theoretical ratio: chord / (chord + pi*chord/2) = 1 / 2.5708 = 0.389
+        val chordRatio = bestChordLen / totalLen
+        if (chordRatio !in 0.27f..0.49f) return null
+
+        val midX = (chordAx + chordBx) * 0.5f
+        val midY = (chordAy + chordBy) * 0.5f
+        val radius = bestChordLen * 0.5f
+        if (radius < 14f) return null
+
+        // Partition original points into flat-chord points vs dome points
+        var domePoints = 0
+        var domeRadialErrSum = 0f
+        var domeMaxDist = 0f
+        var domeSignedSideSum = 0f
+        val cdx = chordBx - chordAx
+        val cdy = chordBy - chordAy
+
+        for (i in 0 until pointCount) {
+            val px = points[i * 2]
+            val py = points[i * 2 + 1]
+            val perpToChord = pointToLineDist(px, py, chordAx, chordAy, chordBx, chordBy)
+            if (perpToChord > radius * 0.18f) {
+                domePoints++
+                val r = dist(px, py, midX, midY)
+                domeRadialErrSum += abs(r - radius) / radius
+                if (perpToChord > domeMaxDist) domeMaxDist = perpToChord
+                val signed = (cdx * (py - chordAy) - cdy * (px - chordAx)) / bestChordLen
+                domeSignedSideSum += signed
+            }
+        }
+        if (domePoints < 6) return null
+        val avgDomeErr = domeRadialErrSum / domePoints
+        // Must clearly be a rounded semicircular dome (not a sharp triangle!)
+        if (avgDomeErr > 0.145f) return null
+        if (domeMaxDist < radius * 0.68f || domeMaxDist > radius * 1.32f) return null
+
+        // Check orientation: if chord is roughly horizontal and dome is on top, rotation = 0
+        val archDown = domeSignedSideSum > 0f
+        val baseAngleRad = atan2(cdy.toDouble(), cdx.toDouble())
+        val rotRad = if (archDown) baseAngleRad + PI else baseAngleRad
+        val rotDeg = normalizeSnapDeg(Math.toDegrees(rotRad).toFloat())
+
+        return if (abs(rotDeg) < 10f) {
+            RecognizedShape(
+                shapeType = ShapeType.SEMICIRCLE,
+                startX = minX,
+                startY = minY,
+                endX = maxX,
+                endY = maxY,
+                rotationDeg = 0f,
+                confidence = (1f - avgDomeErr * 3f).coerceIn(0.7f, 0.95f),
+            )
+        } else {
+            val nx = sin(rotRad).toFloat()
+            val ny = -cos(rotRad).toFloat()
+            val boxCenterX = midX + nx * (radius * 0.5f)
+            val boxCenterY = midY + ny * (radius * 0.5f)
+            RecognizedShape(
+                shapeType = ShapeType.SEMICIRCLE,
+                startX = boxCenterX - radius,
+                startY = boxCenterY - radius * 0.5f,
+                endX = boxCenterX + radius,
+                endY = boxCenterY + radius * 0.5f,
+                rotationDeg = rotDeg,
+                confidence = (1f - avgDomeErr * 3f).coerceIn(0.7f, 0.95f),
+            )
+        }
+    }
+
+    private fun isDiamondQuad(
+        quad: FloatArray,
+        minX: Float,
+        minY: Float,
+        maxX: Float,
+        maxY: Float,
+    ): Boolean {
+        val w = (maxX - minX).coerceAtLeast(1f)
+        val h = (maxY - minY).coerceAtLeast(1f)
+        val cx = (minX + maxX) * 0.5f
+        val cy = (minY + maxY) * 0.5f
+        val targets = arrayOf(
+            cx to minY,
+            maxX to cy,
+            cx to maxY,
+            minX to cy,
+        )
+        val tol = hypot(w.toDouble(), h.toDouble()).toFloat() * 0.20f
+        val matched = BooleanArray(4)
+        for (v in 0 until 4) {
+            val vx = quad[v * 2]
+            val vy = quad[v * 2 + 1]
+            var found = false
+            for (t in 0 until 4) {
+                if (!matched[t] && dist(vx, vy, targets[t].first, targets[t].second) <= tol) {
+                    matched[t] = true
+                    found = true
+                    break
+                }
+            }
+            if (!found) return false
+        }
+        return true
+    }
+
+    private fun isParallelogramQuad(quad: FloatArray): Boolean {
+        val e0x = quad[2] - quad[0]; val e0y = quad[3] - quad[1]
+        val e1x = quad[4] - quad[2]; val e1y = quad[5] - quad[3]
+        val e2x = quad[6] - quad[4]; val e2y = quad[7] - quad[5]
+        val e3x = quad[0] - quad[6]; val e3y = quad[1] - quad[7]
+
+        val l0 = hypot(e0x.toDouble(), e0y.toDouble()).toFloat()
+        val l1 = hypot(e1x.toDouble(), e1y.toDouble()).toFloat()
+        val l2 = hypot(e2x.toDouble(), e2y.toDouble()).toFloat()
+        val l3 = hypot(e3x.toDouble(), e3y.toDouble()).toFloat()
+        if (minOf(l0, l1, l2, l3) < 12f) return false
+
+        // Opposite edges must be roughly equal length and anti-parallel (angle near 180°)
+        val r02 = min(l0, l2) / max(l0, l2)
+        val r13 = min(l1, l3) / max(l1, l3)
+        if (r02 < 0.72f || r13 < 0.72f) return false
+
+        val oppAngle1 = angleBetweenDeg(e0x, e0y, -e2x, -e2y)
+        val oppAngle2 = angleBetweenDeg(e1x, e1y, -e3x, -e3y)
+        if (oppAngle1 > 18f || oppAngle2 > 18f) return false
+
+        // Corner angles should be noticeably slanted (2 acute + 2 obtuse, not 90° rectangle)
+        var acuteCount = 0
+        var obtuseCount = 0
+        for (i in 0 until 4) {
+            val prev = (i + 3) % 4
+            val next = (i + 1) % 4
+            val deg = angleBetweenDeg(
+                quad[prev * 2] - quad[i * 2],
+                quad[prev * 2 + 1] - quad[i * 2 + 1],
+                quad[next * 2] - quad[i * 2],
+                quad[next * 2 + 1] - quad[i * 2 + 1],
+            )
+            if (deg in 42f..76f) acuteCount++
+            if (deg in 104f..138f) obtuseCount++
+        }
+        return acuteCount >= 2 && obtuseCount >= 2
+    }
+
+    private fun fitCircleThreePoints(
+        x1: Float, y1: Float,
+        x2: Float, y2: Float,
+        x3: Float, y3: Float,
+    ): Triple<Float, Float, Float>? {
+        val d = 2f * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+        if (abs(d) < 1e-3f) return null
+        val x1Sq = x1 * x1 + y1 * y1
+        val x2Sq = x2 * x2 + y2 * y2
+        val x3Sq = x3 * x3 + y3 * y3
+        val ux = (x1Sq * (y2 - y3) + x2Sq * (y3 - y1) + x3Sq * (y1 - y2)) / d
+        val uy = (x1Sq * (x3 - x2) + x2Sq * (x1 - x3) + x3Sq * (x2 - x1)) / d
+        val r = dist(ux, uy, x1, y1)
+        return Triple(ux, uy, r)
+    }
+
+    private fun normalizeSnapDeg(deg: Float): Float {
+        var d = deg % 360f
+        if (d > 180f) d -= 360f
+        if (d < -180f) d += 360f
+        val nearest90 = round(d / 90f) * 90f
+        return if (abs(d - nearest90) <= 10f) nearest90 else d
+    }
+
     private fun computeEllipseNormalizedError(
         points: FloatArray,
         pointCount: Int,
@@ -279,7 +680,6 @@ object ShapeRecognizer {
                 prevAngle = a
             }
         }
-        // Must sweep most of a full 360-degree loop (avoid figure-8s or arcs)
         if (abs(angleSweep) < (PI * 1.55).toFloat() || abs(angleSweep) > (PI * 2.55).toFloat()) {
             return 1f
         }
@@ -298,11 +698,9 @@ object ShapeRecognizer {
         for (i in 0 until n) {
             verts.add(raw[i * 2] to raw[i * 2 + 1])
         }
-        // Merge closing vertex if close to first vertex
         if (verts.size > 2 && dist(verts.first().first, verts.first().second, verts.last().first, verts.last().second) <= epsilon * 1.6f) {
             verts.removeAt(verts.lastIndex)
         }
-        // Remove near-collinear intermediate vertices (angle > 152 deg)
         var changed = true
         while (changed && verts.size > 3) {
             changed = false

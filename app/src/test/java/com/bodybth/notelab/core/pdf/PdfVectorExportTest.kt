@@ -266,4 +266,102 @@ class PdfVectorExportTest {
             assertEquals(1, reloaded.numberOfPages)
         }
     }
+
+    @Test
+    fun phase41ExpandedShapesAndTextExportCleanlyAsPdfVectors() {
+        val page = VirtualPage(
+            id = "p_shapes41",
+            documentId = "doc_shapes41",
+            orderIndex = 0,
+            width = 595f,
+            height = 842f,
+            isInfinite = false,
+        )
+        val layer = com.bodybth.notelab.core.model.Layer.createDefault(page.id)
+        val elements = listOf(
+            com.bodybth.notelab.core.model.ShapeElement(
+                id = "sh_semi",
+                layerId = layer.id,
+                shapeType = com.bodybth.notelab.core.model.ShapeType.SEMICIRCLE,
+                colorArgb = 0xFF1565C0.toInt(),
+                widthWorld = 3f,
+                fillEnabled = true,
+                startX = 40f,
+                startY = 60f,
+                endX = 180f,
+                endY = 140f,
+            ),
+            com.bodybth.notelab.core.model.ShapeElement(
+                id = "sh_arc",
+                layerId = layer.id,
+                shapeType = com.bodybth.notelab.core.model.ShapeType.ARC,
+                colorArgb = 0xFFC62828.toInt(),
+                widthWorld = 3f,
+                startX = 220f,
+                startY = 60f,
+                endX = 360f,
+                endY = 140f,
+            ),
+            com.bodybth.notelab.core.model.ShapeElement(
+                id = "sh_diamond",
+                layerId = layer.id,
+                shapeType = com.bodybth.notelab.core.model.ShapeType.DIAMOND,
+                colorArgb = 0xFF2E7D32.toInt(),
+                widthWorld = 3f,
+                fillEnabled = true,
+                startX = 40f,
+                startY = 200f,
+                endX = 180f,
+                endY = 320f,
+            ),
+            com.bodybth.notelab.core.model.ShapeElement(
+                id = "sh_para",
+                layerId = layer.id,
+                shapeType = com.bodybth.notelab.core.model.ShapeType.PARALLELOGRAM,
+                colorArgb = 0xFF6A1B9A.toInt(),
+                widthWorld = 3f,
+                fillEnabled = true,
+                startX = 220f,
+                startY = 200f,
+                endX = 380f,
+                endY = 300f,
+            ),
+            com.bodybth.notelab.core.model.ShapeElement(
+                id = "sh_dbl_arrow",
+                layerId = layer.id,
+                shapeType = com.bodybth.notelab.core.model.ShapeType.DOUBLE_ARROW,
+                colorArgb = 0xFFEF6C00.toInt(),
+                widthWorld = 3f,
+                startX = 60f,
+                startY = 380f,
+                endX = 360f,
+                endY = 380f,
+            ),
+            com.bodybth.notelab.core.model.TextElement(
+                id = "txt_export",
+                layerId = layer.id,
+                text = "Phase 4.1 Vector Geometry",
+                x = 60f,
+                y = 440f,
+                widthWorld = 280f,
+                fontSizeWorld = 18f,
+                colorArgb = 0xFF1A1C1E.toInt(),
+            ),
+        )
+
+        val outFile = File(tempFolder.root, "phase41_shapes_and_text.pdf")
+        PDDocument(MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+            val pdPage = PDPage(PDRectangle(page.width, page.height))
+            doc.addPage(pdPage)
+            PDPageContentStream(doc, pdPage).use { cs ->
+                PdfVectorStrokeWriter.writeVisibleLayers(cs, page, listOf(layer), elements)
+            }
+            doc.save(outFile)
+        }
+
+        assertTrue("Phase 4.1 PDF must exist and be non-empty", outFile.exists() && outFile.length() > 500L)
+        PDDocument.load(outFile, MemoryUsageSetting.setupTempFileOnly()).use { reloaded ->
+            assertEquals(1, reloaded.numberOfPages)
+        }
+    }
 }

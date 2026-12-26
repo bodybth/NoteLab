@@ -6,11 +6,14 @@ import com.bodybth.notelab.core.model.PageGeometry
 import com.bodybth.notelab.core.model.ShapeElement
 import com.bodybth.notelab.core.model.ShapeType
 import com.bodybth.notelab.core.model.StrokeElement
+import com.bodybth.notelab.core.model.TextElement
 import com.bodybth.notelab.core.model.ToolType
 import com.bodybth.notelab.core.model.VirtualPage
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
+import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import com.tom_roush.pdfbox.pdmodel.graphics.blend.BlendMode
 import com.tom_roush.pdfbox.pdmodel.graphics.state.PDExtendedGraphicsState
+import com.tom_roush.pdfbox.util.Matrix
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
@@ -19,21 +22,12 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Pure PDFBox vector writer rendering [StrokeElement]s and [ShapeElement]s directly as native
- * PDF vector paths across visible [Layer]s in ascending `orderIndex` order.
- *
- * - Pen: Crisp vector stroke with round caps/joins + exact opacity.
- * - Pencil (Matte Soft Vector): Multi-pass soft vector paths (zero bitmap rasterization).
- * - Highlighter: Vector stroke with [BlendMode.MULTIPLY] so underlying PDF text remains razor-sharp.
- * - Shapes: True vector geometry (`moveTo`, `lineTo`, `curveTo`, arrow heads, optional translucent fill).
- * - Multi-Layer: Exports ONLY `isVisible == true` layers in `orderIndex` order, honoring `layer.opacity`.
+ * Pure PDFBox vector writer rendering [StrokeElement]s, [ShapeElement]s, and [TextElement]s
+ * directly as native PDF vector paths & searchable PDF text across visible [Layer]s in ascending
+ * `orderIndex` order, honoring per-layer opacity.
  */
 object PdfVectorStrokeWriter {
 
-    /**
-     * Collects all elements belonging to `isVisible == true` layers in strict ascending `orderIndex`
-     * order, paired with each element's layer opacity. Falls back to `1f` when `layers` is empty.
-     */
     fun collectVisibleOrderedElements(
         layers: List<Layer>,
         elements: List<Element>,
@@ -47,7 +41,7 @@ object PdfVectorStrokeWriter {
         val result = ArrayList<Pair<Element, Float>>(elements.size)
         for (layer in sortedVisible) {
             val lid = layer.id
-            val alpha = layer.opacity.coerceIn(0.05f, 1f)
+            val alpha = layer.opacity.coerceIn(0.01f, 1f)
             for (el in elements) {
                 if (el.layerId == lid) {
                     result.add(el to alpha)
@@ -57,10 +51,6 @@ object PdfVectorStrokeWriter {
         return result
     }
 
-    /**
-     * Writes all elements on visible [layers] in ascending `orderIndex` order, honoring per-layer
-     * opacity for both [StrokeElement]s and [ShapeElement]s.
-     */
     fun writeVisibleLayers(
         contentStream: PDPageContentStream,
         page: VirtualPage,
@@ -71,13 +61,14 @@ object PdfVectorStrokeWriter {
         if (ordered.isEmpty()) return
 
         val gsCache = HashMap<Int, PDExtendedGraphicsState>()
-        contentStream.setLineCapStyle(1) // Round cap
-        contentStream.setLineJoinStyle(1) // Round join
+        contentStream.setLineCapStyle(1)
+        contentStream.setLineJoinStyle(1)
 
         for ((element, layerOpacity) in ordered) {
             when (element) {
                 is StrokeElement -> writeSingleStroke(contentStream, page, element, layerOpacity, gsCache)
                 is ShapeElement -> writeSingleShape(contentStream, page, element, layerOpacity, gsCache)
+                is TextElement -> writeSingleText(contentStream, page, element, layerOpacity, gsCache)
             }
         }
     }
@@ -103,7 +94,7 @@ object PdfVectorStrokeWriter {
         multiply: Boolean,
         isFill: Boolean,
     ): PDExtendedGraphicsState {
-        val alphaBucket = (opacity.coerceIn(0.02f, 1f) * 100f).roundToInt()
+        val alphaBucket = (opacity.coerceIn(0.01f, 1f) * 100f).roundToInt()
         val key = (alphaBucket shl 2) or (if (multiply) 2 else 0) or (if (isFill) 1 else 0)
         return gsCache.getOrPut(key) {
             PDExtendedGraphicsState().apply {
@@ -131,7 +122,7 @@ object PdfVectorStrokeWriter {
         val r = ((stroke.colorArgb shr 16) and 0xFF) / 255f
         val g = ((stroke.colorArgb shr 8) and 0xFF) / 255f
         val b = (stroke.colorArgb and 0xFF) / 255f
-        val baseOpacity = (stroke.opacity * layerOpacity).coerceIn(0.02f, 1f)
+        val baseOpacity = (stroke.opacity * layerOpacity).coerceIn(0.01f, 1f)
         val width = stroke.widthWorld.coerceAtLeast(0.5f)
 
         when (stroke.toolType) {
@@ -155,7 +146,6 @@ object PdfVectorStrokeWriter {
                 val mg = (g + (luma - g) * desat).coerceIn(0f, 1f)
                 val mb = (b + (luma - b) * desat).coerceIn(0f, 1f)
 
-                // Pass 1: Soft outer matte halo
                 contentStream.saveGraphicsState()
                 contentStream.setGraphicsStateParameters(
                     getGraphicsState(gsCache, baseOpacity * (0.12f + s * 0.16f), multiply = false, isFill = false),
@@ -166,7 +156,6 @@ object PdfVectorStrokeWriter {
                 contentStream.stroke()
                 contentStream.restoreGraphicsState()
 
-                // Pass 2: Matte translucent body
                 contentStream.saveGraphicsState()
                 contentStream.setGraphicsStateParameters(
                     getGraphicsState(gsCache, baseOpacity * (0.56f - s * 0.18f), multiply = false, isFill = false),
@@ -177,7 +166,6 @@ object PdfVectorStrokeWriter {
                 contentStream.stroke()
                 contentStream.restoreGraphicsState()
 
-                // Pass 3: Graphite micro-core
                 contentStream.saveGraphicsState()
                 contentStream.setGraphicsStateParameters(
                     getGraphicsState(gsCache, baseOpacity * (0.48f - s * 0.10f), multiply = false, isFill = false),
@@ -212,7 +200,7 @@ object PdfVectorStrokeWriter {
         layerOpacity: Float,
         gsCache: HashMap<Int, PDExtendedGraphicsState>,
     ) {
-        val effOpacity = (shape.opacity * layerOpacity).coerceIn(0.02f, 1f)
+        val effOpacity = (shape.opacity * layerOpacity).coerceIn(0.01f, 1f)
         val width = shape.widthWorld.coerceAtLeast(0.5f)
         val r = ((shape.colorArgb shr 16) and 0xFF) / 255f
         val g = ((shape.colorArgb shr 8) and 0xFF) / 255f
@@ -245,7 +233,7 @@ object PdfVectorStrokeWriter {
             val fr = ((shape.fillColorArgb shr 16) and 0xFF) / 255f
             val fg = ((shape.fillColorArgb shr 8) and 0xFF) / 255f
             val fb = (shape.fillColorArgb and 0xFF) / 255f
-            val fillAlpha = (shape.fillOpacity * effOpacity).coerceIn(0.02f, 0.9f)
+            val fillAlpha = (shape.fillOpacity * effOpacity).coerceIn(0.01f, 0.9f)
 
             contentStream.saveGraphicsState()
             contentStream.setGraphicsStateParameters(
@@ -266,8 +254,18 @@ object PdfVectorStrokeWriter {
         contentStream.setLineWidth(width)
 
         when (shape.shapeType) {
-            ShapeType.RECTANGLE, ShapeType.CIRCLE_ELLIPSE, ShapeType.TRIANGLE -> {
+            ShapeType.RECTANGLE,
+            ShapeType.CIRCLE_ELLIPSE,
+            ShapeType.TRIANGLE,
+            ShapeType.SEMICIRCLE,
+            ShapeType.DIAMOND,
+            ShapeType.PARALLELOGRAM -> {
                 emitClosedShapePath(contentStream, shape.shapeType, minX, minY, maxX, maxY, ::toPdfX, ::toPdfY)
+                contentStream.stroke()
+            }
+
+            ShapeType.ARC -> {
+                emitTopArcPath(contentStream, minX, minY, maxX, maxY, ::toPdfX, ::toPdfY, closeChord = false)
                 contentStream.stroke()
             }
 
@@ -292,6 +290,75 @@ object PdfVectorStrokeWriter {
             }
         }
         contentStream.restoreGraphicsState()
+    }
+
+    /**
+     * Emits [TextElement] as real searchable PDF vector text using [PDType1Font.HELVETICA].
+     */
+    private fun writeSingleText(
+        contentStream: PDPageContentStream,
+        page: VirtualPage,
+        textEl: TextElement,
+        layerOpacity: Float,
+        gsCache: HashMap<Int, PDExtendedGraphicsState>,
+    ) {
+        val effOpacity = (textEl.opacity * layerOpacity).coerceIn(0.01f, 1f)
+        val r = ((textEl.colorArgb shr 16) and 0xFF) / 255f
+        val g = ((textEl.colorArgb shr 8) and 0xFF) / 255f
+        val b = (textEl.colorArgb and 0xFF) / 255f
+        val fontSize = textEl.fontSizeWorld.coerceAtLeast(6f)
+        val lines = TextElement.wrapLines(textEl.text, textEl.widthWorld, fontSize)
+        val lineHeight = fontSize * TextElement.LINE_HEIGHT_MULTIPLIER
+        val unrotH = TextElement.computeUnrotatedHeight(textEl.text, textEl.widthWorld, fontSize)
+
+        val cxWorld = textEl.x + textEl.widthWorld * 0.5f
+        val cyWorld = textEl.y + unrotH * 0.5f
+        val cxPdf = PageGeometry.worldToPdfX(page, cxWorld)
+        val cyPdf = PageGeometry.worldToPdfY(page, cyWorld)
+
+        contentStream.saveGraphicsState()
+        contentStream.setGraphicsStateParameters(
+            getGraphicsState(gsCache, effOpacity, multiply = false, isFill = true),
+        )
+        contentStream.setNonStrokingColor(r, g, b)
+        if (abs(textEl.rotationDeg) >= 0.01f) {
+            // PDF Y-axis points upward, so clockwise screen rotation is negative radians in PDF space
+            val radPdf = -Math.toRadians(textEl.rotationDeg.toDouble())
+            contentStream.transform(Matrix.getTranslateInstance(cxPdf, cyPdf))
+            contentStream.transform(Matrix.getRotateInstance(radPdf, 0f, 0f))
+            contentStream.transform(Matrix.getTranslateInstance(-cxPdf, -cyPdf))
+        }
+
+        contentStream.beginText()
+        contentStream.setFont(PDType1Font.HELVETICA, fontSize)
+        var baselineWorldY = textEl.y + fontSize
+        for (line in lines) {
+            val safe = sanitizeForWinAnsi(line)
+            if (safe.isNotEmpty()) {
+                val tx = PageGeometry.worldToPdfX(page, textEl.x)
+                val ty = PageGeometry.worldToPdfY(page, baselineWorldY)
+                contentStream.setTextMatrix(Matrix.getTranslateInstance(tx, ty))
+                contentStream.showText(safe)
+            }
+            baselineWorldY += lineHeight
+        }
+        contentStream.endText()
+        contentStream.restoreGraphicsState()
+    }
+
+    private fun sanitizeForWinAnsi(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        for (ch in raw) {
+            val code = ch.code
+            if (code in 32..126 || code in 160..255) {
+                sb.append(ch)
+            } else if (ch == '\t') {
+                sb.append("    ")
+            } else {
+                sb.append('?')
+            }
+        }
+        return sb.toString()
     }
 
     private fun emitClosedShapePath(
@@ -321,8 +388,30 @@ object PdfVectorStrokeWriter {
                 cs.closePath()
             }
 
+            ShapeType.DIAMOND -> {
+                val cx = (minX + maxX) * 0.5f
+                val cy = (minY + maxY) * 0.5f
+                cs.moveTo(toPdfX(cx, minY), toPdfY(cx, minY))
+                cs.lineTo(toPdfX(maxX, cy), toPdfY(maxX, cy))
+                cs.lineTo(toPdfX(cx, maxY), toPdfY(cx, maxY))
+                cs.lineTo(toPdfX(minX, cy), toPdfY(minX, cy))
+                cs.closePath()
+            }
+
+            ShapeType.PARALLELOGRAM -> {
+                val skew = (maxX - minX) * 0.22f
+                cs.moveTo(toPdfX(minX + skew, minY), toPdfY(minX + skew, minY))
+                cs.lineTo(toPdfX(maxX, minY), toPdfY(maxX, minY))
+                cs.lineTo(toPdfX(maxX - skew, maxY), toPdfY(maxX - skew, maxY))
+                cs.lineTo(toPdfX(minX, maxY), toPdfY(minX, maxY))
+                cs.closePath()
+            }
+
+            ShapeType.SEMICIRCLE -> {
+                emitTopArcPath(cs, minX, minY, maxX, maxY, toPdfX, toPdfY, closeChord = true)
+            }
+
             ShapeType.CIRCLE_ELLIPSE -> {
-                // Exact 4-segment cubic Bézier ellipse approximation (kappa = 0.55228475)
                 val cx = (minX + maxX) * 0.5f
                 val cy = (minY + maxY) * 0.5f
                 val rx = ((maxX - minX) * 0.5f).coerceAtLeast(0.5f)
@@ -358,9 +447,39 @@ object PdfVectorStrokeWriter {
         }
     }
 
-    /**
-     * Emits the exact C1-continuous Quadratic Bézier curve as degree-elevated PDF Cubic Bézier segments.
-     */
+    private fun emitTopArcPath(
+        cs: PDPageContentStream,
+        minX: Float,
+        minY: Float,
+        maxX: Float,
+        maxY: Float,
+        toPdfX: (Float, Float) -> Float,
+        toPdfY: (Float, Float) -> Float,
+        closeChord: Boolean,
+    ) {
+        val cx = (minX + maxX) * 0.5f
+        val rx = ((maxX - minX) * 0.5f).coerceAtLeast(0.5f)
+        val ry = (maxY - minY).coerceAtLeast(0.5f)
+        val kx = rx * KAPPA
+        val ky = ry * KAPPA
+
+        // Left endpoint (minX, maxY) -> Top apex (cx, minY) -> Right endpoint (maxX, maxY)
+        cs.moveTo(toPdfX(minX, maxY), toPdfY(minX, maxY))
+        cs.curveTo(
+            toPdfX(minX, maxY - ky), toPdfY(minX, maxY - ky),
+            toPdfX(cx - kx, minY), toPdfY(cx - kx, minY),
+            toPdfX(cx, minY), toPdfY(cx, minY),
+        )
+        cs.curveTo(
+            toPdfX(cx + kx, minY), toPdfY(cx + kx, minY),
+            toPdfX(maxX, maxY - ky), toPdfY(maxX, maxY - ky),
+            toPdfX(maxX, maxY), toPdfY(maxX, maxY),
+        )
+        if (closeChord) {
+            cs.closePath()
+        }
+    }
+
     private fun traceSmoothPdfPath(
         cs: PDPageContentStream,
         page: VirtualPage,

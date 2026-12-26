@@ -13,6 +13,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -20,6 +21,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.bodybth.notelab.core.model.UserSettings
@@ -37,15 +41,31 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val incomingPdfIntentFlow = MutableStateFlow<PendingPdfImport?>(null)
 
+    @Volatile
+    private var hideSystemNavBars: Boolean = true
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        applyAppImmersiveMode()
+
         val container = (application as NoteLabApplication).container
         handleIncomingPdfIntent(intent, container)
 
         setContent {
             NoteLabTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
+                    val globalSettings by container.preferencesRepository.settingsFlow
+                        .collectAsStateWithLifecycle(initialValue = UserSettings())
+
+                    // App-wide Immersive Sticky Mode: hide system navigation bar by default across
+                    // Library, Editor, and Settings (always active when Wrist Guard is ON too).
+                    val shouldHideNav = globalSettings.editorImmersiveMode || globalSettings.wristGuardEnabled
+                    LaunchedEffect(shouldHideNav) {
+                        hideSystemNavBars = shouldHideNav
+                        applyAppImmersiveMode()
+                    }
+
                     var activeDocumentId by rememberSaveable { mutableStateOf<String?>(null) }
                     var showLibrarySettings by rememberSaveable { mutableStateOf(false) }
 
@@ -77,8 +97,6 @@ class MainActivity : ComponentActivity() {
                                 pdfExportManager = container.pdfExportManager,
                             ),
                         )
-                        val settings by container.preferencesRepository.settingsFlow
-                            .collectAsStateWithLifecycle(initialValue = UserSettings())
 
                         Box(modifier = Modifier.fillMaxSize()) {
                             LibraryScreen(
@@ -99,7 +117,7 @@ class MainActivity : ComponentActivity() {
                                     showLibrarySettings = false
                                 }
                                 SettingsScreen(
-                                    settings = settings,
+                                    settings = globalSettings,
                                     memorySnapshot = container.memoryGovernor.snapshot(),
                                     onUpdateSettings = { transform ->
                                         scope.launch {
@@ -107,9 +125,7 @@ class MainActivity : ComponentActivity() {
                                         }
                                     },
                                     localBackupManager = container.localBackupManager,
-                                    onBackupRestored = {
-                                        // Library observes Room reactively, so restored data appears immediately
-                                    },
+                                    onBackupRestored = {},
                                     onRunStressTest = null,
                                     onClearTileCache = null,
                                     onClose = { showLibrarySettings = false },
@@ -180,6 +196,29 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applyAppImmersiveMode()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            applyAppImmersiveMode()
+        }
+    }
+
+    private fun applyAppImmersiveMode() {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (hideSystemNavBars) {
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.navigationBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.navigationBars())
         }
     }
 

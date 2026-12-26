@@ -132,8 +132,6 @@ class PreferencesRepository(context: Context) {
             prefs[KEY_SHAPE_FILL] = next.shapeFillEnabled
             prefs[KEY_LASER_MODE] = next.laserMode.name
             prefs[KEY_LASER_COLOR] = next.laserColorArgb
-            prefs[KEY_ZOOM_BOX_AUTO_ADVANCE] = next.zoomBoxAutoAdvance
-            prefs[KEY_ZOOM_BOX_ZOOM_FACTOR] = next.zoomBoxZoomFactor
             prefs[KEY_RECENT_COLORS] = encodeColorList(next.recentColors)
             prefs[KEY_FAVORITE_COLORS] = encodeColorList(next.favoriteColors)
         }
@@ -229,8 +227,6 @@ class PreferencesRepository(context: Context) {
             laserMode = prefs[KEY_LASER_MODE]?.let { runCatching { LaserMode.valueOf(it) }.getOrNull() }
                 ?: defaults.laserMode,
             laserColorArgb = prefs[KEY_LASER_COLOR] ?: defaults.laserColorArgb,
-            zoomBoxAutoAdvance = prefs[KEY_ZOOM_BOX_AUTO_ADVANCE] ?: defaults.zoomBoxAutoAdvance,
-            zoomBoxZoomFactor = prefs[KEY_ZOOM_BOX_ZOOM_FACTOR] ?: defaults.zoomBoxZoomFactor,
             recentColors = decodeColorList(prefs[KEY_RECENT_COLORS]) ?: defaults.recentColors,
             favoriteColors = decodeColorList(prefs[KEY_FAVORITE_COLORS]) ?: defaults.favoriteColors,
         )
@@ -353,8 +349,6 @@ class PreferencesRepository(context: Context) {
         private val KEY_SHAPE_FILL = booleanPreferencesKey("shape_fill")
         private val KEY_LASER_MODE = stringPreferencesKey("laser_mode")
         private val KEY_LASER_COLOR = intPreferencesKey("laser_color")
-        private val KEY_ZOOM_BOX_AUTO_ADVANCE = booleanPreferencesKey("zoom_box_auto_advance")
-        private val KEY_ZOOM_BOX_ZOOM_FACTOR = floatPreferencesKey("zoom_box_zoom_factor")
         private val KEY_RECENT_COLORS = stringPreferencesKey("recent_colors")
         private val KEY_FAVORITE_COLORS = stringPreferencesKey("favorite_colors")
         private val KEY_PEN_PRESETS = stringPreferencesKey("pen_presets")

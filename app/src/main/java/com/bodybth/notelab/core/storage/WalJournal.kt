@@ -20,7 +20,7 @@ sealed class WalRecord {
     data class RestoreStrokes(val strokes: List<StrokeElement>) : WalRecord()
     data object ClearPage : WalRecord()
 
-    // Phase 4 extensible records (shapes, partial erase splits, lasso transforms, multi-layer updates)
+    // Phase 4 & 4.1 extensible records (shapes, text, groups, partial erase splits, lasso transforms, multi-layer updates)
     data class AddElement(val element: Element) : WalRecord()
     data class ReplaceElements(
         val removeIds: List<String>,
@@ -35,8 +35,8 @@ sealed class WalRecord {
  * Each record is length-prefixed and protected by a CRC32 checksum:
  *   [2B magic 0x5741 "WA"] [1B opCode] [4B payloadLen] [payload bytes] [4B crc32(opCode + payload)]
  *
- * On replay after an abrupt kill/Force Stop, any partially written trailing record fails
- * EOF or CRC verification and is safely discarded while preserving all prior committed records.
+ * OpCodes 5 & 6 decode legacy v2 element records (without groupId); OpCodes 8 & 9 encode/decode
+ * v3 element records (with groupId and TextElement).
  */
 object WalJournal {
     private const val RECORD_MAGIC: Short = 0x5741 // "WA"
@@ -44,9 +44,11 @@ object WalJournal {
     private const val OP_REMOVE_STROKES: Byte = 2
     private const val OP_RESTORE_STROKES: Byte = 3
     private const val OP_CLEAR_PAGE: Byte = 4
-    private const val OP_ADD_ELEMENT: Byte = 5
-    private const val OP_REPLACE_ELEMENTS: Byte = 6
+    private const val OP_ADD_ELEMENT_V2: Byte = 5
+    private const val OP_REPLACE_ELEMENTS_V2: Byte = 6
     private const val OP_SET_LAYERS: Byte = 7
+    private const val OP_ADD_ELEMENT_V3: Byte = 8
+    private const val OP_REPLACE_ELEMENTS_V3: Byte = 9
     private const val MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
 
     fun appendRecord(walFile: File, record: WalRecord) {
@@ -57,8 +59,13 @@ object WalJournal {
 
         when (record) {
             is WalRecord.AddStroke -> {
-                opCode = OP_ADD_STROKE
-                PageBinarySerializer.writeStrokeBody(dataOut, record.stroke)
+                if (record.stroke.groupId == null) {
+                    opCode = OP_ADD_STROKE
+                    PageBinarySerializer.writeStrokeBody(dataOut, record.stroke, includeGroupId = false)
+                } else {
+                    opCode = OP_ADD_ELEMENT_V3
+                    PageBinarySerializer.writeElement(dataOut, record.stroke, includeGroupId = true)
+                }
             }
             is WalRecord.RemoveStrokes -> {
                 opCode = OP_REMOVE_STROKES
@@ -71,54 +78,68 @@ object WalJournal {
                 opCode = OP_RESTORE_STROKES
                 dataOut.writeInt(record.strokes.size)
                 for (stroke in record.strokes) {
-                    PageBinarySerializer.writeStrokeBody(dataOut, stroke)
+                    PageBinarySerializer.writeStrokeBody(dataOut, stroke, includeGroupId = false)
                 }
             }
             WalRecord.ClearPage -> {
                 opCode = OP_CLEAR_PAGE
             }
             is WalRecord.AddElement -> {
-                opCode = OP_ADD_ELEMENT
-                PageBinarySerializer.writeElement(dataOut, record.element)
+                opCode = OP_ADD_ELEMENT_V3
+                PageBinarySerializer.writeElement(dataOut, record.element, includeGroupId = true)
             }
             is WalRecord.ReplaceElements -> {
-                opCode = OP_REPLACE_ELEMENTS
+                opCode = OP_REPLACE_ELEMENTS_V3
                 dataOut.writeInt(record.removeIds.size)
                 for (id in record.removeIds) {
                     dataOut.writeUTF(id)
                 }
                 dataOut.writeInt(record.addElements.size)
                 for (el in record.addElements) {
-                    PageBinarySerializer.writeElement(dataOut, el)
+                    PageBinarySerializer.writeElement(dataOut, el, includeGroupId = true)
                 }
             }
             is WalRecord.SetLayers -> {
                 opCode = OP_SET_LAYERS
                 dataOut.writeInt(record.layers.size)
                 for (layer in record.layers) {
+                    dataOut.writeUTF(layer.pageId)
                     PageBinarySerializer.writeLayer(dataOut, layer)
                 }
             }
         }
         dataOut.flush()
         val payload = payloadOut.toByteArray()
-        val crc = computeCrc(opCode, payload)
+
+        val crc = CRC32()
+        crc.update(opCode.toInt())
+        crc.update(payload)
+        val checksum = crc.value.toInt()
 
         FileOutputStream(walFile, true).use { fos ->
-            val out = DataOutputStream(fos)
-            out.writeShort(RECORD_MAGIC.toInt())
-            out.writeByte(opCode.toInt())
-            out.writeInt(payload.size)
-            out.write(payload)
-            out.writeInt(crc)
-            out.flush()
+            val frameOut = DataOutputStream(fos)
+            frameOut.writeShort(RECORD_MAGIC.toInt())
+            frameOut.writeByte(opCode.toInt())
+            frameOut.writeInt(payload.size)
+            frameOut.write(payload)
+            frameOut.writeInt(checksum)
+            frameOut.flush()
             fos.fd.sync()
         }
     }
 
-    fun readValidRecords(walFile: File): List<WalRecord> {
-        if (!walFile.exists() || walFile.length() == 0L) return emptyList()
-        val records = mutableListOf<WalRecord>()
+    /**
+     * Replays all valid checksummed records from [walFile] onto [orderedElements] (and optionally [layersOut]).
+     * Returns the count of valid records applied. Truncated/corrupt trailing records are safely ignored.
+     */
+    fun replayInto(
+        walFile: File,
+        orderedElements: LinkedHashMap<String, Element>,
+        layersOut: MutableList<Layer>? = null,
+    ): Int {
+        if (!walFile.exists() || walFile.length() == 0L) return 0
+
+        var appliedCount = 0
         FileInputStream(walFile).use { fis ->
             val input = DataInputStream(BufferedInputStream(fis, 8192))
             while (true) {
@@ -129,134 +150,109 @@ object WalJournal {
                 }
                 if (magic != RECORD_MAGIC) break
 
-                val opCode: Byte
-                val payloadLen: Int
-                val payload: ByteArray
-                val storedCrc: Int
+                val opCode = try {
+                    input.readByte()
+                } catch (_: EOFException) {
+                    break
+                }
+                val payloadLen = try {
+                    input.readInt()
+                } catch (_: EOFException) {
+                    break
+                }
+                if (payloadLen < 0 || payloadLen > MAX_PAYLOAD_BYTES) break
+
+                val payload = ByteArray(payloadLen)
                 try {
-                    opCode = input.readByte()
-                    payloadLen = input.readInt()
-                    if (payloadLen < 0 || payloadLen > MAX_PAYLOAD_BYTES) break
-                    payload = ByteArray(payloadLen)
                     input.readFully(payload)
-                    storedCrc = input.readInt()
                 } catch (_: EOFException) {
                     break
                 }
 
-                if (computeCrc(opCode, payload) != storedCrc) {
+                val expectedCrc = try {
+                    input.readInt()
+                } catch (_: EOFException) {
                     break
                 }
 
-                val parsed = parseRecord(opCode, payload) ?: break
-                records.add(parsed)
+                val crc = CRC32()
+                crc.update(opCode.toInt())
+                crc.update(payload)
+                if (crc.value.toInt() != expectedCrc) break
+
+                val payloadIn = DataInputStream(ByteArrayInputStream(payload))
+                try {
+                    when (opCode) {
+                        OP_ADD_STROKE -> {
+                            val stroke = PageBinarySerializer.readStrokeBody(payloadIn, includeGroupId = false)
+                            orderedElements[stroke.id] = stroke
+                        }
+                        OP_REMOVE_STROKES -> {
+                            val count = payloadIn.readInt()
+                            for (i in 0 until count) {
+                                orderedElements.remove(payloadIn.readUTF())
+                            }
+                        }
+                        OP_RESTORE_STROKES -> {
+                            val count = payloadIn.readInt()
+                            for (i in 0 until count) {
+                                val stroke = PageBinarySerializer.readStrokeBody(payloadIn, includeGroupId = false)
+                                orderedElements[stroke.id] = stroke
+                            }
+                        }
+                        OP_CLEAR_PAGE -> {
+                            orderedElements.clear()
+                        }
+                        OP_ADD_ELEMENT_V2 -> {
+                            val el = PageBinarySerializer.readElement(payloadIn, includeGroupId = false)
+                            orderedElements[el.id] = el
+                        }
+                        OP_ADD_ELEMENT_V3 -> {
+                            val el = PageBinarySerializer.readElement(payloadIn, includeGroupId = true)
+                            orderedElements[el.id] = el
+                        }
+                        OP_REPLACE_ELEMENTS_V2 -> {
+                            val removeCount = payloadIn.readInt()
+                            for (i in 0 until removeCount) {
+                                orderedElements.remove(payloadIn.readUTF())
+                            }
+                            val addCount = payloadIn.readInt()
+                            for (i in 0 until addCount) {
+                                val el = PageBinarySerializer.readElement(payloadIn, includeGroupId = false)
+                                orderedElements[el.id] = el
+                            }
+                        }
+                        OP_REPLACE_ELEMENTS_V3 -> {
+                            val removeCount = payloadIn.readInt()
+                            for (i in 0 until removeCount) {
+                                orderedElements.remove(payloadIn.readUTF())
+                            }
+                            val addCount = payloadIn.readInt()
+                            for (i in 0 until addCount) {
+                                val el = PageBinarySerializer.readElement(payloadIn, includeGroupId = true)
+                                orderedElements[el.id] = el
+                            }
+                        }
+                        OP_SET_LAYERS -> {
+                            val count = payloadIn.readInt()
+                            val parsed = ArrayList<Layer>(count.coerceAtLeast(1))
+                            for (i in 0 until count) {
+                                val pid = payloadIn.readUTF()
+                                parsed.add(PageBinarySerializer.readLayer(payloadIn, pid))
+                            }
+                            if (layersOut != null && parsed.isNotEmpty()) {
+                                layersOut.clear()
+                                layersOut.addAll(parsed)
+                            }
+                        }
+                        else -> break
+                    }
+                    appliedCount++
+                } catch (_: Exception) {
+                    break
+                }
             }
         }
-        return records
-    }
-
-    fun replayInto(
-        walFile: File,
-        orderedElements: LinkedHashMap<String, Element>,
-        layersOut: MutableList<Layer>? = null,
-    ): Int {
-        val records = readValidRecords(walFile)
-        for (record in records) {
-            when (record) {
-                is WalRecord.AddStroke -> {
-                    orderedElements[record.stroke.id] = record.stroke
-                }
-                is WalRecord.RemoveStrokes -> {
-                    for (id in record.strokeIds) {
-                        orderedElements.remove(id)
-                    }
-                }
-                is WalRecord.RestoreStrokes -> {
-                    for (stroke in record.strokes) {
-                        orderedElements[stroke.id] = stroke
-                    }
-                }
-                WalRecord.ClearPage -> {
-                    orderedElements.clear()
-                }
-                is WalRecord.AddElement -> {
-                    orderedElements[record.element.id] = record.element
-                }
-                is WalRecord.ReplaceElements -> {
-                    for (id in record.removeIds) {
-                        orderedElements.remove(id)
-                    }
-                    for (el in record.addElements) {
-                        orderedElements[el.id] = el
-                    }
-                }
-                is WalRecord.SetLayers -> {
-                    if (layersOut != null && record.layers.isNotEmpty()) {
-                        layersOut.clear()
-                        layersOut.addAll(record.layers)
-                    }
-                }
-            }
-        }
-        return records.size
-    }
-
-    private fun parseRecord(opCode: Byte, payload: ByteArray): WalRecord? {
-        return try {
-            val input = DataInputStream(ByteArrayInputStream(payload))
-            when (opCode) {
-                OP_ADD_STROKE -> WalRecord.AddStroke(PageBinarySerializer.readStrokeBody(input))
-                OP_REMOVE_STROKES -> {
-                    val count = input.readInt()
-                    if (count < 0 || count > 500_000) return null
-                    val ids = ArrayList<String>(count)
-                    repeat(count) { ids.add(input.readUTF()) }
-                    WalRecord.RemoveStrokes(ids)
-                }
-                OP_RESTORE_STROKES -> {
-                    val count = input.readInt()
-                    if (count < 0 || count > 500_000) return null
-                    val strokes = ArrayList<StrokeElement>(count)
-                    repeat(count) { strokes.add(PageBinarySerializer.readStrokeBody(input)) }
-                    WalRecord.RestoreStrokes(strokes)
-                }
-                OP_CLEAR_PAGE -> WalRecord.ClearPage
-                OP_ADD_ELEMENT -> {
-                    val el = PageBinarySerializer.readElement(input) ?: return null
-                    WalRecord.AddElement(el)
-                }
-                OP_REPLACE_ELEMENTS -> {
-                    val removeCount = input.readInt()
-                    if (removeCount < 0 || removeCount > 500_000) return null
-                    val removeIds = ArrayList<String>(removeCount)
-                    repeat(removeCount) { removeIds.add(input.readUTF()) }
-
-                    val addCount = input.readInt()
-                    if (addCount < 0 || addCount > 500_000) return null
-                    val addElements = ArrayList<Element>(addCount)
-                    repeat(addCount) {
-                        PageBinarySerializer.readElement(input)?.let { addElements.add(it) }
-                    }
-                    WalRecord.ReplaceElements(removeIds, addElements)
-                }
-                OP_SET_LAYERS -> {
-                    val count = input.readInt()
-                    if (count < 0 || count > 1_000) return null
-                    val layers = ArrayList<Layer>(count)
-                    repeat(count) { layers.add(PageBinarySerializer.readLayer(input)) }
-                    WalRecord.SetLayers(layers)
-                }
-                else -> null
-            }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun computeCrc(opCode: Byte, payload: ByteArray): Int {
-        val crc = CRC32()
-        crc.update(opCode.toInt())
-        crc.update(payload)
-        return crc.value.toInt()
+        return appliedCount
     }
 }

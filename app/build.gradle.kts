@@ -44,6 +44,10 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        unitTests.all {
+            it.dependsOn("mergeDebugAssets")
+            it.classpath += files(layout.buildDirectory.dir("intermediates/assets/debug/mergeDebugAssets"))
+        }
     }
 
     packaging {

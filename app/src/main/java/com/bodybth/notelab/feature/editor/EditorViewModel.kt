@@ -7,7 +7,6 @@ import androidx.lifecycle.viewModelScope
 import com.bodybth.notelab.core.engine.MemoryGovernor
 import com.bodybth.notelab.core.engine.PerformanceMonitor
 import com.bodybth.notelab.core.engine.ScreenRect
-import com.bodybth.notelab.core.engine.ZoomBoxState
 import com.bodybth.notelab.core.model.BrushConfig
 import com.bodybth.notelab.core.model.BrowsingMode
 import com.bodybth.notelab.core.model.DockOrientation
@@ -26,6 +25,7 @@ import com.bodybth.notelab.core.model.PenPreset
 import com.bodybth.notelab.core.model.ShapeType
 import com.bodybth.notelab.core.model.StrokeThickness
 import com.bodybth.notelab.core.model.TemplateSpacing
+import com.bodybth.notelab.core.model.TextElement
 import com.bodybth.notelab.core.model.ToolType
 import com.bodybth.notelab.core.model.UserSettings
 import com.bodybth.notelab.core.model.VirtualPage
@@ -103,18 +103,9 @@ class EditorViewModel(
                     } else {
                         state.toolState
                     }
-                    val nextZoomBox = if (state.zoomBoxState.isEnabled) {
-                        state.zoomBoxState
-                    } else {
-                        state.zoomBoxState.copy(
-                            zoomFactor = settings.zoomBoxZoomFactor,
-                            autoAdvanceEnabled = settings.zoomBoxAutoAdvance,
-                        )
-                    }
                     state.copy(
                         settings = settings,
                         toolState = nextToolState,
-                        zoomBoxState = nextZoomBox,
                     )
                 }
             }
@@ -421,14 +412,42 @@ class EditorViewModel(
         }
     }
 
-    fun onLassoSelectionChanged(selectedCount: Int, screenBounds: ScreenRect?) {
+    fun selectTool(tool: ToolType) {
         _uiState.update { state ->
-            if (state.lassoSelectedCount == selectedCount && state.lassoScreenBounds == screenBounds) {
+            if (state.toolState.toolType == tool) {
+                state.copy(activePopover = ActivePopover.NONE)
+            } else {
+                state.copy(
+                    toolState = state.toolState.copy(
+                        toolType = tool,
+                        activePresetId = null,
+                    ),
+                    activePopover = ActivePopover.NONE,
+                )
+            }
+        }
+    }
+
+    fun onLassoSelectionChanged(
+        selectedCount: Int,
+        screenBounds: ScreenRect?,
+        isGrouped: Boolean,
+        editableText: TextElement?,
+    ) {
+        _uiState.update { state ->
+            if (
+                state.lassoSelectedCount == selectedCount &&
+                state.lassoScreenBounds == screenBounds &&
+                state.lassoIsGrouped == isGrouped &&
+                state.lassoEditableText == editableText
+            ) {
                 state
             } else {
                 state.copy(
                     lassoSelectedCount = selectedCount,
                     lassoScreenBounds = screenBounds,
+                    lassoIsGrouped = isGrouped,
+                    lassoEditableText = editableText,
                     activePopover = if (selectedCount == 0 && state.activePopover == ActivePopover.LASSO_STYLE) {
                         ActivePopover.NONE
                     } else {
@@ -436,61 +455,6 @@ class EditorViewModel(
                     },
                 )
             }
-        }
-    }
-
-    fun toggleZoomBox() {
-        _uiState.update { state ->
-            state.copy(
-                zoomBoxState = state.zoomBoxState.copy(isEnabled = !state.zoomBoxState.isEnabled),
-                activePopover = ActivePopover.NONE,
-            )
-        }
-    }
-
-    fun updateZoomBoxState(next: ZoomBoxState) {
-        _uiState.update { it.copy(zoomBoxState = next) }
-    }
-
-    fun zoomBoxChangeZoom(newZoom: Float, clampBounds: com.bodybth.notelab.core.model.WorldBounds?) {
-        val clamped = newZoom.coerceIn(ZoomBoxState.MIN_ZOOM, ZoomBoxState.MAX_ZOOM)
-        _uiState.update { state ->
-            state.copy(
-                zoomBoxState = state.zoomBoxState
-                    .withZoom(clamped, panelAspect = 2.6f)
-                    .clampToBounds(clampBounds),
-            )
-        }
-        viewModelScope.launch {
-            preferencesRepository.updateSettings { it.copy(zoomBoxZoomFactor = clamped) }
-        }
-    }
-
-    fun zoomBoxStepLeft(clampBounds: com.bodybth.notelab.core.model.WorldBounds?) {
-        _uiState.update { state ->
-            state.copy(zoomBoxState = state.zoomBoxState.stepLeft().clampToBounds(clampBounds))
-        }
-    }
-
-    fun zoomBoxStepRight(clampBounds: com.bodybth.notelab.core.model.WorldBounds?) {
-        _uiState.update { state ->
-            state.copy(zoomBoxState = state.zoomBoxState.stepRight().clampToBounds(clampBounds))
-        }
-    }
-
-    fun zoomBoxCarriageReturn(clampBounds: com.bodybth.notelab.core.model.WorldBounds?) {
-        _uiState.update { state ->
-            state.copy(zoomBoxState = state.zoomBoxState.carriageReturn().clampToBounds(clampBounds))
-        }
-    }
-
-    fun zoomBoxToggleAutoAdvance() {
-        val next = !_uiState.value.zoomBoxState.autoAdvanceEnabled
-        _uiState.update { state ->
-            state.copy(zoomBoxState = state.zoomBoxState.copy(autoAdvanceEnabled = next))
-        }
-        viewModelScope.launch {
-            preferencesRepository.updateSettings { it.copy(zoomBoxAutoAdvance = next) }
         }
     }
 

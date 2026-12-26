@@ -9,11 +9,13 @@ import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.os.Build
 import com.bodybth.notelab.core.model.Element
 import com.bodybth.notelab.core.model.ShapeElement
 import com.bodybth.notelab.core.model.ShapeType
 import com.bodybth.notelab.core.model.StrokeElement
+import com.bodybth.notelab.core.model.TextElement
 import com.bodybth.notelab.core.model.ToolType
 import kotlin.math.abs
 import kotlin.math.max
@@ -22,8 +24,8 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
- * Reusable [Paint] registry for zero-allocation stroke & vector shape drawing across
- * the static TileCache, multi-page PDF/Notebook overlay, Zoom Box, and HW active layer.
+ * Reusable [Paint] registry for zero-allocation stroke, vector shape, and vector text drawing
+ * across the static TileCache, multi-page PDF/Notebook overlay, and HW active layer.
  */
 class StrokePaintHelper {
     private val penPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -36,6 +38,12 @@ class StrokePaintHelper {
     private val shapeFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         isDither = true
+    }
+
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        typeface = Typeface.SANS_SERIF
+        isSubpixelText = true
     }
 
     private val shapePath = Path()
@@ -74,10 +82,6 @@ class StrokePaintHelper {
         }
     }
 
-    /**
-     * Used when Smart Dark Mode is enabled on a PDF page so highlighters glow cleanly over dark
-     * inverted backgrounds instead of turning black under MULTIPLY.
-     */
     private val highlighterDarkModePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
@@ -108,6 +112,9 @@ class StrokePaintHelper {
             is ShapeElement -> {
                 drawShape(canvas, element, layerOpacity)
             }
+            is TextElement -> {
+                drawText(canvas, element, layerOpacity)
+            }
         }
     }
 
@@ -135,7 +142,7 @@ class StrokePaintHelper {
         shape: ShapeElement,
         layerOpacity: Float = 1f,
     ) {
-        val effOpacity = (shape.opacity * layerOpacity).coerceIn(0.02f, 1f)
+        val effOpacity = (shape.opacity * layerOpacity).coerceIn(0.01f, 1f)
         val effWidth = shape.widthWorld.coerceAtLeast(0.5f)
         val baseRgb = shape.colorArgb and 0x00FFFFFF
 
@@ -156,22 +163,28 @@ class StrokePaintHelper {
         // Optional translucent fill for closed shapes
         if (shape.fillEnabled && shape.shapeType.supportsFill) {
             val fillRgb = shape.fillColorArgb and 0x00FFFFFF
-            val fillAlpha = (shape.fillOpacity * effOpacity).coerceIn(0.02f, 0.9f)
+            val fillAlpha = (shape.fillOpacity * effOpacity).coerceIn(0.01f, 0.9f)
             shapeFillPaint.color = fillRgb or (toAlphaInt(fillAlpha) shl 24)
             when (shape.shapeType) {
-                ShapeType.RECTANGLE -> {
-                    canvas.drawRect(minX, minY, maxX, maxY, shapeFillPaint)
-                }
+                ShapeType.RECTANGLE -> canvas.drawRect(minX, minY, maxX, maxY, shapeFillPaint)
                 ShapeType.CIRCLE_ELLIPSE -> {
                     shapeRectF.set(minX, minY, maxX, maxY)
                     canvas.drawOval(shapeRectF, shapeFillPaint)
                 }
                 ShapeType.TRIANGLE -> {
-                    shapePath.reset()
-                    shapePath.moveTo((minX + maxX) * 0.5f, minY)
-                    shapePath.lineTo(maxX, maxY)
-                    shapePath.lineTo(minX, maxY)
-                    shapePath.close()
+                    buildTrianglePath(minX, minY, maxX, maxY)
+                    canvas.drawPath(shapePath, shapeFillPaint)
+                }
+                ShapeType.SEMICIRCLE -> {
+                    buildSemicirclePath(minX, minY, maxX, maxY, closeChord = true)
+                    canvas.drawPath(shapePath, shapeFillPaint)
+                }
+                ShapeType.DIAMOND -> {
+                    buildDiamondPath(minX, minY, maxX, maxY)
+                    canvas.drawPath(shapePath, shapeFillPaint)
+                }
+                ShapeType.PARALLELOGRAM -> {
+                    buildParallelogramPath(minX, minY, maxX, maxY)
                     canvas.drawPath(shapePath, shapeFillPaint)
                 }
                 else -> Unit
@@ -182,19 +195,29 @@ class StrokePaintHelper {
         penPaint.strokeWidth = effWidth
 
         when (shape.shapeType) {
-            ShapeType.RECTANGLE -> {
-                canvas.drawRect(minX, minY, maxX, maxY, penPaint)
-            }
+            ShapeType.RECTANGLE -> canvas.drawRect(minX, minY, maxX, maxY, penPaint)
             ShapeType.CIRCLE_ELLIPSE -> {
                 shapeRectF.set(minX, minY, maxX, maxY)
                 canvas.drawOval(shapeRectF, penPaint)
             }
             ShapeType.TRIANGLE -> {
-                shapePath.reset()
-                shapePath.moveTo((minX + maxX) * 0.5f, minY)
-                shapePath.lineTo(maxX, maxY)
-                shapePath.lineTo(minX, maxY)
-                shapePath.close()
+                buildTrianglePath(minX, minY, maxX, maxY)
+                canvas.drawPath(shapePath, penPaint)
+            }
+            ShapeType.SEMICIRCLE -> {
+                buildSemicirclePath(minX, minY, maxX, maxY, closeChord = true)
+                canvas.drawPath(shapePath, penPaint)
+            }
+            ShapeType.ARC -> {
+                buildSemicirclePath(minX, minY, maxX, maxY, closeChord = false)
+                canvas.drawPath(shapePath, penPaint)
+            }
+            ShapeType.DIAMOND -> {
+                buildDiamondPath(minX, minY, maxX, maxY)
+                canvas.drawPath(shapePath, penPaint)
+            }
+            ShapeType.PARALLELOGRAM -> {
+                buildParallelogramPath(minX, minY, maxX, maxY)
                 canvas.drawPath(shapePath, penPaint)
             }
             ShapeType.LINE, ShapeType.ARROW, ShapeType.DOUBLE_ARROW, ShapeType.AXES -> {
@@ -226,6 +249,84 @@ class StrokePaintHelper {
         }
     }
 
+    fun drawText(
+        canvas: Canvas,
+        textEl: TextElement,
+        layerOpacity: Float = 1f,
+    ) {
+        val effOpacity = (textEl.opacity * layerOpacity).coerceIn(0.01f, 1f)
+        val baseRgb = textEl.colorArgb and 0x00FFFFFF
+        textPaint.color = baseRgb or (toAlphaInt(effOpacity) shl 24)
+        textPaint.textSize = textEl.fontSizeWorld.coerceAtLeast(6f)
+
+        val lines = TextElement.wrapLines(textEl.text, textEl.widthWorld, textEl.fontSizeWorld)
+        val lineHeight = textEl.fontSizeWorld.coerceAtLeast(6f) * TextElement.LINE_HEIGHT_MULTIPLIER
+        val unrotH = TextElement.computeUnrotatedHeight(textEl.text, textEl.widthWorld, textEl.fontSizeWorld)
+        val hasRot = abs(textEl.rotationDeg) >= 0.01f
+
+        if (hasRot) {
+            canvas.save()
+            canvas.rotate(textEl.rotationDeg, textEl.x + textEl.widthWorld * 0.5f, textEl.y + unrotH * 0.5f)
+        }
+
+        var baselineY = textEl.y + textEl.fontSizeWorld
+        for (line in lines) {
+            if (line.isNotEmpty()) {
+                canvas.drawText(line, textEl.x, baselineY, textPaint)
+            }
+            baselineY += lineHeight
+        }
+
+        if (hasRot) {
+            canvas.restore()
+        }
+    }
+
+    private fun buildTrianglePath(minX: Float, minY: Float, maxX: Float, maxY: Float) {
+        shapePath.reset()
+        shapePath.moveTo((minX + maxX) * 0.5f, minY)
+        shapePath.lineTo(maxX, maxY)
+        shapePath.lineTo(minX, maxY)
+        shapePath.close()
+    }
+
+    private fun buildSemicirclePath(
+        minX: Float,
+        minY: Float,
+        maxX: Float,
+        maxY: Float,
+        closeChord: Boolean,
+    ) {
+        val ry = (maxY - minY).coerceAtLeast(1f)
+        shapeRectF.set(minX, minY, maxX, maxY + ry)
+        shapePath.reset()
+        shapePath.arcTo(shapeRectF, 180f, 180f, true)
+        if (closeChord) {
+            shapePath.close()
+        }
+    }
+
+    private fun buildDiamondPath(minX: Float, minY: Float, maxX: Float, maxY: Float) {
+        val cx = (minX + maxX) * 0.5f
+        val cy = (minY + maxY) * 0.5f
+        shapePath.reset()
+        shapePath.moveTo(cx, minY)
+        shapePath.lineTo(maxX, cy)
+        shapePath.lineTo(cx, maxY)
+        shapePath.lineTo(minX, cy)
+        shapePath.close()
+    }
+
+    private fun buildParallelogramPath(minX: Float, minY: Float, maxX: Float, maxY: Float) {
+        val skew = (maxX - minX) * 0.22f
+        shapePath.reset()
+        shapePath.moveTo(minX + skew, minY)
+        shapePath.lineTo(maxX, minY)
+        shapePath.lineTo(maxX - skew, maxY)
+        shapePath.lineTo(minX, maxY)
+        shapePath.close()
+    }
+
     fun drawPathStyled(
         canvas: Canvas,
         path: Path,
@@ -236,7 +337,7 @@ class StrokePaintHelper {
         softness: Float,
         darkPdfMode: Boolean = false,
     ) {
-        val clampedOpacity = opacity.coerceIn(0.02f, 1f)
+        val clampedOpacity = opacity.coerceIn(0.01f, 1f)
         val clampedWidth = widthWorld.coerceAtLeast(0.5f)
         val baseRgb = colorArgb and 0x00FFFFFF
 

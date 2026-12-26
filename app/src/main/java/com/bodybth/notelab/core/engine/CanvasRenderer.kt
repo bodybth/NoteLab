@@ -83,7 +83,6 @@ class Phase4OverlayState(
     var laserColorArgb: Int = 0xFFE53935.toInt()
     var laserMode: LaserMode = LaserMode.TRAIL
     var nowMs: Long = 0L
-    var zoomBox: ZoomBoxState = ZoomBoxState()
 }
 
 class EraserCursorState {
@@ -250,20 +249,6 @@ class StandardDualLayerRenderer(
         style = Paint.Style.FILL
     }
 
-    private val zoomBoxFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = 0x1F2563EB
-    }
-    private val zoomBoxStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 3f
-        color = 0xDD2563EB.toInt()
-    }
-    private val zoomBoxHandlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = 0xFF2563EB.toInt()
-    }
-
     override fun renderInfiniteCanvas(
         canvas: Canvas,
         viewWidth: Int,
@@ -333,7 +318,6 @@ class StandardDualLayerRenderer(
         drawActiveStroke(canvas, viewport, activeStroke, darkPdfMode = false)
         drawActiveShapePreview(canvas, viewport, overlay.activeShape)
         drawLassoOverlay(canvas, viewport, overlay)
-        drawZoomBoxFrame(canvas, viewport, overlay.zoomBox)
         drawLaserOverlay(canvas, viewport, overlay)
         drawEraserCursor(canvas, eraserCursor)
 
@@ -577,7 +561,6 @@ class StandardDualLayerRenderer(
         drawActiveStroke(canvas, viewport, activeStroke, darkPdfMode = activeStroke.isDarkPaper)
         drawActiveShapePreview(canvas, viewport, overlay.activeShape)
         drawLassoOverlay(canvas, viewport, overlay)
-        drawZoomBoxFrame(canvas, viewport, overlay.zoomBox)
         drawLaserOverlay(canvas, viewport, overlay)
         drawEraserCursor(canvas, eraserCursor)
 
@@ -714,23 +697,6 @@ class StandardDualLayerRenderer(
     private fun drawCornerHandle(canvas: Canvas, x: Float, y: Float, r: Float) {
         canvas.drawCircle(x, y, r, lassoHandleFillPaint)
         canvas.drawCircle(x, y, r, lassoHandleStrokePaint)
-    }
-
-    private fun drawZoomBoxFrame(
-        canvas: Canvas,
-        viewport: ViewportState,
-        zoomBox: ZoomBoxState,
-    ) {
-        if (!zoomBox.isEnabled) return
-        val b = zoomBox.targetBounds
-        val sLeft = viewport.worldToScreenX(b.left)
-        val sTop = viewport.worldToScreenY(b.top)
-        val sRight = viewport.worldToScreenX(b.right)
-        val sBottom = viewport.worldToScreenY(b.bottom)
-        canvas.drawRect(sLeft, sTop, sRight, sBottom, zoomBoxFillPaint)
-        canvas.drawRect(sLeft, sTop, sRight, sBottom, zoomBoxStrokePaint)
-        // Bottom-right resize knob
-        canvas.drawCircle(sRight, sBottom, 12f, zoomBoxHandlePaint)
     }
 
     private fun drawLaserOverlay(

@@ -1,6 +1,7 @@
 package com.bodybth.notelab.core.model
 
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -93,10 +94,19 @@ enum class ShapeType(val id: Byte, val displayName: String) {
     RECTANGLE(4, "Rectangle"),
     CIRCLE_ELLIPSE(5, "Circle"),
     TRIANGLE(6, "Triangle"),
-    AXES(7, "XY Axes");
+    AXES(7, "XY Axes"),
+    SEMICIRCLE(8, "Semicircle"),
+    ARC(9, "Arc"),
+    DIAMOND(10, "Diamond"),
+    PARALLELOGRAM(11, "Parallelogram");
 
     val supportsFill: Boolean
-        get() = this == RECTANGLE || this == CIRCLE_ELLIPSE || this == TRIANGLE
+        get() = this == RECTANGLE ||
+            this == CIRCLE_ELLIPSE ||
+            this == TRIANGLE ||
+            this == SEMICIRCLE ||
+            this == DIAMOND ||
+            this == PARALLELOGRAM
 
     companion object {
         fun fromId(id: Byte): ShapeType =
@@ -108,10 +118,12 @@ enum class ShapeType(val id: Byte, val displayName: String) {
  * Extensible sealed hierarchy for pure-vector page elements.
  * - Phase 1: [StrokeElement] (`typeTag = 1`)
  * - Phase 4: [ShapeElement] (`typeTag = 2`)
+ * - Phase 4.1: [TextElement] (`typeTag = 3`) + optional persistent [groupId]
  */
 sealed class Element {
     abstract val id: String
     abstract val layerId: String
+    abstract val groupId: String?
     abstract val typeTag: Byte
     abstract val boundingBox: WorldBounds
     abstract val colorArgb: Int
@@ -120,6 +132,8 @@ sealed class Element {
 
     abstract fun cloneWithNewId(newId: String, targetLayerId: String = layerId): Element
     abstract fun withLayer(targetLayerId: String): Element
+    abstract fun withGroup(newGroupId: String?): Element
+    abstract fun withOpacity(newOpacity: Float): Element
     abstract fun withStyle(newColorArgb: Int? = null, newWidthWorld: Float? = null): Element
     abstract fun transformed(
         dx: Float,
@@ -133,6 +147,7 @@ sealed class Element {
     companion object {
         const val TYPE_STROKE: Byte = 1
         const val TYPE_SHAPE: Byte = 2
+        const val TYPE_TEXT: Byte = 3
     }
 }
 
@@ -150,6 +165,7 @@ class StrokeElement(
     val adaptiveWidth: Boolean = false,
     val points: FloatArray,
     override val boundingBox: WorldBounds = computeBounds(points, points.size / 2, widthWorld * 0.5f),
+    override val groupId: String? = null,
 ) : Element() {
     override val typeTag: Byte = TYPE_STROKE
 
@@ -166,6 +182,7 @@ class StrokeElement(
         adaptiveWidth = adaptiveWidth,
         points = points.copyOf(),
         boundingBox = boundingBox,
+        groupId = groupId,
     )
 
     override fun withLayer(targetLayerId: String): StrokeElement = StrokeElement(
@@ -179,6 +196,35 @@ class StrokeElement(
         adaptiveWidth = adaptiveWidth,
         points = points,
         boundingBox = boundingBox,
+        groupId = groupId,
+    )
+
+    override fun withGroup(newGroupId: String?): StrokeElement = StrokeElement(
+        id = id,
+        layerId = layerId,
+        toolType = toolType,
+        colorArgb = colorArgb,
+        widthWorld = widthWorld,
+        opacity = opacity,
+        softness = softness,
+        adaptiveWidth = adaptiveWidth,
+        points = points,
+        boundingBox = boundingBox,
+        groupId = newGroupId,
+    )
+
+    override fun withOpacity(newOpacity: Float): StrokeElement = StrokeElement(
+        id = id,
+        layerId = layerId,
+        toolType = toolType,
+        colorArgb = colorArgb,
+        widthWorld = widthWorld,
+        opacity = newOpacity.coerceIn(0.01f, 1f),
+        softness = softness,
+        adaptiveWidth = adaptiveWidth,
+        points = points,
+        boundingBox = boundingBox,
+        groupId = groupId,
     )
 
     override fun withStyle(newColorArgb: Int?, newWidthWorld: Float?): StrokeElement {
@@ -196,6 +242,7 @@ class StrokeElement(
             adaptiveWidth = adaptiveWidth,
             points = points,
             boundingBox = computeBounds(points, pointCount, pad),
+            groupId = groupId,
         )
     }
 
@@ -232,6 +279,7 @@ class StrokeElement(
             adaptiveWidth = adaptiveWidth,
             points = out,
             boundingBox = computeBounds(out, out.size / 2, pad),
+            groupId = groupId,
         )
     }
 
@@ -240,6 +288,7 @@ class StrokeElement(
         if (other !is StrokeElement) return false
         return id == other.id &&
             layerId == other.layerId &&
+            groupId == other.groupId &&
             toolType == other.toolType &&
             colorArgb == other.colorArgb &&
             widthWorld == other.widthWorld &&
@@ -253,6 +302,7 @@ class StrokeElement(
     override fun hashCode(): Int {
         var result = id.hashCode()
         result = 31 * result + layerId.hashCode()
+        result = 31 * result + (groupId?.hashCode() ?: 0)
         result = 31 * result + toolType.hashCode()
         result = 31 * result + colorArgb
         result = 31 * result + widthWorld.hashCode()
@@ -299,7 +349,6 @@ class StrokeElement(
 
 /**
  * Pure-vector geometric shape element (`typeTag = 2`).
- * Defined by `(startX, startY) -> (endX, endY)` in page-local world coordinates + optional [rotationDeg].
  */
 data class ShapeElement(
     override val id: String,
@@ -319,6 +368,7 @@ data class ShapeElement(
     override val boundingBox: WorldBounds = computeShapeBounds(
         shapeType, startX, startY, endX, endY, widthWorld, rotationDeg,
     ),
+    override val groupId: String? = null,
 ) : Element() {
     override val typeTag: Byte = TYPE_SHAPE
 
@@ -327,6 +377,12 @@ data class ShapeElement(
 
     override fun withLayer(targetLayerId: String): ShapeElement =
         copy(layerId = targetLayerId)
+
+    override fun withGroup(newGroupId: String?): ShapeElement =
+        copy(groupId = newGroupId)
+
+    override fun withOpacity(newOpacity: Float): ShapeElement =
+        copy(opacity = newOpacity.coerceIn(0.01f, 1f))
 
     override fun withStyle(newColorArgb: Int?, newWidthWorld: Float?): ShapeElement {
         val c = newColorArgb ?: colorArgb
@@ -372,7 +428,6 @@ data class ShapeElement(
                 boundingBox = computeShapeBounds(shapeType, nx1, ny1, nx2, ny2, newWidth, rotationDeg),
             )
         } else {
-            // Rotate box center around pivot, scale box half-extents, accumulate rotationDeg
             val cx = (startX + endX) * 0.5f
             val cy = (startY + endY) * 0.5f
             val cosR = cos(rotationRad)
@@ -408,7 +463,7 @@ data class ShapeElement(
      */
     fun toPolylineSubpaths(ellipseSegments: Int = 36): List<FloatArray> {
         val raw = buildUnrotatedSubpaths(shapeType, startX, startY, endX, endY, widthWorld, ellipseSegments)
-        if (kotlin.math.abs(rotationDeg) < 0.01f) return raw
+        if (abs(rotationDeg) < 0.01f) return raw
         val cx = (startX + endX) * 0.5f
         val cy = (startY + endY) * 0.5f
         val rad = Math.toRadians(rotationDeg.toDouble()).toFloat()
@@ -497,7 +552,6 @@ data class ShapeElement(
                 }
 
                 ShapeType.AXES -> {
-                    // Clean perpendicular X-Y coordinate axes with arrowheads at +Y (top) and +X (right)
                     val originX = minX + (maxX - minX) * 0.14f
                     val originY = maxY - (maxY - minY) * 0.14f
                     val yAxis = floatArrayOf(originX, maxY, originX, minY)
@@ -505,6 +559,67 @@ data class ShapeElement(
                     val yHead = arrowHeadPolyline(originX, maxY, originX, minY, widthWorld)
                     val xHead = arrowHeadPolyline(minX, originY, maxX, originY, widthWorld)
                     listOf(yAxis, xAxis, yHead, xHead)
+                }
+
+                ShapeType.SEMICIRCLE -> {
+                    // Half-ellipse dome over top [minY..maxY] closed with flat diameter chord along bottom maxY
+                    val cx = (minX + maxX) * 0.5f
+                    val rx = ((maxX - minX) * 0.5f).coerceAtLeast(1f)
+                    val ry = (maxY - minY).coerceAtLeast(1f)
+                    val segs = (ellipseSegments / 2).coerceAtLeast(14)
+                    val pts = FloatArray((segs + 2) * 2)
+                    for (i in 0..segs) {
+                        // Sweep from PI (left, maxY) through 1.5*PI (top, minY) to 2*PI (right, maxY)
+                        val theta = (PI + PI * i / segs).toFloat()
+                        pts[i * 2] = cx + rx * cos(theta)
+                        pts[i * 2 + 1] = maxY + ry * sin(theta)
+                    }
+                    // Close diameter chord back to left corner
+                    pts[(segs + 1) * 2] = minX
+                    pts[(segs + 1) * 2 + 1] = maxY
+                    listOf(pts)
+                }
+
+                ShapeType.ARC -> {
+                    // Open smooth circular/elliptical arc arching across the top from (minX, maxY) to (maxX, maxY)
+                    val cx = (minX + maxX) * 0.5f
+                    val rx = ((maxX - minX) * 0.5f).coerceAtLeast(1f)
+                    val ry = (maxY - minY).coerceAtLeast(1f)
+                    val segs = (ellipseSegments / 2).coerceAtLeast(14)
+                    val pts = FloatArray((segs + 1) * 2)
+                    for (i in 0..segs) {
+                        val theta = (PI + PI * i / segs).toFloat()
+                        pts[i * 2] = cx + rx * cos(theta)
+                        pts[i * 2 + 1] = maxY + ry * sin(theta)
+                    }
+                    listOf(pts)
+                }
+
+                ShapeType.DIAMOND -> {
+                    val cx = (minX + maxX) * 0.5f
+                    val cy = (minY + maxY) * 0.5f
+                    listOf(
+                        floatArrayOf(
+                            cx, minY,
+                            maxX, cy,
+                            cx, maxY,
+                            minX, cy,
+                            cx, minY,
+                        ),
+                    )
+                }
+
+                ShapeType.PARALLELOGRAM -> {
+                    val skew = (maxX - minX) * 0.22f
+                    listOf(
+                        floatArrayOf(
+                            minX + skew, minY,
+                            maxX, minY,
+                            maxX - skew, maxY,
+                            minX, maxY,
+                            minX + skew, minY,
+                        ),
+                    )
                 }
             }
         }
@@ -542,7 +657,7 @@ data class ShapeElement(
             var minY = Float.POSITIVE_INFINITY
             var maxX = Float.NEGATIVE_INFINITY
             var maxY = Float.NEGATIVE_INFINITY
-            val hasRot = kotlin.math.abs(rotationDeg) >= 0.01f
+            val hasRot = abs(rotationDeg) >= 0.01f
             val cx = (startX + endX) * 0.5f
             val cy = (startY + endY) * 0.5f
             val rad = if (hasRot) Math.toRadians(rotationDeg.toDouble()).toFloat() else 0f
@@ -562,6 +677,204 @@ data class ShapeElement(
                 }
             }
             if (!minX.isFinite()) return WorldBounds.EMPTY
+            return WorldBounds(minX - pad, minY - pad, maxX + pad, maxY + pad)
+        }
+    }
+}
+
+/**
+ * Vector text element (`typeTag = 3`) created when pasting text from Android's system clipboard.
+ * Fully selectable/movable/scalable/rotatable/recolorable via Lasso, persisted in `.nl`/`.wal`,
+ * and exported as searchable vector text in PDFs.
+ */
+data class TextElement(
+    override val id: String,
+    override val layerId: String,
+    val text: String,
+    val x: Float,
+    val y: Float,
+    override val widthWorld: Float = 260f,
+    val fontSizeWorld: Float = 18f,
+    override val colorArgb: Int = 0xFF1A1C1E.toInt(),
+    override val opacity: Float = 1f,
+    val rotationDeg: Float = 0f,
+    override val boundingBox: WorldBounds = computeTextBounds(
+        text = text,
+        x = x,
+        y = y,
+        boxWidthWorld = widthWorld,
+        fontSizeWorld = fontSizeWorld,
+        rotationDeg = rotationDeg,
+    ),
+    override val groupId: String? = null,
+) : Element() {
+    override val typeTag: Byte = TYPE_TEXT
+
+    fun withText(newText: String): TextElement = copy(
+        text = newText,
+        boundingBox = computeTextBounds(newText, x, y, widthWorld, fontSizeWorld, rotationDeg),
+    )
+
+    override fun cloneWithNewId(newId: String, targetLayerId: String): TextElement =
+        copy(id = newId, layerId = targetLayerId)
+
+    override fun withLayer(targetLayerId: String): TextElement =
+        copy(layerId = targetLayerId)
+
+    override fun withGroup(newGroupId: String?): TextElement =
+        copy(groupId = newGroupId)
+
+    override fun withOpacity(newOpacity: Float): TextElement =
+        copy(opacity = newOpacity.coerceIn(0.01f, 1f))
+
+    override fun withStyle(newColorArgb: Int?, newWidthWorld: Float?): TextElement {
+        val c = newColorArgb ?: colorArgb
+        // Map stroke width slider (when recoloring/resizing selection) smoothly to font size
+        val fs = if (newWidthWorld != null) {
+            (newWidthWorld * 4.5f).coerceIn(10f, 96f)
+        } else {
+            fontSizeWorld
+        }
+        return copy(
+            colorArgb = c,
+            fontSizeWorld = fs,
+            boundingBox = computeTextBounds(text, x, y, widthWorld, fs, rotationDeg),
+        )
+    }
+
+    override fun transformed(
+        dx: Float,
+        dy: Float,
+        scale: Float,
+        rotationRad: Float,
+        pivotX: Float,
+        pivotY: Float,
+    ): TextElement {
+        val safeScale = scale.coerceIn(0.25f, 8f)
+        val unrotH = computeUnrotatedHeight(text, widthWorld, fontSizeWorld)
+        val cx = x + widthWorld * 0.5f
+        val cy = y + unrotH * 0.5f
+
+        val cosR = cos(rotationRad)
+        val sinR = sin(rotationRad)
+        val rcx = (cx - pivotX) * safeScale
+        val rcy = (cy - pivotY) * safeScale
+        val ncx = pivotX + (rcx * cosR - rcy * sinR) + dx
+        val ncy = pivotY + (rcx * sinR + rcy * cosR) + dy
+
+        val newFontSize = (fontSizeWorld * safeScale).coerceIn(8f, 120f)
+        val newBoxW = (widthWorld * safeScale).coerceIn(60f, 1600f)
+        val newH = computeUnrotatedHeight(text, newBoxW, newFontSize)
+        val nx = ncx - newBoxW * 0.5f
+        val ny = ncy - newH * 0.5f
+        val nRot = rotationDeg + Math.toDegrees(rotationRad.toDouble()).toFloat()
+
+        return copy(
+            x = nx,
+            y = ny,
+            widthWorld = newBoxW,
+            fontSizeWorld = newFontSize,
+            rotationDeg = nRot,
+            boundingBox = computeTextBounds(text, nx, ny, newBoxW, newFontSize, nRot),
+        )
+    }
+
+    companion object {
+        const val LINE_HEIGHT_MULTIPLIER = 1.32f
+
+        /**
+         * Pure-Kotlin greedy word wrapper shared between bounds calculation, canvas rendering,
+         * and vector PDF export so line breaks stay consistent everywhere.
+         */
+        fun wrapLines(text: String, boxWidthWorld: Float, fontSizeWorld: Float): List<String> {
+            val safeFont = fontSizeWorld.coerceAtLeast(6f)
+            val approxCharW = safeFont * 0.56f
+            val maxCharsPerLine = (boxWidthWorld / approxCharW).toInt().coerceAtLeast(4)
+            val result = ArrayList<String>()
+            val paragraphs = text.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+
+            for (para in paragraphs) {
+                if (para.isEmpty()) {
+                    result.add("")
+                    continue
+                }
+                val words = para.split(' ')
+                val line = StringBuilder()
+                for (word in words) {
+                    if (line.isEmpty()) {
+                        if (word.length <= maxCharsPerLine) {
+                            line.append(word)
+                        } else {
+                            var start = 0
+                            while (start < word.length) {
+                                val end = min(start + maxCharsPerLine, word.length)
+                                val chunk = word.substring(start, end)
+                                if (end < word.length) result.add(chunk) else line.append(chunk)
+                                start = end
+                            }
+                        }
+                    } else if (line.length + 1 + word.length <= maxCharsPerLine) {
+                        line.append(' ').append(word)
+                    } else {
+                        result.add(line.toString())
+                        line.clear()
+                        if (word.length <= maxCharsPerLine) {
+                            line.append(word)
+                        } else {
+                            var start = 0
+                            while (start < word.length) {
+                                val end = min(start + maxCharsPerLine, word.length)
+                                val chunk = word.substring(start, end)
+                                if (end < word.length) result.add(chunk) else line.append(chunk)
+                                start = end
+                            }
+                        }
+                    }
+                }
+                if (line.isNotEmpty()) result.add(line.toString())
+            }
+            return if (result.isEmpty()) listOf("") else result
+        }
+
+        fun computeUnrotatedHeight(text: String, boxWidthWorld: Float, fontSizeWorld: Float): Float {
+            val lines = wrapLines(text, boxWidthWorld, fontSizeWorld)
+            val lineH = fontSizeWorld.coerceAtLeast(6f) * LINE_HEIGHT_MULTIPLIER
+            return (lines.size * lineH + fontSizeWorld * 0.4f).coerceAtLeast(lineH)
+        }
+
+        fun computeTextBounds(
+            text: String,
+            x: Float,
+            y: Float,
+            boxWidthWorld: Float,
+            fontSizeWorld: Float,
+            rotationDeg: Float,
+        ): WorldBounds {
+            val w = boxWidthWorld.coerceAtLeast(40f)
+            val h = computeUnrotatedHeight(text, w, fontSizeWorld)
+            val pad = 6f
+            if (abs(rotationDeg) < 0.01f) {
+                return WorldBounds(x - pad, y - pad, x + w + pad, y + h + pad)
+            }
+            val cx = x + w * 0.5f
+            val cy = y + h * 0.5f
+            val rad = Math.toRadians(rotationDeg.toDouble()).toFloat()
+            val cosR = cos(rad)
+            val sinR = sin(rad)
+            val cornersX = floatArrayOf(x, x + w, x + w, x)
+            val cornersY = floatArrayOf(y, y, y + h, y + h)
+            var minX = Float.POSITIVE_INFINITY
+            var minY = Float.POSITIVE_INFINITY
+            var maxX = Float.NEGATIVE_INFINITY
+            var maxY = Float.NEGATIVE_INFINITY
+            for (i in 0..3) {
+                val rx = cx + (cornersX[i] - cx) * cosR - (cornersY[i] - cy) * sinR
+                val ry = cy + (cornersX[i] - cx) * sinR + (cornersY[i] - cy) * cosR
+                if (rx < minX) minX = rx
+                if (rx > maxX) maxX = rx
+                if (ry < minY) minY = ry
+                if (ry > maxY) maxY = ry
+            }
             return WorldBounds(minX - pad, minY - pad, maxX + pad, maxY + pad)
         }
     }

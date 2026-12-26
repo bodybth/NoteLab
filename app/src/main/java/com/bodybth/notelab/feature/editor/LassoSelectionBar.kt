@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -20,9 +21,13 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileCopy
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -50,16 +55,23 @@ import com.bodybth.notelab.core.model.StrokeThickness
 import kotlin.math.roundToInt
 
 /**
- * Compact floating action bar anchored cleanly above or below the active Lasso selection box.
+ * Compact floating action bar anchored cleanly above or below the active Lasso selection box,
+ * with safe bottom clearance so it is never obscured by system navigation controls.
  */
 @Composable
 fun LassoSelectionBar(
     selectedCount: Int,
+    isGrouped: Boolean,
+    hasEditableText: Boolean,
     screenBounds: ScreenRect,
     containerWidthPx: Float,
     containerHeightPx: Float,
+    safeBottomInsetPx: Float,
     layers: List<Layer>,
     onOpenStyle: () -> Unit,
+    onEditText: () -> Unit,
+    onGroup: () -> Unit,
+    onUngroup: () -> Unit,
     onCopy: () -> Unit,
     onCut: () -> Unit,
     onDuplicate: () -> Unit,
@@ -69,19 +81,22 @@ fun LassoSelectionBar(
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
-    val barWidthPx = with(density) { 316.dp.toPx() }
+    val extraButtons = (if (isGrouped || selectedCount >= 2) 1 else 0) + (if (hasEditableText) 1 else 0)
+    val barWidthPx = with(density) { (304 + extraButtons * 38).dp.toPx() }
     val barHeightPx = with(density) { 46.dp.toPx() }
     val marginPx = with(density) { 12.dp.toPx() }
+    val bottomClearancePx = with(density) { 28.dp.toPx() } + safeBottomInsetPx
 
     val centerX = (screenBounds.left + screenBounds.right) * 0.5f
-    val xPx = (centerX - barWidthPx * 0.5f).coerceIn(marginPx, (containerWidthPx - barWidthPx - marginPx).coerceAtLeast(marginPx))
-    // Place above rotation handle if space permits, otherwise below selection box
+    val xPx = (centerX - barWidthPx * 0.5f)
+        .coerceIn(marginPx, (containerWidthPx - barWidthPx - marginPx).coerceAtLeast(marginPx))
     val aboveY = screenBounds.top - with(density) { 88.dp.toPx() }
     val belowY = screenBounds.bottom + with(density) { 14.dp.toPx() }
+    val maxY = (containerHeightPx - barHeightPx - bottomClearancePx).coerceAtLeast(marginPx)
     val yPx = if (aboveY >= marginPx) {
-        aboveY
+        aboveY.coerceAtMost(maxY)
     } else {
-        belowY.coerceIn(marginPx, (containerHeightPx - barHeightPx - marginPx).coerceAtLeast(marginPx))
+        belowY.coerceIn(marginPx, maxY)
     }
 
     var layerMenuExpanded by remember { mutableStateOf(false) }
@@ -99,11 +114,30 @@ fun LassoSelectionBar(
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Text(
-                text = "$selectedCount",
+                text = if (isGrouped) "G·$selectedCount" else "$selectedCount",
                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                 color = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.padding(horizontal = 6.dp),
             )
+            if (hasEditableText) {
+                IconButton(onClick = onEditText, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Filled.Edit, contentDescription = "Edit Text", modifier = Modifier.size(19.dp))
+                }
+            }
+            if (isGrouped) {
+                IconButton(onClick = onUngroup, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        Icons.Filled.LinkOff,
+                        contentDescription = "Ungroup",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
+            } else if (selectedCount >= 2) {
+                IconButton(onClick = onGroup, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Filled.Link, contentDescription = "Group", modifier = Modifier.size(19.dp))
+                }
+            }
             IconButton(onClick = onOpenStyle, modifier = Modifier.size(36.dp)) {
                 Icon(Icons.Filled.Palette, contentDescription = "Color & Thickness", modifier = Modifier.size(19.dp))
             }
@@ -154,44 +188,85 @@ fun LassoSelectionBar(
 }
 
 /**
- * Compact floating Paste pill shown when Lasso tool is active and cross-document clipboard has items.
+ * Compact floating Paste bar shown with safe bottom clearance (never hidden behind system nav buttons).
+ * Supports pasting both NoteLab internal vector elements AND external text from Android's clipboard.
  */
 @Composable
 fun LassoPastePill(
-    itemCount: Int,
-    onPaste: () -> Unit,
+    internalItemCount: Int,
+    hasSystemText: Boolean,
+    onPasteInternal: () -> Unit,
+    onPasteSystemText: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Surface(
+    Row(
         modifier = modifier
-            .clip(RoundedCornerShape(20.dp))
-            .clickable(onClick = onPaste),
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.primaryContainer,
-        shadowElevation = 6.dp,
+            .navigationBarsPadding()
+            .padding(bottom = 28.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Icon(
-                Icons.Filled.ContentPaste,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.size(18.dp),
-            )
-            Text(
-                text = "Paste ($itemCount)",
-                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
-            )
+        if (internalItemCount > 0) {
+            Surface(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(20.dp))
+                    .clickable(onClick = onPasteInternal),
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                shadowElevation = 6.dp,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.ContentPaste,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "Paste ($internalItemCount)",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+            }
+        }
+        if (hasSystemText) {
+            Surface(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(20.dp))
+                    .clickable(onClick = onPasteSystemText),
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                shadowElevation = 6.dp,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.TextFields,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "Paste Text",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                }
+            }
         }
     }
 }
 
 /**
- * Compact popover to recolor or change stroke thickness on all Lasso-selected elements in place.
+ * Compact popover to recolor or change stroke/text size on all Lasso-selected elements in place.
  */
 @Composable
 fun LassoStylePopover(
@@ -260,7 +335,7 @@ fun LassoStylePopover(
             }
 
             LabeledSlider(
-                label = "Thickness",
+                label = "Thickness / Size",
                 valueText = StrokeThickness.formatMmWithUnit(widthMm),
                 value = widthMm,
                 range = 0.15f..5.0f,

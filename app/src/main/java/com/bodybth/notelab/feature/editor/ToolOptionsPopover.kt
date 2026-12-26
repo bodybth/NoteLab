@@ -61,6 +61,7 @@ fun ToolOptionsPopover(
     autoShapeSnapEnabled: Boolean,
     clipboardHasContent: Boolean,
     clipboardItemCount: Int,
+    hasSystemClipboardText: Boolean,
     onUpdateBrush: ((BrushConfig) -> BrushConfig) -> Unit,
     onSelectQuickColor: (Int) -> Unit,
     onOpenColorPalette: () -> Unit,
@@ -75,6 +76,7 @@ fun ToolOptionsPopover(
     onSelectLaserMode: (LaserMode) -> Unit,
     onSelectLaserColor: (Int) -> Unit,
     onLassoPaste: () -> Unit,
+    onPasteSystemText: () -> Unit,
     onClearPage: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
@@ -241,7 +243,7 @@ fun ToolOptionsPopover(
 
                 ToolType.LASSO -> {
                     Text(
-                        text = "Draw a freehand loop around strokes or shapes to move, scale, rotate, recolor, copy, or move between layers.",
+                        text = "Draw a loop around elements—or tap any grouped object, shape, or text—to move, scale, rotate, group, recolor, or copy.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -256,6 +258,19 @@ fun ToolOptionsPopover(
                             Icon(Icons.Filled.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
                             Text("Paste ($clipboardItemCount item${if (clipboardItemCount == 1) "" else "s"})")
+                        }
+                    }
+                    if (hasSystemClipboardText) {
+                        FilledTonalButton(
+                            onClick = {
+                                onPasteSystemText()
+                                onDismiss()
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Filled.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Paste Text from Clipboard")
                         }
                     }
                 }

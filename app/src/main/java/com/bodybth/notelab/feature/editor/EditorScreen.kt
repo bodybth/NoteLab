@@ -1,5 +1,7 @@
 package com.bodybth.notelab.feature.editor
 
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.view.Window
@@ -10,14 +12,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
@@ -48,9 +49,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import androidx.core.content.FileProvider
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -60,6 +58,7 @@ import com.bodybth.notelab.core.model.BrowsingMode
 import com.bodybth.notelab.core.model.DockEdge
 import com.bodybth.notelab.core.model.DocumentMode
 import com.bodybth.notelab.core.model.PdfImportMode
+import com.bodybth.notelab.core.model.ToolType
 import com.bodybth.notelab.core.pdf.ExportResult
 import com.bodybth.notelab.core.storage.WalRecord
 import com.bodybth.notelab.feature.settings.SettingsScreen
@@ -67,7 +66,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * Unified Phase 1 + Phase 2 Editor Screen supporting both Infinite Canvas and Multi-Page PDFs.
+ * Unified Editor Screen supporting Infinite Canvas, Multi-Page PDFs, and Traditional Notebooks.
  * Hosts [NoteCanvasView] inside [AndroidView] with zero Compose recomposition during `ACTION_MOVE`.
  */
 @Composable
@@ -89,6 +88,18 @@ fun EditorScreen(
 
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameDraft by remember { mutableStateOf("") }
+
+    // TextElement edit dialog state (triggered from Lasso selection bar)
+    var showEditTextDialog by remember { mutableStateOf(false) }
+    var editTextDraft by remember { mutableStateOf("") }
+
+    // Android system clipboard text observation for pasting external copied text onto the canvas
+    var systemClipboardText by remember { mutableStateOf<String?>(null) }
+    val refreshSystemClipboard = remember(context) {
+        {
+            systemClipboardText = readSystemClipboardText(context)
+        }
+    }
 
     // External PDF import state inside AddPageDialog
     var externalAddPdfUri by remember { mutableStateOf<Uri?>(null) }
@@ -148,17 +159,34 @@ fun EditorScreen(
         }
     }
 
-    // Flush atomic page snapshots on Activity.onPause() for zero data loss
-    DisposableEffect(lifecycleOwner) {
+    // Flush atomic page snapshots on Activity.onPause(), and refresh system clipboard on resume
+    DisposableEffect(lifecycleOwner, context) {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
+            refreshSystemClipboard()
+        }
+        clipboard?.addPrimaryClipChangedListener(clipListener)
+        refreshSystemClipboard()
+
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) {
-                viewModel.flushAllSnapshotsNow()
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> viewModel.flushAllSnapshotsNow()
+                Lifecycle.Event.ON_RESUME -> refreshSystemClipboard()
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            clipboard?.removePrimaryClipChangedListener(clipListener)
             lifecycleOwner.lifecycle.removeObserver(observer)
             viewModel.flushAllSnapshotsNow()
+        }
+    }
+
+    // Also refresh clipboard when switching to Lasso or opening Tool Options
+    LaunchedEffect(uiState.toolState.toolType, uiState.activePopover) {
+        if (uiState.toolState.toolType == ToolType.LASSO || uiState.activePopover == ActivePopover.TOOL_OPTIONS) {
+            refreshSystemClipboard()
         }
     }
 
@@ -172,26 +200,7 @@ fun EditorScreen(
         }
     }
 
-    // Automatic Immersive Sticky Mode: hide Android system navigation bar whenever Wrist Guard
-    // OR general Editor Immersive Mode is enabled, and cleanly restore on disable or exit.
     val hideSystemNavBars = uiState.settings.wristGuardEnabled || uiState.settings.editorImmersiveMode
-    DisposableEffect(window, hideSystemNavBars) {
-        val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
-        if (controller != null) {
-            if (hideSystemNavBars) {
-                controller.systemBarsBehavior =
-                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                controller.hide(WindowInsetsCompat.Type.navigationBars())
-            } else {
-                controller.show(WindowInsetsCompat.Type.navigationBars())
-            }
-        }
-        onDispose {
-            if (controller != null && hideSystemNavBars) {
-                controller.show(WindowInsetsCompat.Type.navigationBars())
-            }
-        }
-    }
 
     var liveWristGuardRect by remember { mutableStateOf<com.bodybth.notelab.core.engine.ScreenRect?>(null) }
 
@@ -203,6 +212,23 @@ fun EditorScreen(
     }
 
     val clipboardHasContent by com.bodybth.notelab.core.engine.NoteLabClipboard.hasContent.collectAsStateWithLifecycle()
+
+    val pasteSystemTextAction: () -> Unit = {
+        val latest = readSystemClipboardText(context) ?: systemClipboardText
+        systemClipboardText = latest
+        if (!latest.isNullOrBlank()) {
+            viewModel.selectTool(ToolType.LASSO)
+            val pasted = canvasViewRef?.pasteExternalText(
+                rawText = latest,
+                colorArgb = uiState.toolState.penConfig.colorArgb,
+            ) == true
+            if (pasted) {
+                viewModel.setStatusMessage("Pasted text onto canvas")
+            }
+        } else {
+            viewModel.setStatusMessage("System clipboard has no text to paste")
+        }
+    }
 
     // Push tool changes imperatively to NoteCanvasView
     LaunchedEffect(uiState.toolState, canvasViewRef) {
@@ -223,11 +249,6 @@ fun EditorScreen(
             laserColorArgb = ts.laserColorArgb,
             zoomLocked = ts.zoomLocked,
         )
-    }
-
-    // Push Zoom Box state imperatively to NoteCanvasView
-    LaunchedEffect(uiState.zoomBoxState, canvasViewRef) {
-        canvasViewRef?.setZoomBoxState(uiState.zoomBoxState)
     }
 
     // Push user settings imperatively to NoteCanvasView
@@ -323,8 +344,8 @@ fun EditorScreen(
             canRedo = uiState.canRedo,
             wristGuardEnabled = uiState.settings.wristGuardEnabled,
             floatingDockVisible = uiState.settings.showFloatingPenDock,
-            zoomBoxEnabled = uiState.zoomBoxState.isEnabled,
             layersPanelOpen = uiState.layersPanelOpen,
+            hasSystemClipboardText = !systemClipboardText.isNullOrBlank(),
             dockEdge = toolbarEdge,
             onBack = {
                 viewModel.flushAllSnapshotsNow()
@@ -337,7 +358,6 @@ fun EditorScreen(
             onUndo = { canvasViewRef?.undo() },
             onRedo = { canvasViewRef?.redo() },
             onToolTap = viewModel::onToolTapped,
-            onToggleZoomBox = viewModel::toggleZoomBox,
             onToggleLayersPanel = {
                 canvasViewRef?.getCurrentPageLayers()?.let { (layers, activeId) ->
                     viewModel.onLayersChanged(layers, activeId)
@@ -347,6 +367,7 @@ fun EditorScreen(
             onToggleZoomLock = viewModel::toggleZoomLock,
             onToggleWristGuard = viewModel::toggleWristGuard,
             onToggleFloatingDock = viewModel::toggleFloatingPenDock,
+            onPasteSystemText = pasteSystemTextAction,
             onOpenSettings = { viewModel.openPopover(ActivePopover.SETTINGS) },
             onOpenJumpToPage = { viewModel.openPopover(ActivePopover.JUMP_TO_PAGE) },
             onOpenOverview = { viewModel.openPopover(ActivePopover.DOCUMENT_OVERVIEW) },
@@ -381,7 +402,7 @@ fun EditorScreen(
 
             // Compute safe insets inside canvasArea depending on toolbar edge and immersive mode
             val statusTopPx = if (toolbarEdge == DockEdge.TOP) 0f else WindowInsets.statusBars.getTop(density).toFloat()
-            val navBottomPx = if (hideSystemNavBars || toolbarEdge == DockEdge.BOTTOM || uiState.zoomBoxState.isEnabled) {
+            val navBottomPx = if (hideSystemNavBars || toolbarEdge == DockEdge.BOTTOM) {
                 0f
             } else {
                 WindowInsets.navigationBars.getBottom(density).toFloat()
@@ -437,12 +458,15 @@ fun EditorScreen(
                                 override fun onLassoSelectionChanged(
                                     selectedCount: Int,
                                     screenBounds: com.bodybth.notelab.core.engine.ScreenRect?,
+                                    isGrouped: Boolean,
+                                    editableText: com.bodybth.notelab.core.model.TextElement?,
                                 ) {
-                                    viewModel.onLassoSelectionChanged(selectedCount, screenBounds)
-                                }
-
-                                override fun onZoomBoxStateChanged(state: com.bodybth.notelab.core.engine.ZoomBoxState) {
-                                    viewModel.updateZoomBoxState(state)
+                                    viewModel.onLassoSelectionChanged(
+                                        selectedCount = selectedCount,
+                                        screenBounds = screenBounds,
+                                        isGrouped = isGrouped,
+                                        editableText = editableText,
+                                    )
                                 }
 
                                 override fun onBlockedByLayerState(message: String) {
@@ -500,8 +524,8 @@ fun EditorScreen(
                 CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
             }
 
-            // Two-Layer Bulletproof Capacitive Wrist Guard Shield (docked flush against physical edge)
-            if (uiState.settings.wristGuardEnabled && !uiState.zoomBoxState.isEnabled) {
+            // Capacitive Wrist Guard Shield (docked flush against physical edge)
+            if (uiState.settings.wristGuardEnabled) {
                 WristGuardOverlay(
                     edge = uiState.settings.wristGuardEdge,
                     sizeDp = uiState.settings.wristGuardSizeDp,
@@ -539,11 +563,28 @@ fun EditorScreen(
             if (uiState.lassoSelectedCount > 0 && lassoBounds != null) {
                 LassoSelectionBar(
                     selectedCount = uiState.lassoSelectedCount,
+                    isGrouped = uiState.lassoIsGrouped,
+                    hasEditableText = uiState.lassoEditableText != null,
                     screenBounds = lassoBounds,
                     containerWidthPx = containerWidthPx,
                     containerHeightPx = containerHeightPx,
+                    safeBottomInsetPx = navBottomPx,
                     layers = uiState.activePageLayers,
                     onOpenStyle = { viewModel.openPopover(ActivePopover.LASSO_STYLE) },
+                    onEditText = {
+                        uiState.lassoEditableText?.let { textEl ->
+                            editTextDraft = textEl.text
+                            showEditTextDialog = true
+                        }
+                    },
+                    onGroup = {
+                        canvasViewRef?.lassoGroup()
+                        viewModel.setStatusMessage("Grouped ${uiState.lassoSelectedCount} items")
+                    },
+                    onUngroup = {
+                        canvasViewRef?.lassoUngroup()
+                        viewModel.setStatusMessage("Ungrouped selection")
+                    },
                     onCopy = {
                         canvasViewRef?.lassoCopy()
                         viewModel.setStatusMessage("Copied ${uiState.lassoSelectedCount} item(s)")
@@ -559,15 +600,16 @@ fun EditorScreen(
                     modifier = Modifier.zIndex(7f),
                 )
             } else if (
-                uiState.toolState.toolType == com.bodybth.notelab.core.model.ToolType.LASSO &&
-                clipboardHasContent
+                uiState.toolState.toolType == ToolType.LASSO &&
+                (clipboardHasContent || !systemClipboardText.isNullOrBlank())
             ) {
                 LassoPastePill(
-                    itemCount = com.bodybth.notelab.core.engine.NoteLabClipboard.itemCount,
-                    onPaste = { canvasViewRef?.lassoPaste() },
+                    internalItemCount = if (clipboardHasContent) com.bodybth.notelab.core.engine.NoteLabClipboard.itemCount else 0,
+                    hasSystemText = !systemClipboardText.isNullOrBlank(),
+                    onPasteInternal = { canvasViewRef?.lassoPaste() },
+                    onPasteSystemText = pasteSystemTextAction,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(bottom = 18.dp)
                         .zIndex(7f),
                 )
             }
@@ -607,6 +649,7 @@ fun EditorScreen(
                     autoShapeSnapEnabled = uiState.settings.autoShapeSnapEnabled,
                     clipboardHasContent = clipboardHasContent,
                     clipboardItemCount = com.bodybth.notelab.core.engine.NoteLabClipboard.itemCount,
+                    hasSystemClipboardText = !systemClipboardText.isNullOrBlank(),
                     onUpdateBrush = viewModel::updateActiveBrush,
                     onSelectQuickColor = viewModel::applyColorToActiveTool,
                     onOpenColorPalette = { viewModel.openPopover(ActivePopover.COLOR_PALETTE) },
@@ -621,6 +664,7 @@ fun EditorScreen(
                     onSelectLaserMode = viewModel::setLaserMode,
                     onSelectLaserColor = viewModel::setLaserColor,
                     onLassoPaste = { canvasViewRef?.lassoPaste() },
+                    onPasteSystemText = pasteSystemTextAction,
                     onClearPage = { canvasViewRef?.clearCurrentPage() },
                     onDismiss = viewModel::dismissPopovers,
                     modifier = Modifier
@@ -680,43 +724,22 @@ fun EditorScreen(
         }
     }
 
-    val canvasWithOptionalZoomBox: @Composable (Modifier) -> Unit = { containerMod ->
-        Column(modifier = containerMod) {
-            canvasArea(Modifier.weight(1f).fillMaxWidth())
-            if (uiState.zoomBoxState.isEnabled) {
-                ZoomBoxPanel(
-                    hostCanvasView = canvasViewRef,
-                    zoomBoxState = uiState.zoomBoxState,
-                    toolState = uiState.toolState,
-                    settings = uiState.settings,
-                    hideNavBarPadding = hideSystemNavBars || toolbarEdge == DockEdge.BOTTOM,
-                    onZoomChange = { z -> viewModel.zoomBoxChangeZoom(z, canvasViewRef?.getDocumentClampBounds()) },
-                    onStepLeft = { viewModel.zoomBoxStepLeft(canvasViewRef?.getDocumentClampBounds()) },
-                    onStepRight = { viewModel.zoomBoxStepRight(canvasViewRef?.getDocumentClampBounds()) },
-                    onCarriageReturn = { viewModel.zoomBoxCarriageReturn(canvasViewRef?.getDocumentClampBounds()) },
-                    onToggleAutoAdvance = viewModel::zoomBoxToggleAutoAdvance,
-                    onClose = viewModel::toggleZoomBox,
-                )
-            }
-        }
-    }
-
     Box(modifier = Modifier.fillMaxSize()) {
         when (toolbarEdge) {
             DockEdge.TOP -> Column(modifier = Modifier.fillMaxSize()) {
                 toolbarContent()
-                canvasWithOptionalZoomBox(Modifier.weight(1f).fillMaxWidth())
+                canvasArea(Modifier.weight(1f).fillMaxWidth())
             }
             DockEdge.BOTTOM -> Column(modifier = Modifier.fillMaxSize()) {
-                canvasWithOptionalZoomBox(Modifier.weight(1f).fillMaxWidth())
+                canvasArea(Modifier.weight(1f).fillMaxWidth())
                 toolbarContent()
             }
             DockEdge.LEFT -> Row(modifier = Modifier.fillMaxSize()) {
                 toolbarContent()
-                canvasWithOptionalZoomBox(Modifier.weight(1f).fillMaxSize())
+                canvasArea(Modifier.weight(1f).fillMaxSize())
             }
             DockEdge.RIGHT -> Row(modifier = Modifier.fillMaxSize()) {
-                canvasWithOptionalZoomBox(Modifier.weight(1f).fillMaxSize())
+                canvasArea(Modifier.weight(1f).fillMaxSize())
                 toolbarContent()
             }
         }
@@ -789,12 +812,13 @@ fun EditorScreen(
             )
         }
 
-        // Status snackbar (with Undo button for single or batch soft-deleted pages!)
+        // Status snackbar (with safe bottom clearance above system nav buttons)
         uiState.statusMessage?.let { msg ->
             Snackbar(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(16.dp)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 24.dp)
                     .zIndex(25f),
                 action = if (uiState.hasUndoableDeletedPages) {
                     {
@@ -971,4 +995,49 @@ fun EditorScreen(
             },
         )
     }
+
+    // Selected TextElement Edit Dialog
+    if (showEditTextDialog) {
+        AlertDialog(
+            onDismissRequest = { showEditTextDialog = false },
+            title = { Text("Edit Text") },
+            text = {
+                OutlinedTextField(
+                    value = editTextDraft,
+                    onValueChange = { editTextDraft = it },
+                    label = { Text("Text") },
+                    minLines = 2,
+                    maxLines = 8,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        canvasViewRef?.updateSelectedTextElement(editTextDraft)
+                        showEditTextDialog = false
+                    },
+                ) {
+                    Text("Apply")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEditTextDialog = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+}
+
+private fun readSystemClipboardText(context: Context): String? {
+    return runCatching {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            ?: return null
+        if (!clipboard.hasPrimaryClip()) return null
+        val clip = clipboard.primaryClip ?: return null
+        if (clip.itemCount <= 0) return null
+        val text = clip.getItemAt(0)?.coerceToText(context)?.toString()?.trim()
+        text?.takeIf { it.isNotEmpty() }
+    }.getOrNull()
 }

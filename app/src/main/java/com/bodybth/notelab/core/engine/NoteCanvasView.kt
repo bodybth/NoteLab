@@ -67,20 +67,14 @@ class NoteCanvasView @JvmOverloads constructor(
         fun onPdfSourceMissing(sourceUriOrPath: String)
         fun onAutoAppendNewPage() {}
         fun onLayersChanged(pageId: String, layers: List<Layer>, activeLayerId: String) {}
-        fun onLassoSelectionChanged(selectedCount: Int, screenBounds: ScreenRect?) {}
-        fun onZoomBoxStateChanged(state: ZoomBoxState) {}
+        fun onLassoSelectionChanged(
+            selectedCount: Int,
+            screenBounds: ScreenRect?,
+            isGrouped: Boolean,
+            editableText: com.bodybth.notelab.core.model.TextElement?,
+        ) {}
         fun onBlockedByLayerState(message: String) {}
     }
-
-    data class PageTargetInfo(
-        val pageId: String,
-        val originDocX: Float,
-        val originDocY: Float,
-        val isDarkPaper: Boolean,
-        val activeLayer: Layer?,
-        val editableLayerIds: Set<String>,
-        val blockedMessage: String?,
-    )
 
     private class PageInkEntry(
         val pageId: String,
@@ -197,19 +191,10 @@ class NoteCanvasView @JvmOverloads constructor(
     private var shapeStartLocalX: Float = 0f
     private var shapeStartLocalY: Float = 0f
 
-    // Zoom Box target frame drag/resize on main canvas
-    private enum class ZoomBoxDragMode { NONE, MOVE, RESIZE }
-    private var zoomBoxDragMode: ZoomBoxDragMode = ZoomBoxDragMode.NONE
-    private var zoomBoxDragLastDocX: Float = 0f
-    private var zoomBoxDragLastDocY: Float = 0f
-
     // Inertial fling scroller
     private val scroller = OverScroller(context)
     private var lastFlingX: Int = 0
     private var lastFlingY: Int = 0
-
-    // Optional external invalidate callback (for live Zoom Box panel repaint)
-    var onSceneMutated: (() -> Unit)? = null
 
     private val touchController = TouchInputController(
         object : TouchInputController.Callbacks {
@@ -226,11 +211,6 @@ class NoteCanvasView @JvmOverloads constructor(
 
                 val docX = viewport.screenToWorldX(screenX)
                 val docY = viewport.screenToWorldY(screenY)
-
-                // Check if user grabbed the Zoom Box target frame on the main canvas
-                if (overlay.zoomBox.isEnabled && tryBeginZoomBoxFrameDrag(screenX, screenY, docX, docY)) {
-                    return
-                }
 
                 // Laser Pointer is strictly transient & works even over locked/hidden layers
                 if (activeTool == ToolType.LASER) {
@@ -256,11 +236,6 @@ class NoteCanvasView @JvmOverloads constructor(
                 lastInputEventTimeMs = eventTimeMs
                 val docX = viewport.screenToWorldX(screenX)
                 val docY = viewport.screenToWorldY(screenY)
-
-                if (zoomBoxDragMode != ZoomBoxDragMode.NONE) {
-                    updateZoomBoxFrameDrag(docX, docY)
-                    return
-                }
 
                 if (activeTool == ToolType.LASER) {
                     overlay.nowMs = SystemClock.uptimeMillis()
@@ -303,13 +278,6 @@ class NoteCanvasView @JvmOverloads constructor(
                 lastInputEventTimeMs = eventTimeMs
                 cancelShapeSnapTimer()
 
-                if (zoomBoxDragMode != ZoomBoxDragMode.NONE) {
-                    zoomBoxDragMode = ZoomBoxDragMode.NONE
-                    engineListener?.onZoomBoxStateChanged(overlay.zoomBox)
-                    invalidate()
-                    return
-                }
-
                 if (activeTool == ToolType.LASER) {
                     overlay.laser.end()
                     postInvalidateOnAnimation()
@@ -332,7 +300,6 @@ class NoteCanvasView @JvmOverloads constructor(
 
             override fun onStrokeCancel() {
                 cancelShapeSnapTimer()
-                zoomBoxDragMode = ZoomBoxDragMode.NONE
                 snappedFromHandwriting = false
                 if (activeTool == ToolType.LASER) {
                     overlay.laser.end()
@@ -406,7 +373,6 @@ class NoteCanvasView @JvmOverloads constructor(
                     if (erasedPageId.isNotEmpty()) {
                         engineListener?.onWalEvent(erasedPageId, walRecord)
                     }
-                    onSceneMutated?.invoke()
                 }
                 invalidate()
             }
@@ -519,6 +485,9 @@ class NoteCanvasView @JvmOverloads constructor(
         isFocusable = true
         isFocusableInTouchMode = true
         setWillNotDraw(false)
+        touchController.guardEdgeBufferPx = 16f * density
+        touchController.antiTeleportJumpPx = 110f * density
+        touchController.antiTeleportWindowMs = 40L
     }
 
     fun attachDependencies(
@@ -537,7 +506,6 @@ class NoteCanvasView @JvmOverloads constructor(
                 pdfController = pdfController,
                 onTileReady = {
                     postInvalidateOnAnimation()
-                    onSceneMutated?.invoke()
                 },
             )
         }
@@ -664,8 +632,7 @@ class NoteCanvasView @JvmOverloads constructor(
         if (smartDarkMode != enabled) {
             smartDarkMode = enabled
             invalidate()
-            onSceneMutated?.invoke()
-        }
+            }
     }
 
     fun jumpToPage(pageIndex: Int, preserveZoom: Boolean = false) {
@@ -697,7 +664,6 @@ class NoteCanvasView @JvmOverloads constructor(
     fun invalidatePdfPageTiles(pageId: String) {
         pdfTileCache?.invalidatePage(pageId)
         invalidate()
-        onSceneMutated?.invoke()
     }
 
     fun buildSnapshotForPage(pageId: String): PageSnapshot? {
@@ -787,134 +753,7 @@ class NoteCanvasView @JvmOverloads constructor(
         }
     }
 
-    // ---- Zoom Box API ----
-
-    fun setZoomBoxState(state: ZoomBoxState) {
-        var next = state
-        if (next.isEnabled && !overlay.zoomBox.isEnabled && width > 0 && height > 0) {
-            // Initialize target box neatly near the top-center of current viewport
-            val visLeft = viewport.screenToWorldX(width * 0.12f)
-            val visTop = viewport.screenToWorldY(height * 0.18f)
-            val frameW = (width * 0.55f / viewport.zoom).coerceIn(ZoomBoxState.MIN_FRAME_WIDTH, ZoomBoxState.MAX_FRAME_WIDTH)
-            val frameH = (frameW * 0.36f).coerceIn(ZoomBoxState.MIN_FRAME_HEIGHT, ZoomBoxState.MAX_FRAME_HEIGHT)
-            next = next.copy(
-                targetBounds = WorldBounds(visLeft, visTop, visLeft + frameW, visTop + frameH),
-                rowStartLeft = visLeft,
-            )
-            if (isMultiPageMode) {
-                next = next.clampToBounds(layoutEngine.totalDocumentBounds)
-            }
-            engineListener?.onZoomBoxStateChanged(next)
-        }
-        overlay.zoomBox = next
-        invalidate()
-    }
-
-    fun getZoomBoxState(): ZoomBoxState = overlay.zoomBox
-
-    fun getDocumentClampBounds(): WorldBounds? =
-        if (isMultiPageMode && layoutEngine.pageCount > 0) layoutEngine.totalDocumentBounds else null
-
-    /**
-     * Renders the exact world/document region inside [targetBounds] into the magnified Zoom Box
-     * hardware canvas, reusing NoteCanvasView's renderer, PDF tiles, vector templates, and layers.
-     */
-    fun renderRegionIntoZoomBox(
-        canvas: Canvas,
-        panelWidth: Int,
-        panelHeight: Int,
-        targetBounds: WorldBounds,
-    ) {
-        val activeRenderer = renderer ?: return
-        if (panelWidth <= 0 || panelHeight <= 0 || targetBounds.width <= 1f || targetBounds.height <= 1f) return
-        val scaleX = panelWidth / targetBounds.width
-        val scaleY = panelHeight / targetBounds.height
-        val zoom = min(scaleX, scaleY)
-        val zbViewport = ViewportState(
-            viewportX = targetBounds.left,
-            viewportY = targetBounds.top,
-            zoom = zoom,
-        )
-        val emptyActive = ActiveStrokeState()
-        val emptyEraser = EraserCursorState()
-        val emptyOverlay = Phase4OverlayState()
-        val tmpStats = RenderStats()
-
-        if (isMultiPageMode) {
-            val surround = if (smartDarkMode || canvasBackgroundColor == DARK_CANVAS_BG) {
-                PDF_SURROUND_DARK
-            } else {
-                PDF_SURROUND_LIGHT
-            }
-            activeRenderer.renderMultiPageDocument(
-                canvas = canvas,
-                viewWidth = panelWidth,
-                viewHeight = panelHeight,
-                viewport = zbViewport,
-                layoutEngine = layoutEngine,
-                primaryPdfSource = primaryPdfSource,
-                pdfTileCache = pdfTileCache,
-                smartDarkMode = smartDarkMode,
-                pageGridProvider = { pageId ->
-                    val existing = pageInkCache[pageId]
-                    if (existing == null) ensurePageInkLoaded(pageId)
-                    existing?.spatialGrid
-                },
-                pageLayersProvider = { pageId -> pageInkCache[pageId]?.layers },
-                totalLoadedStrokes = 0,
-                activeStroke = emptyActive,
-                eraserCursor = emptyEraser,
-                overlay = emptyOverlay,
-                hiddenElementIds = emptySet(),
-                surroundColor = surround,
-                statsOut = tmpStats,
-            )
-        } else {
-            activeRenderer.renderInfiniteCanvas(
-                canvas = canvas,
-                viewWidth = panelWidth,
-                viewHeight = panelHeight,
-                viewport = zbViewport,
-                spatialGrid = infiniteSpatialGrid,
-                layers = infiniteLayers,
-                layersVersion = infiniteLayersVersion,
-                totalStrokes = infiniteElementsById.size,
-                activeStroke = emptyActive,
-                eraserCursor = emptyEraser,
-                overlay = emptyOverlay,
-                hiddenElementIds = emptySet(),
-                backgroundColor = canvasBackgroundColor,
-                statsOut = tmpStats,
-            )
-        }
-    }
-
-    fun findTargetPageInfoForDocPoint(docX: Float, docY: Float): PageTargetInfo? {
-        val target = resolveTargetPage(docX, docY) ?: return null
-        val layers = getLayersForPage(target.pageId)
-        val activeLayer = resolveActiveLayerForPage(target.pageId, layers)
-        val blockedMsg = when {
-            activeLayer == null -> null
-            activeLayer.isLocked -> "Active layer is locked"
-            !activeLayer.isVisible -> "Active layer is hidden"
-            else -> null
-        }
-        return PageTargetInfo(
-            pageId = target.pageId,
-            originDocX = target.originDocX,
-            originDocY = target.originDocY,
-            isDarkPaper = target.isDarkPaper,
-            activeLayer = activeLayer,
-            editableLayerIds = layers.filter { it.isEditable }.map { it.id }.toSet(),
-            blockedMessage = blockedMsg,
-        )
-    }
-
-    fun reportBlockedByLayerState(message: String) {
-        engineListener?.onBlockedByLayerState(message)
-    }
-
-    fun commitExternalElement(pageId: String, element: Element) {
+    private fun commitExternalElement(pageId: String, element: Element) {
         if (isMultiPageMode) {
             val entry = getOrCreateInkEntry(pageId)
             entry.elementsById[element.id] = element
@@ -936,48 +775,7 @@ class NoteCanvasView @JvmOverloads constructor(
         if (element is StrokeElement) {
             maybeTriggerAutoAddPage(pageId, element.boundingBox.bottom)
         }
-        onSceneMutated?.invoke()
         invalidate()
-    }
-
-    fun performExternalEraseAtDocPoint(docX: Float, docY: Float, worldRadius: Float) {
-        performEraseAtDocPoint(docX, docY, worldRadius)
-        invalidate()
-    }
-
-    fun finishExternalEraseBatch() {
-        if (eraseInitialRemovedById.isEmpty()) return
-        val removedList = eraseInitialRemovedById.values.toList()
-        val addedList = eraseCurrentCreatedById.values.toList()
-        val erasedPageId = if (isMultiPageMode) currentErasePageId else infinitePageId
-        eraseInitialRemovedById.clear()
-        eraseCreatedIds.clear()
-        eraseCurrentCreatedById.clear()
-        currentErasePageId = ""
-
-        val action = CanvasAction.ReplaceElements(removed = removedList, added = addedList)
-        val walRecord = WalRecord.ReplaceElements(
-            removeIds = removedList.map { it.id },
-            addElements = addedList,
-        )
-        if (isMultiPageMode && erasedPageId.isNotEmpty()) {
-            recordMultiPageAction(erasedPageId, action)
-        } else {
-            infiniteUndoRedo.record(action)
-        }
-        notifyHistoryChanged()
-        if (erasedPageId.isNotEmpty()) {
-            engineListener?.onWalEvent(erasedPageId, walRecord)
-        }
-        onSceneMutated?.invoke()
-        invalidate()
-    }
-
-    fun beginExternalEraseBatch() {
-        eraseInitialRemovedById.clear()
-        eraseCreatedIds.clear()
-        eraseCurrentCreatedById.clear()
-        currentErasePageId = ""
     }
 
     // ---- Multi-Layer Management API ----
@@ -1069,20 +867,15 @@ class NoteCanvasView @JvmOverloads constructor(
         val pageId = getCurrentPageId()
         if (pageId.isEmpty()) return
         val prev = getLayersForPage(pageId)
-        val targetBelow = LayerOperations.mergeDownTarget(prev, layerId, pageId) ?: return
-        val (nextLayers, deleted) = LayerOperations.deleteLayer(prev, layerId, pageId)
-        if (!deleted) return
-
         val elements = getElementsMapForPage(pageId)
-        val movedOriginals = elements.values.filter { it.layerId == layerId }
-        val movedUpdated = movedOriginals.map { it.withLayer(targetBelow.id) }
-        activeLayerIdByPage[pageId] = targetBelow.id
+        val merged = LayerOperations.mergeDown(prev, elements.values, layerId, pageId) ?: return
+        activeLayerIdByPage[pageId] = merged.targetLayerId
         commitLayerChange(
             pageId = pageId,
             prevLayers = prev,
-            nextLayers = nextLayers,
-            removedElements = movedOriginals,
-            addedElements = movedUpdated,
+            nextLayers = merged.nextLayers,
+            removedElements = merged.removedElements,
+            addedElements = merged.addedElements,
         )
     }
 
@@ -1172,7 +965,6 @@ class NoteCanvasView @JvmOverloads constructor(
                 ),
             )
         }
-        onSceneMutated?.invoke()
         invalidate()
     }
 
@@ -1212,14 +1004,96 @@ class NoteCanvasView @JvmOverloads constructor(
         val originals = overlay.lasso.originalElements
         if (originals.isEmpty()) return
         val offset = 28f / viewport.zoom.coerceIn(0.5f, 4f)
+        val groupRemap = HashMap<String, String>()
         val clones = originals.map { el ->
+            val remappedGroup = el.groupId?.let { oldGid ->
+                groupRemap.getOrPut(oldGid) { "grp_${UUID.randomUUID().toString().take(8)}" }
+            }
             el.cloneWithNewId(newId = UUID.randomUUID().toString(), targetLayerId = el.layerId)
+                .withGroup(remappedGroup)
                 .transformed(dx = offset, dy = offset, scale = 1f, rotationRad = 0f, pivotX = 0f, pivotY = 0f)
         }
         applyElementReplacement(pageId, removed = emptyList(), added = clones)
         overlay.lasso.setSelection(pageId, clones)
         notifyLassoSelectionScreenBounds()
         invalidate()
+    }
+
+    fun lassoGroup() {
+        val pageId = overlay.lasso.selectedPageId ?: return
+        val originals = overlay.lasso.originalElements
+        if (originals.size < 2) return
+        val newGroupId = "grp_${UUID.randomUUID().toString().take(8)}"
+        val grouped = originals.map { it.withGroup(newGroupId) }
+        applyElementReplacement(pageId, removed = originals, added = grouped)
+        overlay.lasso.setSelection(pageId, grouped)
+        notifyLassoSelectionScreenBounds()
+        invalidate()
+    }
+
+    fun lassoUngroup() {
+        val pageId = overlay.lasso.selectedPageId ?: return
+        val originals = overlay.lasso.originalElements
+        if (originals.isEmpty()) return
+        val ungrouped = originals.map { it.withGroup(null) }
+        applyElementReplacement(pageId, removed = originals, added = ungrouped)
+        overlay.lasso.setSelection(pageId, ungrouped)
+        notifyLassoSelectionScreenBounds()
+        invalidate()
+    }
+
+    fun updateSelectedTextElement(newText: String) {
+        val pageId = overlay.lasso.selectedPageId ?: return
+        val currentTextEl = overlay.lasso.singleSelectedTextElement ?: return
+        val trimmed = newText.trim()
+        if (trimmed.isEmpty()) {
+            lassoDelete()
+            return
+        }
+        val updated = currentTextEl.withText(trimmed)
+        applyElementReplacement(pageId, removed = listOf(currentTextEl), added = listOf(updated))
+        overlay.lasso.setSelection(pageId, listOf(updated))
+        notifyLassoSelectionScreenBounds()
+        invalidate()
+    }
+
+    fun pasteExternalText(rawText: String, colorArgb: Int = currentBrush.colorArgb): Boolean {
+        val cleaned = rawText.trim()
+        if (cleaned.isEmpty()) return false
+        val centerDocX = viewport.screenToWorldX(width * 0.5f)
+        val centerDocY = viewport.screenToWorldY(height * 0.5f)
+        val target = resolveTargetPage(centerDocX, centerDocY) ?: return false
+        val activeLayer = requireEditableActiveLayer(target.pageId) ?: return false
+
+        val fontSize = (18f / viewport.zoom.coerceIn(0.6f, 2.5f)).coerceIn(12f, 36f)
+        val boxWidth = (280f / viewport.zoom.coerceIn(0.7f, 2.2f)).coerceIn(160f, 440f)
+        val estH = com.bodybth.notelab.core.model.TextElement.computeUnrotatedHeight(cleaned, boxWidth, fontSize)
+        val localX = (centerDocX - target.originDocX) - boxWidth * 0.5f
+        val localY = (centerDocY - target.originDocY) - estH * 0.5f
+
+        val textEl = com.bodybth.notelab.core.model.TextElement(
+            id = UUID.randomUUID().toString(),
+            layerId = activeLayer.id,
+            text = cleaned,
+            x = localX,
+            y = localY,
+            widthWorld = boxWidth,
+            fontSizeWorld = fontSize,
+            colorArgb = if (target.isDarkPaper && StrokePaintHelper.isDarkColor(colorArgb)) {
+                0xFFF1F5F9.toInt()
+            } else {
+                colorArgb
+            },
+            opacity = 1f,
+        )
+        applyElementReplacement(target.pageId, removed = emptyList(), added = listOf(textEl))
+        overlay.lassoOriginDocX = target.originDocX
+        overlay.lassoOriginDocY = target.originDocY
+        overlay.lassoDarkPaper = target.isDarkPaper
+        overlay.lasso.setSelection(target.pageId, listOf(textEl))
+        notifyLassoSelectionScreenBounds()
+        invalidate()
+        return true
     }
 
     fun lassoUpdateStyle(newColorArgb: Int? = null, newWidthWorld: Float? = null) {
@@ -1298,7 +1172,6 @@ class NoteCanvasView @JvmOverloads constructor(
             pageId,
             WalRecord.ReplaceElements(removeIds = removed.map { it.id }, addElements = added),
         )
-        onSceneMutated?.invoke()
         invalidate()
     }
 
@@ -1356,7 +1229,6 @@ class NoteCanvasView @JvmOverloads constructor(
         }
         notifyHistoryChanged()
         engineListener?.onWalEvent(pageId, WalRecord.ClearPage)
-        onSceneMutated?.invoke()
         invalidate()
     }
 
@@ -1463,7 +1335,6 @@ class NoteCanvasView @JvmOverloads constructor(
         if (targetPageId.isNotEmpty()) {
             engineListener?.onWalEvent(targetPageId, WalRecord.RestoreStrokes(added))
         }
-        onSceneMutated?.invoke()
         invalidate()
         return entry?.elementsById?.size ?: infiniteElementsById.size
     }
@@ -1921,7 +1792,8 @@ class NoteCanvasView @JvmOverloads constructor(
             val pageId = lasso.selectedPageId ?: getCurrentPageId()
             val editableIds = getLayersForPage(pageId).filter { it.isEditable }.map { it.id }.toSet()
             val candidates = getElementsMapForPage(pageId).values.toList()
-            lasso.finishLoopAndSelect(pageId, candidates, editableIds)
+            val tapExtentWorld = (18f * density) / viewport.zoom.coerceAtLeast(0.1f)
+            lasso.finishLoopAndSelect(pageId, candidates, editableIds, tapMaxWorldExtent = tapExtentWorld)
             notifyLassoSelectionScreenBounds()
             invalidate()
         }
@@ -1941,7 +1813,7 @@ class NoteCanvasView @JvmOverloads constructor(
     private fun notifyLassoSelectionScreenBounds() {
         val lasso = overlay.lasso
         if (!lasso.hasSelection) {
-            engineListener?.onLassoSelectionChanged(0, null)
+            engineListener?.onLassoSelectionChanged(0, null, false, null)
             return
         }
         val b = lasso.currentBounds
@@ -1951,52 +1823,12 @@ class NoteCanvasView @JvmOverloads constructor(
             right = viewport.worldToScreenX(overlay.lassoOriginDocX + b.right),
             bottom = viewport.worldToScreenY(overlay.lassoOriginDocY + b.bottom),
         )
-        engineListener?.onLassoSelectionChanged(lasso.selectedIds.size, rect)
-    }
-
-    private fun tryBeginZoomBoxFrameDrag(
-        screenX: Float,
-        screenY: Float,
-        docX: Float,
-        docY: Float,
-    ): Boolean {
-        val b = overlay.zoomBox.targetBounds
-        val sLeft = viewport.worldToScreenX(b.left)
-        val sTop = viewport.worldToScreenY(b.top)
-        val sRight = viewport.worldToScreenX(b.right)
-        val sBottom = viewport.worldToScreenY(b.bottom)
-        val knobHitR = 26f * density
-        if (hypot((screenX - sRight).toDouble(), (screenY - sBottom).toDouble()) <= knobHitR) {
-            zoomBoxDragMode = ZoomBoxDragMode.RESIZE
-            zoomBoxDragLastDocX = docX
-            zoomBoxDragLastDocY = docY
-            return true
-        }
-        if (screenX in sLeft..sRight && screenY in sTop..sBottom) {
-            zoomBoxDragMode = ZoomBoxDragMode.MOVE
-            zoomBoxDragLastDocX = docX
-            zoomBoxDragLastDocY = docY
-            return true
-        }
-        return false
-    }
-
-    private fun updateZoomBoxFrameDrag(docX: Float, docY: Float) {
-        val dx = docX - zoomBoxDragLastDocX
-        val dy = docY - zoomBoxDragLastDocY
-        zoomBoxDragLastDocX = docX
-        zoomBoxDragLastDocY = docY
-        val updated = when (zoomBoxDragMode) {
-            ZoomBoxDragMode.MOVE -> overlay.zoomBox.moveBy(dx, dy, updateRowStart = true)
-            ZoomBoxDragMode.RESIZE -> {
-                val cur = overlay.zoomBox.targetBounds
-                overlay.zoomBox.resizeTo(cur.width + dx, cur.height + dy)
-            }
-            ZoomBoxDragMode.NONE -> overlay.zoomBox
-        }.clampToBounds(getDocumentClampBounds())
-        overlay.zoomBox = updated
-        engineListener?.onZoomBoxStateChanged(updated)
-        invalidate()
+        engineListener?.onLassoSelectionChanged(
+            selectedCount = lasso.selectedIds.size,
+            screenBounds = rect,
+            isGrouped = lasso.isGroupedSelection,
+            editableText = lasso.singleSelectedTextElement,
+        )
     }
 
     // ---- Eraser Execution (Stroke + Partial + Highlighter Only + Locked Layer Safe) ----
@@ -2080,7 +1912,6 @@ class NoteCanvasView @JvmOverloads constructor(
                 }
             }
         }
-        onSceneMutated?.invoke()
     }
 
     // ---- Page Ink & Layer Lookup Helpers ----
@@ -2164,8 +1995,7 @@ class NoteCanvasView @JvmOverloads constructor(
                 if (pageId == getCurrentPageId()) {
                     notifyActivePageLayers()
                 }
-                onSceneMutated?.invoke()
-                invalidate()
+                        invalidate()
             } finally {
                 loadingPageIds.remove(pageId)
             }
@@ -2239,7 +2069,6 @@ class NoteCanvasView @JvmOverloads constructor(
         if (delta.layersToSet != null) notifyActivePageLayers()
         engineListener?.onWalEvent(pageId, delta.walRecord)
         delta.extraWalRecord?.let { engineListener?.onWalEvent(pageId, it) }
-        onSceneMutated?.invoke()
         invalidate()
     }
 
@@ -2282,7 +2111,6 @@ class NoteCanvasView @JvmOverloads constructor(
             engineListener?.onWalEvent(infinitePageId, delta.walRecord)
             delta.extraWalRecord?.let { engineListener?.onWalEvent(infinitePageId, it) }
         }
-        onSceneMutated?.invoke()
         invalidate()
     }
 

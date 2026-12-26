@@ -182,7 +182,7 @@ data class UserSettings(
     val wristGuardEdge: WristGuardEdge = WristGuardEdge.BOTTOM,
     val wristGuardSizeDp: Float = 140f,
     val wristGuardOpacity: Float = 0.35f,
-    val editorImmersiveMode: Boolean = false,
+    val editorImmersiveMode: Boolean = true,
     val zoomLockBlocksPan: Boolean = false,
     val adaptiveStrokeWidthDefault: Boolean = false,
     val toolbarEdge: DockEdge = DockEdge.TOP,
@@ -245,8 +245,6 @@ data class UserSettings(
     val shapeFillEnabled: Boolean = false,
     val laserMode: LaserMode = LaserMode.TRAIL,
     val laserColorArgb: Int = 0xFFEF4444.toInt(),
-    val zoomBoxAutoAdvance: Boolean = true,
-    val zoomBoxZoomFactor: Float = 2.5f,
     val recentColors: List<Int> = listOf(
         0xFF1A1C1E.toInt(),
         0xFF1565C0.toInt(),

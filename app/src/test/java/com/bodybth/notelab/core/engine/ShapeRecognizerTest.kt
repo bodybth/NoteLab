@@ -115,6 +115,89 @@ class ShapeRecognizerTest {
     }
 
     @Test
+    fun recognizesDoubleHeadedArrow() {
+        // Start hook -> long shaft -> end hook
+        val pts = samplePolyline(
+            52f, 84f,
+            20f, 100f,
+            240f, 100f,
+            208f, 84f,
+            stepsPerSegment = 10,
+        )
+        val rec = ShapeRecognizer.recognize(pts, pts.size / 2)
+        assertNotNull(rec)
+        assertEquals(ShapeType.DOUBLE_ARROW, rec!!.shapeType)
+    }
+
+    @Test
+    fun recognizesOpenCircularArc() {
+        val count = 28
+        val pts = FloatArray(count * 2)
+        // Smooth 140-degree open circular arc
+        for (i in 0 until count) {
+            val deg = -160.0 + (140.0 * i / (count - 1))
+            val rad = Math.toRadians(deg)
+            pts[i * 2] = (150.0 + 90.0 * cos(rad)).toFloat()
+            pts[i * 2 + 1] = (180.0 + 90.0 * sin(rad)).toFloat()
+        }
+        val rec = ShapeRecognizer.recognize(pts, count)
+        assertNotNull(rec)
+        assertEquals(ShapeType.ARC, rec!!.shapeType)
+    }
+
+    @Test
+    fun recognizesClosedSemicircle() {
+        val out = ArrayList<Float>()
+        // Top 180-degree arc from left (-90, 0) over top to right (+90, 0)
+        val arcSteps = 24
+        for (i in 0..arcSteps) {
+            val rad = PI + (PI * i / arcSteps)
+            out.add((150.0 + 90.0 * cos(rad)).toFloat())
+            out.add((160.0 + 90.0 * sin(rad)).toFloat())
+        }
+        // Straight flat chord closing back to start
+        for (k in 1..12) {
+            val t = k / 12f
+            out.add(240f - 180f * t)
+            out.add(160f)
+        }
+        val pts = out.toFloatArray()
+        val rec = ShapeRecognizer.recognize(pts, pts.size / 2)
+        assertNotNull(rec)
+        assertEquals(ShapeType.SEMICIRCLE, rec!!.shapeType)
+    }
+
+    @Test
+    fun recognizesClosedDiamond() {
+        val pts = samplePolyline(
+            150f, 30f,
+            240f, 120f,
+            150f, 210f,
+            60f, 120f,
+            150f, 32f,
+            stepsPerSegment = 10,
+        )
+        val rec = ShapeRecognizer.recognize(pts, pts.size / 2)
+        assertNotNull(rec)
+        assertEquals(ShapeType.DIAMOND, rec!!.shapeType)
+    }
+
+    @Test
+    fun recognizesClosedParallelogram() {
+        val pts = samplePolyline(
+            80f, 40f,
+            260f, 40f,
+            210f, 150f,
+            30f, 150f,
+            80f, 42f,
+            stepsPerSegment = 10,
+        )
+        val rec = ShapeRecognizer.recognize(pts, pts.size / 2)
+        assertNotNull(rec)
+        assertEquals(ShapeType.PARALLELOGRAM, rec!!.shapeType)
+    }
+
+    @Test
     fun snapsNearCanonicalAngleToExactHorizontal() {
         val (sx, sy) = ShapeRecognizer.snapAngleIfClose(0f, 0f, 100f, 5f, thresholdDeg = 8f)
         assertEquals(100.12f, sx, 0.5f)

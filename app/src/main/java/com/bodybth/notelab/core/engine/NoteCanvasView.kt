@@ -2,20 +2,29 @@ package com.bodybth.notelab.core.engine
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.os.SystemClock
 import android.util.AttributeSet
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.widget.OverScroller
 import com.bodybth.notelab.core.model.BrushConfig
 import com.bodybth.notelab.core.model.BrowsingMode
 import com.bodybth.notelab.core.model.Element
+import com.bodybth.notelab.core.model.EraserMode
+import com.bodybth.notelab.core.model.LaserMode
 import com.bodybth.notelab.core.model.Layer
+import com.bodybth.notelab.core.model.LayerOperations
 import com.bodybth.notelab.core.model.PageSnapshot
+import com.bodybth.notelab.core.model.ShapeElement
+import com.bodybth.notelab.core.model.ShapeType
 import com.bodybth.notelab.core.model.StrokeElement
 import com.bodybth.notelab.core.model.ToolType
 import com.bodybth.notelab.core.model.UserSettings
 import com.bodybth.notelab.core.model.VirtualPage
+import com.bodybth.notelab.core.model.WorldBounds
 import com.bodybth.notelab.core.pdf.PdfDocumentController
 import com.bodybth.notelab.core.storage.PageStorageManager
 import com.bodybth.notelab.core.storage.WalRecord
@@ -27,20 +36,23 @@ import kotlinx.coroutines.launch
 import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.random.Random
 
 /**
- * Hardware-accelerated custom Android [View] hosting NoteLab's unified Infinite Canvas (Phase 1)
- * AND Multi-Page PDF Annotation Engine (Phase 2).
+ * Hardware-accelerated custom Android [View] hosting NoteLab's unified Infinite Canvas (Phase 1),
+ * Multi-Page PDF & Traditional Notebook Engine (Phases 2–3), and Pro Drawing Tools + Multi-Layer
+ * System (Phase 4).
  *
  * CRITICAL ARCHITECTURE RULES:
  * - Zero Compose recomposition during `ACTION_MOVE`.
  * - Zero heap allocations on the `ACTION_MOVE` hot path.
- * - Lazy per-page ink store (capped LRU window) so 150+ page PDFs stay comfortably within Tab A7 RAM.
- * - Every stroke is stored in page-local coordinates anchored permanently to `(0, 0)` of that page's
- *   original PDF content, so expanding margins NEVER shifts existing strokes.
+ * - Zero extra TileCache RAM for Layers (all visible layers composite into the single tile bitmap).
+ * - 100% pure vector integrity (Partial Eraser uses geometric splitting, never `BlendMode.CLEAR`).
  */
 class NoteCanvasView @JvmOverloads constructor(
     context: Context,
@@ -54,18 +66,32 @@ class NoteCanvasView @JvmOverloads constructor(
         fun onActivePageChanged(pageIndex: Int, pageId: String)
         fun onPdfSourceMissing(sourceUriOrPath: String)
         fun onAutoAppendNewPage() {}
+        fun onLayersChanged(pageId: String, layers: List<Layer>, activeLayerId: String) {}
+        fun onLassoSelectionChanged(selectedCount: Int, screenBounds: ScreenRect?) {}
+        fun onZoomBoxStateChanged(state: ZoomBoxState) {}
+        fun onBlockedByLayerState(message: String) {}
     }
+
+    data class PageTargetInfo(
+        val pageId: String,
+        val originDocX: Float,
+        val originDocY: Float,
+        val isDarkPaper: Boolean,
+        val activeLayer: Layer?,
+        val editableLayerIds: Set<String>,
+        val blockedMessage: String?,
+    )
 
     private class PageInkEntry(
         val pageId: String,
         var layers: List<Layer>,
-        val strokesById: LinkedHashMap<String, StrokeElement> = LinkedHashMap(128),
+        val elementsById: LinkedHashMap<String, Element> = LinkedHashMap(128),
         val spatialGrid: SpatialGrid = SpatialGrid(cellSize = 256f),
     ) {
         fun toSnapshot(): PageSnapshot = PageSnapshot(
             pageId = pageId,
             layers = layers.ifEmpty { listOf(Layer.createDefault(pageId)) },
-            elements = strokesById.values.toList(),
+            elements = elementsById.values.toList(),
         )
     }
 
@@ -102,14 +128,15 @@ class NoteCanvasView @JvmOverloads constructor(
     }
     private val pullPillRect = android.graphics.RectF()
 
-    // Infinite Canvas (Phase 1 single-page fast path)
+    // Infinite Canvas (single-page fast path)
     private var infinitePageId: String = ""
     private var infiniteLayers: List<Layer> = emptyList()
-    private val infiniteStrokesById = LinkedHashMap<String, StrokeElement>(512)
+    private var infiniteLayersVersion: Int = 0
+    private val infiniteElementsById = LinkedHashMap<String, Element>(512)
     private val infiniteSpatialGrid = SpatialGrid(cellSize = 256f)
     private val infiniteUndoRedo = UndoRedoManager(maxHistory = 150)
 
-    // Multi-Page PDF (Phase 2 lazy per-page ink LRU + document-level undo/redo)
+    // Multi-Page PDF / Notebook (lazy per-page ink LRU + document-level undo/redo)
     private val layoutEngine = DocumentLayoutEngine()
     private val pageInkCache = LinkedHashMap<String, PageInkEntry>(20, 0.75f, true)
     private val loadingPageIds = HashSet<String>()
@@ -119,31 +146,70 @@ class NoteCanvasView @JvmOverloads constructor(
     private var pendingJumpPageIndex: Int? = null
     private var hasReportedMissingSource: Boolean = false
 
+    // Per-page active layer selection
+    private val activeLayerIdByPage = HashMap<String, String>(16)
+
     private val density = resources.displayMetrics.density
 
     private val viewport = ViewportState()
     private val activeStroke = ActiveStrokeState()
     private val eraserCursor = EraserCursorState()
+    private val overlay = Phase4OverlayState()
+    private val hiddenElementIds = HashSet<String>(64)
     private val renderStats = RenderStats()
     private val smoother = StrokeSmoother(
         minDistanceScreenPx = StrokeSmoother.recommendedMinDistancePx(density),
     )
-    private val eraseHitScratch = ArrayList<StrokeElement>(32)
-    private val currentEraseRemoved = ArrayList<StrokeElement>(32)
+
+    // Eraser gesture tracking (supports both Stroke & Partial Eraser in 1 atomic Undo + WAL commit)
+    private val eraseHitScratch = ArrayList<Element>(32)
+    private val eraseInitialRemovedById = LinkedHashMap<String, Element>(32)
+    private val eraseCreatedIds = HashSet<String>(32)
+    private val eraseCurrentCreatedById = LinkedHashMap<String, Element>(32)
     private var currentErasePageId: String = ""
 
+    // Tool & Phase 4 configuration
     private var currentBrush: BrushConfig = UserSettings().penConfig
     private var activeTool: ToolType = ToolType.PEN
     private var eraserRadiusPx: Float = 18f
+    private var eraserMode: EraserMode = EraserMode.STROKE
+    private var eraserHighlighterOnly: Boolean = false
+    private var autoShapeSnapEnabled: Boolean = true
+    private var autoShapeSnapHoldMs: Long = 400L
+    private var shapeType: ShapeType = ShapeType.LINE
+    private var shapeColorArgb: Int = 0xFF1A1C1E.toInt()
+    private var shapeWidthPx: Float = 3.5f
+    private var shapeOpacity: Float = 1.0f
+    private var shapeFillEnabled: Boolean = false
+
     private var minZoom: Float = 0.25f
     private var maxZoom: Float = 8.0f
     private var canvasBackgroundColor: Int = LIGHT_CANVAS_BG
     private var lastInputEventTimeMs: Long = 0L
 
+    // Hold-to-Snap state
+    private var holdAnchorScreenX: Float = 0f
+    private var holdAnchorScreenY: Float = 0f
+    private var snappedFromHandwriting: Boolean = false
+    private val shapeSnapRunnable = Runnable { attemptAutoShapeSnap() }
+
+    // Dedicated shape tool drag origin
+    private var shapeStartLocalX: Float = 0f
+    private var shapeStartLocalY: Float = 0f
+
+    // Zoom Box target frame drag/resize on main canvas
+    private enum class ZoomBoxDragMode { NONE, MOVE, RESIZE }
+    private var zoomBoxDragMode: ZoomBoxDragMode = ZoomBoxDragMode.NONE
+    private var zoomBoxDragLastDocX: Float = 0f
+    private var zoomBoxDragLastDocY: Float = 0f
+
     // Inertial fling scroller
     private val scroller = OverScroller(context)
     private var lastFlingX: Int = 0
     private var lastFlingY: Int = 0
+
+    // Optional external invalidate callback (for live Zoom Box panel repaint)
+    var onSceneMutated: (() -> Unit)? = null
 
     private val touchController = TouchInputController(
         object : TouchInputController.Callbacks {
@@ -155,131 +221,137 @@ class NoteCanvasView @JvmOverloads constructor(
 
             override fun onStrokeBegin(screenX: Float, screenY: Float, eventTimeMs: Long) {
                 lastInputEventTimeMs = eventTimeMs
-                smoother.reset()
-                smoother.shouldAcceptScreenPoint(screenX, screenY)
+                cancelShapeSnapTimer()
+                snappedFromHandwriting = false
 
                 val docX = viewport.screenToWorldX(screenX)
                 val docY = viewport.screenToWorldY(screenY)
 
-                val targetPageId: String
-                val originX: Float
-                val originY: Float
-                val isDarkPaper: Boolean
-
-                if (isMultiPageMode) {
-                    val lp = layoutEngine.findTargetPageForPoint(docX, docY) ?: return
-                    targetPageId = lp.page.id
-                    originX = lp.originDocX
-                    originY = lp.originDocY
-                    isDarkPaper = if (lp.page.isPdfPage) smartDarkMode else lp.page.paperTint.isDark
-                    ensurePageInkLoaded(targetPageId)
-                    updateCurrentPageIndexIfChanged(lp.index)
-                } else {
-                    targetPageId = infinitePageId
-                    originX = 0f
-                    originY = 0f
-                    isDarkPaper = false
+                // Check if user grabbed the Zoom Box target frame on the main canvas
+                if (overlay.zoomBox.isEnabled && tryBeginZoomBoxFrameDrag(screenX, screenY, docX, docY)) {
+                    return
                 }
 
-                val worldWidth = StrokePaintHelper.computeWorldWidth(
-                    widthPx = currentBrush.widthPx,
-                    zoom = viewport.zoom,
-                    adaptiveWidth = currentBrush.adaptiveWidth,
-                )
-                activeStroke.isActive = true
-                activeStroke.targetPageId = targetPageId
-                activeStroke.targetOriginDocX = originX
-                activeStroke.targetOriginDocY = originY
-                activeStroke.toolType = currentBrush.toolType
-                activeStroke.colorArgb = currentBrush.colorArgb
-                activeStroke.widthWorld = worldWidth
-                activeStroke.opacity = currentBrush.opacity
-                activeStroke.softness = currentBrush.softness
-                activeStroke.isDarkPaper = isDarkPaper
-                activeStroke.pointBuffer.reset()
-                activeStroke.pointBuffer.append(docX - originX, docY - originY)
-                invalidate()
+                // Laser Pointer is strictly transient & works even over locked/hidden layers
+                if (activeTool == ToolType.LASER) {
+                    overlay.nowMs = SystemClock.uptimeMillis()
+                    overlay.laser.begin(docX, docY, overlay.nowMs, overlay.laserMode == LaserMode.DOT)
+                    postInvalidateOnAnimation()
+                    return
+                }
+
+                val target = resolveTargetPage(docX, docY) ?: return
+
+                when (activeTool) {
+                    ToolType.LASSO -> beginLassoGesture(target, docX, docY)
+                    ToolType.SHAPES -> beginDedicatedShapeGesture(target, docX, docY)
+                    ToolType.PEN, ToolType.PENCIL, ToolType.HIGHLIGHTER -> {
+                        beginFreehandStrokeGesture(target, screenX, screenY, docX, docY)
+                    }
+                    else -> Unit
+                }
             }
 
             override fun onStrokePoint(screenX: Float, screenY: Float, eventTimeMs: Long) {
                 lastInputEventTimeMs = eventTimeMs
+                val docX = viewport.screenToWorldX(screenX)
+                val docY = viewport.screenToWorldY(screenY)
+
+                if (zoomBoxDragMode != ZoomBoxDragMode.NONE) {
+                    updateZoomBoxFrameDrag(docX, docY)
+                    return
+                }
+
+                if (activeTool == ToolType.LASER) {
+                    overlay.nowMs = SystemClock.uptimeMillis()
+                    overlay.laser.move(docX, docY, overlay.nowMs, overlay.laserMode == LaserMode.DOT)
+                    postInvalidateOnAnimation()
+                    return
+                }
+
+                if (activeTool == ToolType.LASSO) {
+                    updateLassoGesture(docX, docY)
+                    return
+                }
+
+                if (activeTool == ToolType.SHAPES || snappedFromHandwriting) {
+                    updateActiveShapeDrag(docX, docY)
+                    return
+                }
+
                 if (!activeStroke.isActive) return
                 if (smoother.shouldAcceptScreenPoint(screenX, screenY)) {
-                    val localX = viewport.screenToWorldX(screenX) - activeStroke.targetOriginDocX
-                    val localY = viewport.screenToWorldY(screenY) - activeStroke.targetOriginDocY
+                    val localX = docX - activeStroke.targetOriginDocX
+                    val localY = docY - activeStroke.targetOriginDocY
                     activeStroke.pointBuffer.append(localX, localY)
                     invalidate()
+                }
+                if (autoShapeSnapEnabled) {
+                    val movedFromAnchor = hypot(
+                        (screenX - holdAnchorScreenX).toDouble(),
+                        (screenY - holdAnchorScreenY).toDouble(),
+                    ).toFloat()
+                    if (movedFromAnchor > SHAPE_SNAP_STILL_RADIUS_DP * density) {
+                        holdAnchorScreenX = screenX
+                        holdAnchorScreenY = screenY
+                        scheduleShapeSnapTimer()
+                    }
                 }
             }
 
             override fun onStrokeCommit(eventTimeMs: Long) {
                 lastInputEventTimeMs = eventTimeMs
-                if (!activeStroke.isActive || activeStroke.pointBuffer.pointCount == 0) {
-                    activeStroke.isActive = false
+                cancelShapeSnapTimer()
+
+                if (zoomBoxDragMode != ZoomBoxDragMode.NONE) {
+                    zoomBoxDragMode = ZoomBoxDragMode.NONE
+                    engineListener?.onZoomBoxStateChanged(overlay.zoomBox)
+                    invalidate()
                     return
                 }
-                val committedPoints = activeStroke.pointBuffer.toTrimmedArray()
-                val pad = StrokePaintHelper.computeBoundsPadding(
-                    toolType = activeStroke.toolType,
-                    widthWorld = activeStroke.widthWorld,
-                    softness = activeStroke.softness,
-                )
-                val targetPageId = activeStroke.targetPageId
-                val layerId = if (isMultiPageMode) {
-                    pageInkCache[targetPageId]?.layers?.firstOrNull()?.id ?: Layer.createDefault(targetPageId).id
-                } else {
-                    infiniteLayers.firstOrNull()?.id ?: Layer.createDefault(infinitePageId).id
+
+                if (activeTool == ToolType.LASER) {
+                    overlay.laser.end()
+                    postInvalidateOnAnimation()
+                    return
                 }
 
-                val stroke = StrokeElement(
-                    id = UUID.randomUUID().toString(),
-                    layerId = layerId,
-                    toolType = activeStroke.toolType,
-                    colorArgb = activeStroke.colorArgb,
-                    widthWorld = activeStroke.widthWorld,
-                    opacity = activeStroke.opacity,
-                    softness = activeStroke.softness,
-                    adaptiveWidth = currentBrush.adaptiveWidth,
-                    points = committedPoints,
-                    boundingBox = StrokeElement.computeBounds(
-                        points = committedPoints,
-                        pointCount = committedPoints.size / 2,
-                        padWorld = pad,
-                    ),
-                )
-
-                activeStroke.isActive = false
-                activeStroke.pointBuffer.reset()
-
-                if (isMultiPageMode) {
-                    val entry = getOrCreateInkEntry(targetPageId)
-                    entry.strokesById[stroke.id] = stroke
-                    entry.spatialGrid.insert(stroke)
-                    recordMultiPageAction(targetPageId, CanvasAction.AddStroke(stroke))
-                } else {
-                    infiniteStrokesById[stroke.id] = stroke
-                    infiniteSpatialGrid.insert(stroke)
-                    renderer?.onStrokeCommitted(stroke)
-                    infiniteUndoRedo.record(CanvasAction.AddStroke(stroke))
+                if (activeTool == ToolType.LASSO) {
+                    commitLassoGesture()
+                    return
                 }
 
-                notifyHistoryChanged()
-                if (targetPageId.isNotEmpty()) {
-                    engineListener?.onWalEvent(targetPageId, WalRecord.AddStroke(stroke))
+                if (activeTool == ToolType.SHAPES || snappedFromHandwriting) {
+                    commitActiveShape()
+                    snappedFromHandwriting = false
+                    return
                 }
-                maybeTriggerAutoAddPage(targetPageId, stroke.boundingBox.bottom)
-                invalidate()
+
+                commitFreehandStroke()
             }
 
             override fun onStrokeCancel() {
+                cancelShapeSnapTimer()
+                zoomBoxDragMode = ZoomBoxDragMode.NONE
+                snappedFromHandwriting = false
+                if (activeTool == ToolType.LASER) {
+                    overlay.laser.end()
+                }
+                if (activeTool == ToolType.LASSO) {
+                    cancelLassoGesture()
+                }
                 activeStroke.isActive = false
                 activeStroke.pointBuffer.reset()
+                overlay.activeShape.isActive = false
+                overlay.activeShape.shape = null
                 invalidate()
             }
 
             override fun onEraseBegin(screenX: Float, screenY: Float, eventTimeMs: Long) {
                 lastInputEventTimeMs = eventTimeMs
-                currentEraseRemoved.clear()
+                eraseInitialRemovedById.clear()
+                eraseCreatedIds.clear()
+                eraseCurrentCreatedById.clear()
                 currentErasePageId = ""
                 eraserCursor.isVisible = true
                 eraserCursor.screenX = screenX
@@ -301,24 +373,40 @@ class NoteCanvasView @JvmOverloads constructor(
 
             override fun onEraseEnd() {
                 eraserCursor.isVisible = false
-                if (currentEraseRemoved.isNotEmpty()) {
-                    val removedCopy = currentEraseRemoved.toList()
+                if (eraseInitialRemovedById.isNotEmpty()) {
+                    val removedList = eraseInitialRemovedById.values.toList()
+                    val addedList = eraseCurrentCreatedById.values.toList()
                     val erasedPageId = if (isMultiPageMode) currentErasePageId else infinitePageId
-                    currentEraseRemoved.clear()
+                    eraseInitialRemovedById.clear()
+                    eraseCreatedIds.clear()
+                    eraseCurrentCreatedById.clear()
                     currentErasePageId = ""
 
-                    if (isMultiPageMode && erasedPageId.isNotEmpty()) {
-                        recordMultiPageAction(erasedPageId, CanvasAction.RemoveStrokes(removedCopy))
+                    val action = if (addedList.isEmpty() && removedList.all { it is StrokeElement }) {
+                        @Suppress("UNCHECKED_CAST")
+                        CanvasAction.RemoveStrokes(removedList as List<StrokeElement>)
                     } else {
-                        infiniteUndoRedo.record(CanvasAction.RemoveStrokes(removedCopy))
+                        CanvasAction.ReplaceElements(removed = removedList, added = addedList)
+                    }
+                    val walRecord = if (addedList.isEmpty()) {
+                        WalRecord.RemoveStrokes(removedList.map { it.id })
+                    } else {
+                        WalRecord.ReplaceElements(
+                            removeIds = removedList.map { it.id },
+                            addElements = addedList,
+                        )
+                    }
+
+                    if (isMultiPageMode && erasedPageId.isNotEmpty()) {
+                        recordMultiPageAction(erasedPageId, action)
+                    } else {
+                        infiniteUndoRedo.record(action)
                     }
                     notifyHistoryChanged()
                     if (erasedPageId.isNotEmpty()) {
-                        engineListener?.onWalEvent(
-                            erasedPageId,
-                            WalRecord.RemoveStrokes(removedCopy.map { it.id }),
-                        )
+                        engineListener?.onWalEvent(erasedPageId, walRecord)
                     }
+                    onSceneMutated?.invoke()
                 }
                 invalidate()
             }
@@ -341,6 +429,7 @@ class NoteCanvasView @JvmOverloads constructor(
                 clampMultiPageViewport()
                 updatePullToAddOverscroll(requestedViewportY, effDy)
                 trackCurrentVisiblePage()
+                notifyLassoSelectionScreenBounds()
                 invalidate()
             }
 
@@ -382,6 +471,7 @@ class NoteCanvasView @JvmOverloads constructor(
                     pullToAddOverscrollPx = 0f
                 }
                 trackCurrentVisiblePage()
+                notifyLassoSelectionScreenBounds()
                 invalidate()
             }
 
@@ -419,6 +509,7 @@ class NoteCanvasView @JvmOverloads constructor(
                     pullToAddOverscrollPx = 0f
                     invalidate()
                 }
+                notifyLassoSelectionScreenBounds()
                 commitViewportState()
             }
         },
@@ -444,7 +535,10 @@ class NoteCanvasView @JvmOverloads constructor(
             pdfTileCache = PdfTileCache(
                 memoryGovernor = memoryGovernor,
                 pdfController = pdfController,
-                onTileReady = { postInvalidateOnAnimation() },
+                onTileReady = {
+                    postInvalidateOnAnimation()
+                    onSceneMutated?.invoke()
+                },
             )
         }
         if (viewScope == null) {
@@ -456,9 +550,8 @@ class NoteCanvasView @JvmOverloads constructor(
         this.engineListener = listener
     }
 
-    /**
-     * Phase 1 Infinite Canvas load path.
-     */
+    // ---- Document & Page Loading ----
+
     fun loadInfinitePageSnapshot(
         snapshot: PageSnapshot,
         initialViewportX: Float,
@@ -471,21 +564,17 @@ class NoteCanvasView @JvmOverloads constructor(
         pullToAddOverscrollPx = 0f
         autoAddedFromPageId = null
         infinitePageId = snapshot.pageId
-        infiniteLayers = snapshot.layers.ifEmpty { listOf(Layer.createDefault(snapshot.pageId)) }
+        infiniteLayers = LayerOperations.normalized(snapshot.layers, snapshot.pageId)
+        infiniteLayersVersion++
+        ensureActiveLayerId(snapshot.pageId, infiniteLayers)
 
-        infiniteStrokesById.clear()
-        val strokeList = ArrayList<StrokeElement>(snapshot.elements.size)
+        infiniteElementsById.clear()
         for (element in snapshot.elements) {
-            if (element is StrokeElement) {
-                infiniteStrokesById[element.id] = element
-                strokeList.add(element)
-            }
+            infiniteElementsById[element.id] = element
         }
-        infiniteSpatialGrid.rebuild(strokeList)
+        infiniteSpatialGrid.rebuildElements(infiniteElementsById.values)
         infiniteUndoRedo.clear()
-        activeStroke.isActive = false
-        activeStroke.pointBuffer.reset()
-        eraserCursor.isVisible = false
+        clearTransientDrawingState()
 
         viewport.viewportX = initialViewportX
         viewport.viewportY = initialViewportY
@@ -493,13 +582,10 @@ class NoteCanvasView @JvmOverloads constructor(
 
         renderer?.onSceneReloaded()
         notifyHistoryChanged()
+        notifyActivePageLayers()
         invalidate()
     }
 
-    /**
-     * Phase 2/3 Multi-Page PDF & Traditional Notebook load/update path.
-     * Preserves viewport if [restoreViewport] is false.
-     */
     fun loadMultiPageDocument(
         pages: List<VirtualPage>,
         browsingMode: BrowsingMode,
@@ -532,16 +618,15 @@ class NoteCanvasView @JvmOverloads constructor(
                 viewport.viewportY = initialViewportY
                 viewport.zoom = initialZoom.coerceIn(minZoom, maxZoom)
             } else {
-                // Fit initial page cleanly once view size is measured
                 pendingJumpPageIndex = currentActivePageIndex
             }
             multiPageUndoStack.clear()
             multiPageRedoStack.clear()
+            clearTransientDrawingState()
         } else {
             currentActivePageIndex = currentActivePageIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
         }
 
-        // Prune ink entries for pages no longer active
         val activeIds = pages.map { it.id }.toHashSet()
         val iter = pageInkCache.entries.iterator()
         while (iter.hasNext()) {
@@ -554,14 +639,32 @@ class NoteCanvasView @JvmOverloads constructor(
             applyPendingJumpIfReady()
         }
 
+        layoutEngine.getPage(currentActivePageIndex)?.let { lp ->
+            ensurePageInkLoaded(lp.page.id)
+        }
         notifyHistoryChanged()
+        notifyActivePageLayers()
         invalidate()
+    }
+
+    private fun clearTransientDrawingState() {
+        cancelShapeSnapTimer()
+        activeStroke.isActive = false
+        activeStroke.pointBuffer.reset()
+        overlay.activeShape.isActive = false
+        overlay.activeShape.shape = null
+        overlay.lasso.clearSelection()
+        overlay.laser.clear()
+        hiddenElementIds.clear()
+        eraserCursor.isVisible = false
+        notifyLassoSelectionScreenBounds()
     }
 
     fun updateSmartDarkMode(enabled: Boolean) {
         if (smartDarkMode != enabled) {
             smartDarkMode = enabled
             invalidate()
+            onSceneMutated?.invoke()
         }
     }
 
@@ -594,6 +697,7 @@ class NoteCanvasView @JvmOverloads constructor(
     fun invalidatePdfPageTiles(pageId: String) {
         pdfTileCache?.invalidatePage(pageId)
         invalidate()
+        onSceneMutated?.invoke()
     }
 
     fun buildSnapshotForPage(pageId: String): PageSnapshot? {
@@ -602,7 +706,7 @@ class NoteCanvasView @JvmOverloads constructor(
             return PageSnapshot(
                 pageId = infinitePageId,
                 layers = infiniteLayers.ifEmpty { listOf(Layer.createDefault(infinitePageId)) },
-                elements = infiniteStrokesById.values.toList(),
+                elements = infiniteElementsById.values.toList(),
             )
         }
         return pageInkCache[pageId]?.toSnapshot()
@@ -615,23 +719,42 @@ class NoteCanvasView @JvmOverloads constructor(
         return pageInkCache.values.map { it.toSnapshot() }
     }
 
+    // ---- Tool & Settings Updates ----
+
     fun updateActiveTool(
         toolType: ToolType,
         brushConfig: BrushConfig,
         eraserRadiusPx: Float,
+        eraserMode: EraserMode = EraserMode.STROKE,
+        eraserHighlighterOnly: Boolean = false,
+        shapeType: ShapeType = ShapeType.LINE,
+        shapeColorArgb: Int = 0xFF1A1C1E.toInt(),
+        shapeWidthPx: Float = 3.5f,
+        shapeOpacity: Float = 1.0f,
+        shapeFillEnabled: Boolean = false,
+        laserMode: LaserMode = LaserMode.TRAIL,
+        laserColorArgb: Int = 0xFFE53935.toInt(),
         zoomLocked: Boolean,
     ) {
+        if (this.activeTool == ToolType.LASSO && toolType != ToolType.LASSO && overlay.lasso.hasSelection) {
+            clearLassoSelection()
+        }
         this.activeTool = toolType
         this.currentBrush = brushConfig
         this.eraserRadiusPx = eraserRadiusPx
+        this.eraserMode = eraserMode
+        this.eraserHighlighterOnly = eraserHighlighterOnly
+        this.shapeType = shapeType
+        this.shapeColorArgb = shapeColorArgb
+        this.shapeWidthPx = shapeWidthPx
+        this.shapeOpacity = shapeOpacity
+        this.shapeFillEnabled = shapeFillEnabled
+        overlay.laserMode = laserMode
+        overlay.laserColorArgb = laserColorArgb
         touchController.activeTool = toolType
         touchController.zoomLocked = zoomLocked
     }
 
-    /**
-     * Updates the live Wrist Guard protected rectangle in [NoteCanvasView] local pixel coordinates
-     * (`null` when Wrist Guard is disabled) for engine-level primary & secondary palm rejection.
-     */
     fun setWristGuardRect(rect: ScreenRect?) {
         touchController.wristGuardRect = rect
     }
@@ -640,6 +763,8 @@ class NoteCanvasView @JvmOverloads constructor(
         touchController.antiPalmGraceMs = settings.antiPalmGraceMs
         touchController.antiPalmDistancePx = settings.antiPalmDistanceDp * density
         touchController.zoomLockBlocksPan = settings.zoomLockBlocksPan
+        autoShapeSnapEnabled = settings.autoShapeSnapEnabled
+        autoShapeSnapHoldMs = settings.autoShapeSnapHoldMs.coerceIn(200L, 1000L)
         minZoom = settings.minZoom.coerceIn(0.1f, 1.0f)
         maxZoom = settings.maxZoom.coerceIn(2.0f, 16.0f)
         viewport.zoom = viewport.zoom.coerceIn(minZoom, maxZoom)
@@ -662,7 +787,525 @@ class NoteCanvasView @JvmOverloads constructor(
         }
     }
 
+    // ---- Zoom Box API ----
+
+    fun setZoomBoxState(state: ZoomBoxState) {
+        var next = state
+        if (next.isEnabled && !overlay.zoomBox.isEnabled && width > 0 && height > 0) {
+            // Initialize target box neatly near the top-center of current viewport
+            val visLeft = viewport.screenToWorldX(width * 0.12f)
+            val visTop = viewport.screenToWorldY(height * 0.18f)
+            val frameW = (width * 0.55f / viewport.zoom).coerceIn(ZoomBoxState.MIN_FRAME_WIDTH, ZoomBoxState.MAX_FRAME_WIDTH)
+            val frameH = (frameW * 0.36f).coerceIn(ZoomBoxState.MIN_FRAME_HEIGHT, ZoomBoxState.MAX_FRAME_HEIGHT)
+            next = next.copy(
+                targetBounds = WorldBounds(visLeft, visTop, visLeft + frameW, visTop + frameH),
+                rowStartLeft = visLeft,
+            )
+            if (isMultiPageMode) {
+                next = next.clampToBounds(layoutEngine.totalDocumentBounds)
+            }
+            engineListener?.onZoomBoxStateChanged(next)
+        }
+        overlay.zoomBox = next
+        invalidate()
+    }
+
+    fun getZoomBoxState(): ZoomBoxState = overlay.zoomBox
+
+    fun getDocumentClampBounds(): WorldBounds? =
+        if (isMultiPageMode && layoutEngine.pageCount > 0) layoutEngine.totalDocumentBounds else null
+
+    /**
+     * Renders the exact world/document region inside [targetBounds] into the magnified Zoom Box
+     * hardware canvas, reusing NoteCanvasView's renderer, PDF tiles, vector templates, and layers.
+     */
+    fun renderRegionIntoZoomBox(
+        canvas: Canvas,
+        panelWidth: Int,
+        panelHeight: Int,
+        targetBounds: WorldBounds,
+    ) {
+        val activeRenderer = renderer ?: return
+        if (panelWidth <= 0 || panelHeight <= 0 || targetBounds.width <= 1f || targetBounds.height <= 1f) return
+        val scaleX = panelWidth / targetBounds.width
+        val scaleY = panelHeight / targetBounds.height
+        val zoom = min(scaleX, scaleY)
+        val zbViewport = ViewportState(
+            viewportX = targetBounds.left,
+            viewportY = targetBounds.top,
+            zoom = zoom,
+        )
+        val emptyActive = ActiveStrokeState()
+        val emptyEraser = EraserCursorState()
+        val emptyOverlay = Phase4OverlayState()
+        val tmpStats = RenderStats()
+
+        if (isMultiPageMode) {
+            val surround = if (smartDarkMode || canvasBackgroundColor == DARK_CANVAS_BG) {
+                PDF_SURROUND_DARK
+            } else {
+                PDF_SURROUND_LIGHT
+            }
+            activeRenderer.renderMultiPageDocument(
+                canvas = canvas,
+                viewWidth = panelWidth,
+                viewHeight = panelHeight,
+                viewport = zbViewport,
+                layoutEngine = layoutEngine,
+                primaryPdfSource = primaryPdfSource,
+                pdfTileCache = pdfTileCache,
+                smartDarkMode = smartDarkMode,
+                pageGridProvider = { pageId ->
+                    val existing = pageInkCache[pageId]
+                    if (existing == null) ensurePageInkLoaded(pageId)
+                    existing?.spatialGrid
+                },
+                pageLayersProvider = { pageId -> pageInkCache[pageId]?.layers },
+                totalLoadedStrokes = 0,
+                activeStroke = emptyActive,
+                eraserCursor = emptyEraser,
+                overlay = emptyOverlay,
+                hiddenElementIds = emptySet(),
+                surroundColor = surround,
+                statsOut = tmpStats,
+            )
+        } else {
+            activeRenderer.renderInfiniteCanvas(
+                canvas = canvas,
+                viewWidth = panelWidth,
+                viewHeight = panelHeight,
+                viewport = zbViewport,
+                spatialGrid = infiniteSpatialGrid,
+                layers = infiniteLayers,
+                layersVersion = infiniteLayersVersion,
+                totalStrokes = infiniteElementsById.size,
+                activeStroke = emptyActive,
+                eraserCursor = emptyEraser,
+                overlay = emptyOverlay,
+                hiddenElementIds = emptySet(),
+                backgroundColor = canvasBackgroundColor,
+                statsOut = tmpStats,
+            )
+        }
+    }
+
+    fun findTargetPageInfoForDocPoint(docX: Float, docY: Float): PageTargetInfo? {
+        val target = resolveTargetPage(docX, docY) ?: return null
+        val layers = getLayersForPage(target.pageId)
+        val activeLayer = resolveActiveLayerForPage(target.pageId, layers)
+        val blockedMsg = when {
+            activeLayer == null -> null
+            activeLayer.isLocked -> "Active layer is locked"
+            !activeLayer.isVisible -> "Active layer is hidden"
+            else -> null
+        }
+        return PageTargetInfo(
+            pageId = target.pageId,
+            originDocX = target.originDocX,
+            originDocY = target.originDocY,
+            isDarkPaper = target.isDarkPaper,
+            activeLayer = activeLayer,
+            editableLayerIds = layers.filter { it.isEditable }.map { it.id }.toSet(),
+            blockedMessage = blockedMsg,
+        )
+    }
+
+    fun reportBlockedByLayerState(message: String) {
+        engineListener?.onBlockedByLayerState(message)
+    }
+
+    fun commitExternalElement(pageId: String, element: Element) {
+        if (isMultiPageMode) {
+            val entry = getOrCreateInkEntry(pageId)
+            entry.elementsById[element.id] = element
+            entry.spatialGrid.insertElement(element)
+            val action = if (element is StrokeElement) CanvasAction.AddStroke(element) else CanvasAction.AddElement(element)
+            recordMultiPageAction(pageId, action)
+        } else {
+            infiniteElementsById[element.id] = element
+            infiniteSpatialGrid.insertElement(element)
+            renderer?.onElementCommitted(element)
+            val action = if (element is StrokeElement) CanvasAction.AddStroke(element) else CanvasAction.AddElement(element)
+            infiniteUndoRedo.record(action)
+        }
+        notifyHistoryChanged()
+        if (pageId.isNotEmpty()) {
+            val wal = if (element is StrokeElement) WalRecord.AddStroke(element) else WalRecord.AddElement(element)
+            engineListener?.onWalEvent(pageId, wal)
+        }
+        if (element is StrokeElement) {
+            maybeTriggerAutoAddPage(pageId, element.boundingBox.bottom)
+        }
+        onSceneMutated?.invoke()
+        invalidate()
+    }
+
+    fun performExternalEraseAtDocPoint(docX: Float, docY: Float, worldRadius: Float) {
+        performEraseAtDocPoint(docX, docY, worldRadius)
+        invalidate()
+    }
+
+    fun finishExternalEraseBatch() {
+        if (eraseInitialRemovedById.isEmpty()) return
+        val removedList = eraseInitialRemovedById.values.toList()
+        val addedList = eraseCurrentCreatedById.values.toList()
+        val erasedPageId = if (isMultiPageMode) currentErasePageId else infinitePageId
+        eraseInitialRemovedById.clear()
+        eraseCreatedIds.clear()
+        eraseCurrentCreatedById.clear()
+        currentErasePageId = ""
+
+        val action = CanvasAction.ReplaceElements(removed = removedList, added = addedList)
+        val walRecord = WalRecord.ReplaceElements(
+            removeIds = removedList.map { it.id },
+            addElements = addedList,
+        )
+        if (isMultiPageMode && erasedPageId.isNotEmpty()) {
+            recordMultiPageAction(erasedPageId, action)
+        } else {
+            infiniteUndoRedo.record(action)
+        }
+        notifyHistoryChanged()
+        if (erasedPageId.isNotEmpty()) {
+            engineListener?.onWalEvent(erasedPageId, walRecord)
+        }
+        onSceneMutated?.invoke()
+        invalidate()
+    }
+
+    fun beginExternalEraseBatch() {
+        eraseInitialRemovedById.clear()
+        eraseCreatedIds.clear()
+        eraseCurrentCreatedById.clear()
+        currentErasePageId = ""
+    }
+
+    // ---- Multi-Layer Management API ----
+
+    fun getCurrentPageId(): String =
+        if (!isMultiPageMode) infinitePageId else layoutEngine.getPage(currentActivePageIndex)?.page?.id.orEmpty()
+
+    fun getCurrentPageLayers(): Pair<List<Layer>, String> {
+        val pageId = getCurrentPageId()
+        if (pageId.isEmpty()) return emptyList<Layer>() to ""
+        val layers = getLayersForPage(pageId)
+        val activeId = ensureActiveLayerId(pageId, layers)
+        return layers to activeId
+    }
+
+    fun selectActiveLayer(layerId: String) {
+        val pageId = getCurrentPageId()
+        if (pageId.isEmpty()) return
+        val layers = getLayersForPage(pageId)
+        if (layers.any { it.id == layerId }) {
+            activeLayerIdByPage[pageId] = layerId
+            notifyActivePageLayers()
+        }
+    }
+
+    fun addLayer() {
+        val pageId = getCurrentPageId()
+        if (pageId.isEmpty()) return
+        val prev = getLayersForPage(pageId)
+        val (next, created) = LayerOperations.addLayer(prev, pageId)
+        if (created == null) {
+            engineListener?.onBlockedByLayerState("Maximum ${Layer.MAX_LAYERS_PER_PAGE} layers per page")
+            return
+        }
+        activeLayerIdByPage[pageId] = created.id
+        commitLayerChange(pageId, prev, next)
+    }
+
+    fun renameLayer(layerId: String, newName: String) {
+        val pageId = getCurrentPageId()
+        if (pageId.isEmpty()) return
+        val prev = getLayersForPage(pageId)
+        val next = LayerOperations.renameLayer(prev, layerId, newName)
+        if (next != prev) commitLayerChange(pageId, prev, next)
+    }
+
+    fun toggleLayerVisibility(layerId: String) {
+        val pageId = getCurrentPageId()
+        if (pageId.isEmpty()) return
+        val prev = getLayersForPage(pageId)
+        val next = LayerOperations.toggleVisibility(prev, layerId)
+        commitLayerChange(pageId, prev, next)
+    }
+
+    fun toggleLayerLock(layerId: String) {
+        val pageId = getCurrentPageId()
+        if (pageId.isEmpty()) return
+        val prev = getLayersForPage(pageId)
+        val next = LayerOperations.toggleLock(prev, layerId)
+        commitLayerChange(pageId, prev, next)
+    }
+
+    fun setLayerOpacity(layerId: String, opacity: Float) {
+        val pageId = getCurrentPageId()
+        if (pageId.isEmpty()) return
+        val prev = getLayersForPage(pageId)
+        val next = LayerOperations.setOpacity(prev, layerId, opacity)
+        commitLayerChange(pageId, prev, next)
+    }
+
+    fun moveLayer(layerId: String, delta: Int) {
+        val pageId = getCurrentPageId()
+        if (pageId.isEmpty()) return
+        val prev = getLayersForPage(pageId)
+        val next = LayerOperations.moveLayer(prev, layerId, delta, pageId)
+        if (next != prev) commitLayerChange(pageId, prev, next)
+    }
+
+    fun clearLayer(layerId: String) {
+        val pageId = getCurrentPageId()
+        if (pageId.isEmpty()) return
+        val elements = getElementsMapForPage(pageId)
+        val toRemove = elements.values.filter { it.layerId == layerId }
+        if (toRemove.isEmpty()) return
+        applyElementReplacement(pageId, removed = toRemove, added = emptyList())
+    }
+
+    fun mergeLayerDown(layerId: String) {
+        val pageId = getCurrentPageId()
+        if (pageId.isEmpty()) return
+        val prev = getLayersForPage(pageId)
+        val targetBelow = LayerOperations.mergeDownTarget(prev, layerId, pageId) ?: return
+        val (nextLayers, deleted) = LayerOperations.deleteLayer(prev, layerId, pageId)
+        if (!deleted) return
+
+        val elements = getElementsMapForPage(pageId)
+        val movedOriginals = elements.values.filter { it.layerId == layerId }
+        val movedUpdated = movedOriginals.map { it.withLayer(targetBelow.id) }
+        activeLayerIdByPage[pageId] = targetBelow.id
+        commitLayerChange(
+            pageId = pageId,
+            prevLayers = prev,
+            nextLayers = nextLayers,
+            removedElements = movedOriginals,
+            addedElements = movedUpdated,
+        )
+    }
+
+    fun deleteLayer(layerId: String) {
+        val pageId = getCurrentPageId()
+        if (pageId.isEmpty()) return
+        val prev = getLayersForPage(pageId)
+        val (nextLayers, deleted) = LayerOperations.deleteLayer(prev, layerId, pageId)
+        if (!deleted) {
+            engineListener?.onBlockedByLayerState("Cannot delete the last remaining layer")
+            return
+        }
+        val elements = getElementsMapForPage(pageId)
+        val removedOnLayer = elements.values.filter { it.layerId == layerId }
+        if (activeLayerIdByPage[pageId] == layerId) {
+            activeLayerIdByPage[pageId] = nextLayers.last().id
+        }
+        commitLayerChange(
+            pageId = pageId,
+            prevLayers = prev,
+            nextLayers = nextLayers,
+            removedElements = removedOnLayer,
+            addedElements = emptyList(),
+        )
+    }
+
+    /**
+     * Generates lightweight `96×96` preview bitmaps for the active page's layers while the
+     * Layers Panel is open. Caller MUST recycle all returned bitmaps on panel dismiss.
+     */
+    fun renderCurrentPageLayerThumbnails(sizePx: Int = 96): Map<String, Bitmap> {
+        val stdRenderer = renderer as? StandardDualLayerRenderer ?: return emptyMap()
+        val pageId = getCurrentPageId()
+        if (pageId.isEmpty()) return emptyMap()
+        val layers = getLayersForPage(pageId)
+        val elements = getElementsMapForPage(pageId).values
+        val pageBounds = if (isMultiPageMode) {
+            layoutEngine.getPage(currentActivePageIndex)?.let { lp ->
+                WorldBounds(0f, 0f, lp.contentWidth, lp.contentHeight)
+            }
+        } else null
+        val darkBg = if (isMultiPageMode) smartDarkMode else canvasBackgroundColor == DARK_CANVAS_BG
+        val result = LinkedHashMap<String, Bitmap>(layers.size)
+        for (layer in layers) {
+            result[layer.id] = stdRenderer.renderLayerThumbnail(layer, elements, pageBounds, sizePx, darkBg)
+        }
+        return result
+    }
+
+    private fun commitLayerChange(
+        pageId: String,
+        prevLayers: List<Layer>,
+        nextLayers: List<Layer>,
+        removedElements: List<Element> = emptyList(),
+        addedElements: List<Element> = emptyList(),
+    ) {
+        setLayersForPage(pageId, nextLayers)
+        if (removedElements.isNotEmpty() || addedElements.isNotEmpty()) {
+            val map = getElementsMapForPage(pageId)
+            val grid = getSpatialGridForPage(pageId)
+            for (r in removedElements) {
+                map.remove(r.id)
+                grid.remove(r.id)
+            }
+            for (a in addedElements) {
+                map[a.id] = a
+                grid.insertElement(a)
+            }
+        }
+        if (!isMultiPageMode) {
+            infiniteLayersVersion++
+            renderer?.onSceneReloaded()
+            infiniteUndoRedo.record(CanvasAction.SetLayers(prevLayers, nextLayers, removedElements, addedElements))
+        } else {
+            recordMultiPageAction(pageId, CanvasAction.SetLayers(prevLayers, nextLayers, removedElements, addedElements))
+        }
+
+        notifyHistoryChanged()
+        notifyActivePageLayers()
+        engineListener?.onWalEvent(pageId, WalRecord.SetLayers(nextLayers))
+        if (removedElements.isNotEmpty() || addedElements.isNotEmpty()) {
+            engineListener?.onWalEvent(
+                pageId,
+                WalRecord.ReplaceElements(
+                    removeIds = removedElements.map { it.id },
+                    addElements = addedElements,
+                ),
+            )
+        }
+        onSceneMutated?.invoke()
+        invalidate()
+    }
+
+    // ---- Lasso Selection Bar Actions ----
+
+    fun clearLassoSelection() {
+        overlay.lasso.clearSelection()
+        if (hiddenElementIds.isNotEmpty()) {
+            hiddenElementIds.clear()
+            if (!isMultiPageMode) renderer?.onSceneReloaded()
+        }
+        notifyLassoSelectionScreenBounds()
+        invalidate()
+    }
+
+    fun lassoCopy() {
+        if (!overlay.lasso.hasSelection) return
+        NoteLabClipboard.copy(overlay.lasso.originalElements)
+    }
+
+    fun lassoCut() {
+        if (!overlay.lasso.hasSelection) return
+        NoteLabClipboard.copy(overlay.lasso.originalElements)
+        lassoDelete()
+    }
+
+    fun lassoDelete() {
+        val pageId = overlay.lasso.selectedPageId ?: return
+        val toRemove = overlay.lasso.originalElements
+        if (toRemove.isEmpty()) return
+        clearLassoSelection()
+        applyElementReplacement(pageId, removed = toRemove, added = emptyList())
+    }
+
+    fun lassoDuplicate() {
+        val pageId = overlay.lasso.selectedPageId ?: return
+        val originals = overlay.lasso.originalElements
+        if (originals.isEmpty()) return
+        val offset = 28f / viewport.zoom.coerceIn(0.5f, 4f)
+        val clones = originals.map { el ->
+            el.cloneWithNewId(newId = UUID.randomUUID().toString(), targetLayerId = el.layerId)
+                .transformed(dx = offset, dy = offset, scale = 1f, rotationRad = 0f, pivotX = 0f, pivotY = 0f)
+        }
+        applyElementReplacement(pageId, removed = emptyList(), added = clones)
+        overlay.lasso.setSelection(pageId, clones)
+        notifyLassoSelectionScreenBounds()
+        invalidate()
+    }
+
+    fun lassoUpdateStyle(newColorArgb: Int? = null, newWidthWorld: Float? = null) {
+        val pageId = overlay.lasso.selectedPageId ?: return
+        val originals = overlay.lasso.originalElements
+        if (originals.isEmpty()) return
+        val updated = originals.map { it.withStyle(newColorArgb, newWidthWorld) }
+        applyElementReplacement(pageId, removed = originals, added = updated)
+        overlay.lasso.setSelection(pageId, updated)
+        notifyLassoSelectionScreenBounds()
+        invalidate()
+    }
+
+    fun lassoMoveToLayer(targetLayerId: String) {
+        val pageId = overlay.lasso.selectedPageId ?: return
+        val layers = getLayersForPage(pageId)
+        val target = layers.firstOrNull { it.id == targetLayerId } ?: return
+        if (!target.isEditable) {
+            engineListener?.onBlockedByLayerState("Target layer is locked or hidden")
+            return
+        }
+        val originals = overlay.lasso.originalElements
+        if (originals.isEmpty()) return
+        val moved = originals.map { it.withLayer(targetLayerId) }
+        applyElementReplacement(pageId, removed = originals, added = moved)
+        overlay.lasso.setSelection(pageId, moved)
+        notifyLassoSelectionScreenBounds()
+        invalidate()
+    }
+
+    fun lassoPaste() {
+        if (!NoteLabClipboard.hasContent.value) return
+        val centerDocX = viewport.screenToWorldX(width * 0.5f)
+        val centerDocY = viewport.screenToWorldY(height * 0.5f)
+        val target = resolveTargetPage(centerDocX, centerDocY) ?: return
+        val activeLayer = requireEditableActiveLayer(target.pageId) ?: return
+        val pasted = NoteLabClipboard.createPastedElements(
+            targetCenterX = centerDocX - target.originDocX,
+            targetCenterY = centerDocY - target.originDocY,
+            targetLayerId = activeLayer.id,
+        )
+        if (pasted.isEmpty()) return
+        applyElementReplacement(target.pageId, removed = emptyList(), added = pasted)
+        overlay.lassoOriginDocX = target.originDocX
+        overlay.lassoOriginDocY = target.originDocY
+        overlay.lassoDarkPaper = target.isDarkPaper
+        overlay.lasso.setSelection(target.pageId, pasted)
+        notifyLassoSelectionScreenBounds()
+        invalidate()
+    }
+
+    private fun applyElementReplacement(
+        pageId: String,
+        removed: List<Element>,
+        added: List<Element>,
+    ) {
+        val map = getElementsMapForPage(pageId)
+        val grid = getSpatialGridForPage(pageId)
+        for (r in removed) {
+            map.remove(r.id)
+            grid.remove(r.id)
+        }
+        for (a in added) {
+            map[a.id] = a
+            grid.insertElement(a)
+        }
+        if (!isMultiPageMode) {
+            if (removed.isNotEmpty()) renderer?.onElementsRemoved(removed)
+            for (a in added) renderer?.onElementCommitted(a)
+            infiniteUndoRedo.record(CanvasAction.ReplaceElements(removed, added))
+        } else {
+            recordMultiPageAction(pageId, CanvasAction.ReplaceElements(removed, added))
+        }
+        notifyHistoryChanged()
+        engineListener?.onWalEvent(
+            pageId,
+            WalRecord.ReplaceElements(removeIds = removed.map { it.id }, addElements = added),
+        )
+        onSceneMutated?.invoke()
+        invalidate()
+    }
+
+    // ---- Undo / Redo / Clear / Stress Test ----
+
     fun undo() {
+        clearLassoSelection()
         if (!isMultiPageMode) {
             val delta = infiniteUndoRedo.undo() ?: return
             applyInfiniteUndoRedoDelta(delta)
@@ -676,6 +1319,7 @@ class NoteCanvasView @JvmOverloads constructor(
     }
 
     fun redo() {
+        clearLassoSelection()
         if (!isMultiPageMode) {
             val delta = infiniteUndoRedo.redo() ?: return
             applyInfiniteUndoRedoDelta(delta)
@@ -689,29 +1333,30 @@ class NoteCanvasView @JvmOverloads constructor(
     }
 
     fun clearCurrentPage() {
-        if (!isMultiPageMode) {
-            if (infiniteStrokesById.isEmpty()) return
-            val previous = infiniteStrokesById.values.toList()
-            infiniteStrokesById.clear()
-            infiniteSpatialGrid.clear()
-            renderer?.onSceneReloaded()
-            infiniteUndoRedo.record(CanvasAction.ClearPage(previous))
-            notifyHistoryChanged()
-            if (infinitePageId.isNotEmpty()) {
-                engineListener?.onWalEvent(infinitePageId, WalRecord.ClearPage)
-            }
-            invalidate()
-            return
+        clearLassoSelection()
+        val pageId = getCurrentPageId()
+        if (pageId.isEmpty()) return
+        val map = getElementsMapForPage(pageId)
+        if (map.isEmpty()) return
+        val previous = map.values.toList()
+        map.clear()
+        getSpatialGridForPage(pageId).clear()
+
+        val action = if (previous.all { it is StrokeElement }) {
+            @Suppress("UNCHECKED_CAST")
+            CanvasAction.ClearPage(previous as List<StrokeElement>)
+        } else {
+            CanvasAction.ReplaceElements(removed = previous, added = emptyList())
         }
-        val activeLp = layoutEngine.getPage(currentActivePageIndex) ?: return
-        val entry = pageInkCache[activeLp.page.id] ?: return
-        if (entry.strokesById.isEmpty()) return
-        val previous = entry.strokesById.values.toList()
-        entry.strokesById.clear()
-        entry.spatialGrid.clear()
-        recordMultiPageAction(activeLp.page.id, CanvasAction.ClearPage(previous))
+        if (!isMultiPageMode) {
+            renderer?.onSceneReloaded()
+            infiniteUndoRedo.record(action)
+        } else {
+            recordMultiPageAction(pageId, action)
+        }
         notifyHistoryChanged()
-        engineListener?.onWalEvent(activeLp.page.id, WalRecord.ClearPage)
+        engineListener?.onWalEvent(pageId, WalRecord.ClearPage)
+        onSceneMutated?.invoke()
         invalidate()
     }
 
@@ -721,9 +1366,6 @@ class NoteCanvasView @JvmOverloads constructor(
         invalidate()
     }
 
-    /**
-     * Performance Stress Test: generates 5,000 realistic multi-point strokes around the viewport.
-     */
     fun generateStressTestStrokes(count: Int = 5_000): Int {
         val rng = Random(System.currentTimeMillis())
         val palette = intArrayOf(
@@ -748,13 +1390,13 @@ class NoteCanvasView @JvmOverloads constructor(
             centerX = lp.contentWidth * 0.5f
             centerY = lp.contentHeight * 0.5f
             spread = minOf(lp.contentWidth, lp.contentHeight) * 0.9f
-            layerId = Layer.createDefault(targetPageId).id
+            layerId = ensureActiveLayerId(targetPageId, getLayersForPage(targetPageId))
         } else {
             targetPageId = infinitePageId
             centerX = viewport.screenToWorldX(width * 0.5f)
             centerY = viewport.screenToWorldY(height * 0.5f)
             spread = 3_600f
-            layerId = infiniteLayers.firstOrNull()?.id ?: Layer.createDefault(infinitePageId).id
+            layerId = ensureActiveLayerId(infinitePageId, infiniteLayers)
         }
 
         val added = ArrayList<StrokeElement>(count)
@@ -808,11 +1450,11 @@ class NoteCanvasView @JvmOverloads constructor(
                 boundingBox = StrokeElement.computeBounds(pts, pointCount, pad),
             )
             if (entry != null) {
-                entry.strokesById[stroke.id] = stroke
-                entry.spatialGrid.insert(stroke)
+                entry.elementsById[stroke.id] = stroke
+                entry.spatialGrid.insertElement(stroke)
             } else {
-                infiniteStrokesById[stroke.id] = stroke
-                infiniteSpatialGrid.insert(stroke)
+                infiniteElementsById[stroke.id] = stroke
+                infiniteSpatialGrid.insertElement(stroke)
             }
             added.add(stroke)
         }
@@ -821,9 +1463,12 @@ class NoteCanvasView @JvmOverloads constructor(
         if (targetPageId.isNotEmpty()) {
             engineListener?.onWalEvent(targetPageId, WalRecord.RestoreStrokes(added))
         }
+        onSceneMutated?.invoke()
         invalidate()
-        return entry?.strokesById?.size ?: infiniteStrokesById.size
+        return entry?.elementsById?.size ?: infiniteElementsById.size
     }
+
+    // ---- Android View Lifecycle & Draw ----
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
@@ -849,6 +1494,7 @@ class NoteCanvasView @JvmOverloads constructor(
             viewport.viewportY -= dy / viewport.zoom
             clampMultiPageViewport()
             trackCurrentVisiblePage()
+            notifyLassoSelectionScreenBounds()
             postInvalidateOnAnimation()
         } else if (lastFlingX != 0 || lastFlingY != 0) {
             lastFlingX = 0
@@ -866,15 +1512,18 @@ class NoteCanvasView @JvmOverloads constructor(
         super.onDraw(canvas)
         val activeRenderer = renderer ?: return
 
+        overlay.nowMs = SystemClock.uptimeMillis()
+        val laserNeedsNextFrame = overlay.laser.pruneExpired(overlay.nowMs)
+
         if (isMultiPageMode) {
             val surround = if (smartDarkMode || canvasBackgroundColor == DARK_CANVAS_BG) {
                 PDF_SURROUND_DARK
             } else {
                 PDF_SURROUND_LIGHT
             }
-            var totalLoadedStrokes = 0
+            var totalLoadedElements = 0
             for (entry in pageInkCache.values) {
-                totalLoadedStrokes += entry.strokesById.size
+                totalLoadedElements += entry.elementsById.size
             }
             activeRenderer.renderMultiPageDocument(
                 canvas = canvas,
@@ -887,19 +1536,19 @@ class NoteCanvasView @JvmOverloads constructor(
                 smartDarkMode = smartDarkMode,
                 pageGridProvider = { pageId ->
                     val existing = pageInkCache[pageId]
-                    if (existing == null) {
-                        ensurePageInkLoaded(pageId)
-                    }
+                    if (existing == null) ensurePageInkLoaded(pageId)
                     existing?.spatialGrid
                 },
-                totalLoadedStrokes = totalLoadedStrokes,
+                pageLayersProvider = { pageId -> pageInkCache[pageId]?.layers },
+                totalLoadedStrokes = totalLoadedElements,
                 activeStroke = activeStroke,
                 eraserCursor = eraserCursor,
+                overlay = overlay,
+                hiddenElementIds = hiddenElementIds,
                 surroundColor = surround,
                 statsOut = renderStats,
             )
 
-            // Detect missing/revoked linked PDF source once
             val src = primaryPdfSource
             if (src != null && !hasReportedMissingSource && pdfController?.isSourceMissing(src) == true) {
                 hasReportedMissingSource = true
@@ -916,12 +1565,20 @@ class NoteCanvasView @JvmOverloads constructor(
                 viewHeight = height,
                 viewport = viewport,
                 spatialGrid = infiniteSpatialGrid,
-                totalStrokes = infiniteStrokesById.size,
+                layers = infiniteLayers,
+                layersVersion = infiniteLayersVersion,
+                totalStrokes = infiniteElementsById.size,
                 activeStroke = activeStroke,
                 eraserCursor = eraserCursor,
+                overlay = overlay,
+                hiddenElementIds = hiddenElementIds,
                 backgroundColor = canvasBackgroundColor,
                 statsOut = renderStats,
             )
+        }
+
+        if (laserNeedsNextFrame) {
+            postInvalidateOnAnimation()
         }
 
         performanceMonitor?.recordFrameDrawn(
@@ -933,6 +1590,7 @@ class NoteCanvasView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        cancelShapeSnapTimer()
         scroller.forceFinished(true)
         viewScope?.cancel()
         viewScope = null
@@ -940,6 +1598,541 @@ class NoteCanvasView @JvmOverloads constructor(
         pdfTileCache = null
         renderer?.release()
         renderer = null
+    }
+
+    // ---- Internal Drawing / Shape / Lasso / Zoom Box Gesture Helpers ----
+
+    private data class ResolvedPage(
+        val pageId: String,
+        val originDocX: Float,
+        val originDocY: Float,
+        val isDarkPaper: Boolean,
+    )
+
+    private fun resolveTargetPage(docX: Float, docY: Float): ResolvedPage? {
+        return if (isMultiPageMode) {
+            val lp = layoutEngine.findTargetPageForPoint(docX, docY) ?: return null
+            ensurePageInkLoaded(lp.page.id)
+            updateCurrentPageIndexIfChanged(lp.index)
+            ResolvedPage(
+                pageId = lp.page.id,
+                originDocX = lp.originDocX,
+                originDocY = lp.originDocY,
+                isDarkPaper = if (lp.page.isPdfPage) smartDarkMode else lp.page.paperTint.isDark,
+            )
+        } else {
+            ResolvedPage(
+                pageId = infinitePageId,
+                originDocX = 0f,
+                originDocY = 0f,
+                isDarkPaper = false,
+            )
+        }
+    }
+
+    private fun requireEditableActiveLayer(pageId: String): Layer? {
+        val layers = getLayersForPage(pageId)
+        val active = resolveActiveLayerForPage(pageId, layers) ?: return null
+        if (active.isLocked) {
+            engineListener?.onBlockedByLayerState("Active layer \"${active.name}\" is locked")
+            return null
+        }
+        if (!active.isVisible) {
+            engineListener?.onBlockedByLayerState("Active layer \"${active.name}\" is hidden")
+            return null
+        }
+        return active
+    }
+
+    private fun beginFreehandStrokeGesture(
+        target: ResolvedPage,
+        screenX: Float,
+        screenY: Float,
+        docX: Float,
+        docY: Float,
+    ) {
+        val layer = requireEditableActiveLayer(target.pageId) ?: return
+        smoother.reset()
+        smoother.shouldAcceptScreenPoint(screenX, screenY)
+
+        val worldWidth = StrokePaintHelper.computeWorldWidth(
+            widthPx = currentBrush.widthPx,
+            zoom = viewport.zoom,
+            adaptiveWidth = currentBrush.adaptiveWidth,
+        )
+        activeStroke.isActive = true
+        activeStroke.targetPageId = target.pageId
+        activeStroke.targetOriginDocX = target.originDocX
+        activeStroke.targetOriginDocY = target.originDocY
+        activeStroke.toolType = currentBrush.toolType
+        activeStroke.colorArgb = currentBrush.colorArgb
+        activeStroke.widthWorld = worldWidth
+        activeStroke.opacity = currentBrush.opacity
+        activeStroke.softness = currentBrush.softness
+        activeStroke.isDarkPaper = target.isDarkPaper
+        activeStroke.layerOpacity = layer.opacity
+        activeStroke.pointBuffer.reset()
+        activeStroke.pointBuffer.append(docX - target.originDocX, docY - target.originDocY)
+
+        if (autoShapeSnapEnabled) {
+            holdAnchorScreenX = screenX
+            holdAnchorScreenY = screenY
+            scheduleShapeSnapTimer()
+        }
+        invalidate()
+    }
+
+    private fun commitFreehandStroke() {
+        if (!activeStroke.isActive || activeStroke.pointBuffer.pointCount == 0) {
+            activeStroke.isActive = false
+            return
+        }
+        val committedPoints = activeStroke.pointBuffer.toTrimmedArray()
+        val pad = StrokePaintHelper.computeBoundsPadding(
+            toolType = activeStroke.toolType,
+            widthWorld = activeStroke.widthWorld,
+            softness = activeStroke.softness,
+        )
+        val targetPageId = activeStroke.targetPageId
+        val layerId = ensureActiveLayerId(targetPageId, getLayersForPage(targetPageId))
+
+        val stroke = StrokeElement(
+            id = UUID.randomUUID().toString(),
+            layerId = layerId,
+            toolType = activeStroke.toolType,
+            colorArgb = activeStroke.colorArgb,
+            widthWorld = activeStroke.widthWorld,
+            opacity = activeStroke.opacity,
+            softness = activeStroke.softness,
+            adaptiveWidth = currentBrush.adaptiveWidth,
+            points = committedPoints,
+            boundingBox = StrokeElement.computeBounds(
+                points = committedPoints,
+                pointCount = committedPoints.size / 2,
+                padWorld = pad,
+            ),
+        )
+
+        activeStroke.isActive = false
+        activeStroke.pointBuffer.reset()
+
+        commitExternalElement(targetPageId, stroke)
+    }
+
+    private fun scheduleShapeSnapTimer() {
+        removeCallbacks(shapeSnapRunnable)
+        postDelayed(shapeSnapRunnable, autoShapeSnapHoldMs)
+    }
+
+    private fun cancelShapeSnapTimer() {
+        removeCallbacks(shapeSnapRunnable)
+    }
+
+    private fun attemptAutoShapeSnap() {
+        if (!autoShapeSnapEnabled || !activeStroke.isActive) return
+        val count = activeStroke.pointBuffer.pointCount
+        if (count < 5) return
+        val recognized = ShapeRecognizer.recognize(activeStroke.pointBuffer.rawArray, count) ?: return
+
+        val pageId = activeStroke.targetPageId
+        val layerId = ensureActiveLayerId(pageId, getLayersForPage(pageId))
+        val snapped = ShapeElement(
+            id = UUID.randomUUID().toString(),
+            layerId = layerId,
+            shapeType = recognized.shapeType,
+            colorArgb = activeStroke.colorArgb,
+            widthWorld = activeStroke.widthWorld,
+            opacity = activeStroke.opacity,
+            fillEnabled = false,
+            startX = recognized.startX,
+            startY = recognized.startY,
+            endX = recognized.endX,
+            endY = recognized.endY,
+            rotationDeg = recognized.rotationDeg,
+        )
+
+        snappedFromHandwriting = true
+        shapeStartLocalX = recognized.startX
+        shapeStartLocalY = recognized.startY
+        overlay.activeShape.isActive = true
+        overlay.activeShape.targetPageId = pageId
+        overlay.activeShape.targetOriginDocX = activeStroke.targetOriginDocX
+        overlay.activeShape.targetOriginDocY = activeStroke.targetOriginDocY
+        overlay.activeShape.layerOpacity = activeStroke.layerOpacity
+        overlay.activeShape.shape = snapped
+
+        activeStroke.isActive = false
+        activeStroke.pointBuffer.reset()
+        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        invalidate()
+    }
+
+    private fun beginDedicatedShapeGesture(target: ResolvedPage, docX: Float, docY: Float) {
+        val layer = requireEditableActiveLayer(target.pageId) ?: return
+        val localX = docX - target.originDocX
+        val localY = docY - target.originDocY
+        shapeStartLocalX = localX
+        shapeStartLocalY = localY
+
+        val worldWidth = StrokePaintHelper.computeWorldWidth(
+            widthPx = shapeWidthPx,
+            zoom = viewport.zoom,
+            adaptiveWidth = currentBrush.adaptiveWidth,
+        )
+        overlay.activeShape.isActive = true
+        overlay.activeShape.targetPageId = target.pageId
+        overlay.activeShape.targetOriginDocX = target.originDocX
+        overlay.activeShape.targetOriginDocY = target.originDocY
+        overlay.activeShape.layerOpacity = layer.opacity
+        overlay.activeShape.shape = ShapeElement(
+            id = UUID.randomUUID().toString(),
+            layerId = layer.id,
+            shapeType = shapeType,
+            colorArgb = shapeColorArgb,
+            widthWorld = worldWidth,
+            opacity = shapeOpacity,
+            fillEnabled = shapeFillEnabled && shapeType.supportsFill,
+            fillColorArgb = shapeColorArgb,
+            startX = localX,
+            startY = localY,
+            endX = localX,
+            endY = localY,
+        )
+        invalidate()
+    }
+
+    private fun updateActiveShapeDrag(docX: Float, docY: Float) {
+        val current = overlay.activeShape.shape ?: return
+        if (!overlay.activeShape.isActive) return
+        val rawEndX = docX - overlay.activeShape.targetOriginDocX
+        val rawEndY = docY - overlay.activeShape.targetOriginDocY
+
+        val (finalEndX, finalEndY) = if (
+            current.shapeType == ShapeType.LINE ||
+            current.shapeType == ShapeType.ARROW ||
+            current.shapeType == ShapeType.DOUBLE_ARROW
+        ) {
+            ShapeRecognizer.snapAngleIfClose(shapeStartLocalX, shapeStartLocalY, rawEndX, rawEndY, thresholdDeg = 8f)
+        } else {
+            rawEndX to rawEndY
+        }
+
+        overlay.activeShape.shape = current.copy(
+            endX = finalEndX,
+            endY = finalEndY,
+            boundingBox = ShapeElement.computeShapeBounds(
+                current.shapeType,
+                current.startX,
+                current.startY,
+                finalEndX,
+                finalEndY,
+                current.widthWorld,
+                current.rotationDeg,
+            ),
+        )
+        invalidate()
+    }
+
+    private fun commitActiveShape() {
+        val shape = overlay.activeShape.shape
+        val pageId = overlay.activeShape.targetPageId
+        overlay.activeShape.isActive = false
+        overlay.activeShape.shape = null
+
+        if (shape == null || pageId.isEmpty()) {
+            invalidate()
+            return
+        }
+        val dragDist = hypot((shape.endX - shape.startX).toDouble(), (shape.endY - shape.startY).toDouble()).toFloat()
+        if (dragDist < 4f) {
+            invalidate()
+            return
+        }
+        commitExternalElement(pageId, shape)
+    }
+
+    private fun beginLassoGesture(target: ResolvedPage, docX: Float, docY: Float) {
+        val localX = docX - target.originDocX
+        val localY = docY - target.originDocY
+
+        if (overlay.lasso.hasSelection && overlay.lasso.selectedPageId == target.pageId) {
+            val handleRadiusWorld = (22f * density) / viewport.zoom.coerceAtLeast(0.1f)
+            val handle = overlay.lasso.hitTestHandle(localX, localY, handleRadiusWorld)
+            if (handle != LassoController.DragHandle.NONE) {
+                overlay.lasso.beginTransform(handle, localX, localY)
+                hiddenElementIds.clear()
+                hiddenElementIds.addAll(overlay.lasso.selectedIds)
+                if (!isMultiPageMode) {
+                    renderer?.invalidateWorldBounds(overlay.lasso.baseBounds.expandedBy(16f))
+                }
+                invalidate()
+                return
+            }
+        }
+
+        val editableIds = getLayersForPage(target.pageId).filter { it.isEditable }.map { it.id }.toSet()
+        if (editableIds.isEmpty()) {
+            engineListener?.onBlockedByLayerState("All layers are locked or hidden")
+            return
+        }
+        clearLassoSelection()
+        overlay.lassoOriginDocX = target.originDocX
+        overlay.lassoOriginDocY = target.originDocY
+        overlay.lassoDarkPaper = target.isDarkPaper
+        overlay.lasso.beginLoop(localX, localY, target.pageId)
+        invalidate()
+    }
+
+    private fun updateLassoGesture(docX: Float, docY: Float) {
+        val localX = docX - overlay.lassoOriginDocX
+        val localY = docY - overlay.lassoOriginDocY
+        if (overlay.lasso.isTransforming) {
+            overlay.lasso.updateTransform(localX, localY)
+            notifyLassoSelectionScreenBounds()
+            invalidate()
+        } else if (overlay.lasso.isDrawingLoop) {
+            overlay.lasso.appendLoopPoint(localX, localY)
+            invalidate()
+        }
+    }
+
+    private fun commitLassoGesture() {
+        val lasso = overlay.lasso
+        if (lasso.isTransforming) {
+            val pageId = lasso.selectedPageId
+            val originals = lasso.originalElements
+            val hasChange = lasso.hasPendingTransform()
+            val transformed = if (hasChange) lasso.commitTransformedElements() else {
+                lasso.resetTransform()
+                originals
+            }
+            hiddenElementIds.clear()
+            if (hasChange && pageId != null && originals.isNotEmpty()) {
+                applyElementReplacement(pageId, removed = originals, added = transformed)
+            } else if (!isMultiPageMode) {
+                renderer?.invalidateWorldBounds(lasso.baseBounds.expandedBy(16f))
+            }
+            notifyLassoSelectionScreenBounds()
+            invalidate()
+            return
+        }
+
+        if (lasso.isDrawingLoop) {
+            val pageId = lasso.selectedPageId ?: getCurrentPageId()
+            val editableIds = getLayersForPage(pageId).filter { it.isEditable }.map { it.id }.toSet()
+            val candidates = getElementsMapForPage(pageId).values.toList()
+            lasso.finishLoopAndSelect(pageId, candidates, editableIds)
+            notifyLassoSelectionScreenBounds()
+            invalidate()
+        }
+    }
+
+    private fun cancelLassoGesture() {
+        if (overlay.lasso.isTransforming) {
+            overlay.lasso.resetTransform()
+            hiddenElementIds.clear()
+            if (!isMultiPageMode) renderer?.onSceneReloaded()
+        } else if (overlay.lasso.isDrawingLoop) {
+            overlay.lasso.clearSelection()
+        }
+        notifyLassoSelectionScreenBounds()
+    }
+
+    private fun notifyLassoSelectionScreenBounds() {
+        val lasso = overlay.lasso
+        if (!lasso.hasSelection) {
+            engineListener?.onLassoSelectionChanged(0, null)
+            return
+        }
+        val b = lasso.currentBounds
+        val rect = ScreenRect(
+            left = viewport.worldToScreenX(overlay.lassoOriginDocX + b.left),
+            top = viewport.worldToScreenY(overlay.lassoOriginDocY + b.top),
+            right = viewport.worldToScreenX(overlay.lassoOriginDocX + b.right),
+            bottom = viewport.worldToScreenY(overlay.lassoOriginDocY + b.bottom),
+        )
+        engineListener?.onLassoSelectionChanged(lasso.selectedIds.size, rect)
+    }
+
+    private fun tryBeginZoomBoxFrameDrag(
+        screenX: Float,
+        screenY: Float,
+        docX: Float,
+        docY: Float,
+    ): Boolean {
+        val b = overlay.zoomBox.targetBounds
+        val sLeft = viewport.worldToScreenX(b.left)
+        val sTop = viewport.worldToScreenY(b.top)
+        val sRight = viewport.worldToScreenX(b.right)
+        val sBottom = viewport.worldToScreenY(b.bottom)
+        val knobHitR = 26f * density
+        if (hypot((screenX - sRight).toDouble(), (screenY - sBottom).toDouble()) <= knobHitR) {
+            zoomBoxDragMode = ZoomBoxDragMode.RESIZE
+            zoomBoxDragLastDocX = docX
+            zoomBoxDragLastDocY = docY
+            return true
+        }
+        if (screenX in sLeft..sRight && screenY in sTop..sBottom) {
+            zoomBoxDragMode = ZoomBoxDragMode.MOVE
+            zoomBoxDragLastDocX = docX
+            zoomBoxDragLastDocY = docY
+            return true
+        }
+        return false
+    }
+
+    private fun updateZoomBoxFrameDrag(docX: Float, docY: Float) {
+        val dx = docX - zoomBoxDragLastDocX
+        val dy = docY - zoomBoxDragLastDocY
+        zoomBoxDragLastDocX = docX
+        zoomBoxDragLastDocY = docY
+        val updated = when (zoomBoxDragMode) {
+            ZoomBoxDragMode.MOVE -> overlay.zoomBox.moveBy(dx, dy, updateRowStart = true)
+            ZoomBoxDragMode.RESIZE -> {
+                val cur = overlay.zoomBox.targetBounds
+                overlay.zoomBox.resizeTo(cur.width + dx, cur.height + dy)
+            }
+            ZoomBoxDragMode.NONE -> overlay.zoomBox
+        }.clampToBounds(getDocumentClampBounds())
+        overlay.zoomBox = updated
+        engineListener?.onZoomBoxStateChanged(updated)
+        invalidate()
+    }
+
+    // ---- Eraser Execution (Stroke + Partial + Highlighter Only + Locked Layer Safe) ----
+
+    private fun performEraseAt(screenX: Float, screenY: Float) {
+        val docX = viewport.screenToWorldX(screenX)
+        val docY = viewport.screenToWorldY(screenY)
+        val worldRadius = (eraserRadiusPx * density) / viewport.zoom
+        performEraseAtDocPoint(docX, docY, worldRadius)
+    }
+
+    private fun performEraseAtDocPoint(docX: Float, docY: Float, worldRadius: Float) {
+        val target = resolveTargetPage(docX, docY) ?: return
+        val pageId = target.pageId
+        if (isMultiPageMode && currentErasePageId.isNotEmpty() && currentErasePageId != pageId) {
+            return
+        }
+
+        val layers = getLayersForPage(pageId)
+        val editableIds = layers.filter { it.isEditable }.map { it.id }.toSet()
+        if (editableIds.isEmpty()) return
+
+        val localX = docX - target.originDocX
+        val localY = docY - target.originDocY
+        val grid = getSpatialGridForPage(pageId)
+        val map = getElementsMapForPage(pageId)
+
+        grid.hitTestElements(
+            worldX = localX,
+            worldY = localY,
+            hitRadiusWorld = worldRadius,
+            allowedLayerIds = editableIds,
+            highlighterOnly = eraserHighlighterOnly,
+            outHits = eraseHitScratch,
+        )
+        if (eraseHitScratch.isEmpty()) return
+
+        currentErasePageId = pageId
+
+        if (eraserMode == EraserMode.STROKE) {
+            for (i in 0 until eraseHitScratch.size) {
+                val hit = eraseHitScratch[i]
+                if (map.remove(hit.id) != null) {
+                    grid.remove(hit.id)
+                    if (!eraseCreatedIds.remove(hit.id)) {
+                        eraseInitialRemovedById.putIfAbsent(hit.id, hit)
+                    } else {
+                        eraseCurrentCreatedById.remove(hit.id)
+                    }
+                    if (!isMultiPageMode) {
+                        renderer?.invalidateWorldBounds(hit.boundingBox)
+                    }
+                }
+            }
+        } else {
+            // Geometric Partial Eraser (pure vector splitting, zero BlendMode.CLEAR)
+            for (i in 0 until eraseHitScratch.size) {
+                val hit = eraseHitScratch[i]
+                val split = GeometricStrokeSplitter.splitElementByCircle(hit, localX, localY, worldRadius)
+                if (!split.wasModified) continue
+
+                if (map.remove(hit.id) != null) {
+                    grid.remove(hit.id)
+                    if (!eraseCreatedIds.remove(hit.id)) {
+                        eraseInitialRemovedById.putIfAbsent(hit.id, hit)
+                    } else {
+                        eraseCurrentCreatedById.remove(hit.id)
+                    }
+                    if (!isMultiPageMode) {
+                        renderer?.invalidateWorldBounds(hit.boundingBox)
+                    }
+                    for (piece in split.replacements) {
+                        map[piece.id] = piece
+                        grid.insertElement(piece)
+                        eraseCreatedIds.add(piece.id)
+                        eraseCurrentCreatedById[piece.id] = piece
+                        if (!isMultiPageMode) {
+                            renderer?.onElementCommitted(piece)
+                        }
+                    }
+                }
+            }
+        }
+        onSceneMutated?.invoke()
+    }
+
+    // ---- Page Ink & Layer Lookup Helpers ----
+
+    private fun getLayersForPage(pageId: String): List<Layer> {
+        return if (!isMultiPageMode) {
+            if (infiniteLayers.isEmpty()) infiniteLayers = listOf(Layer.createDefault(pageId))
+            infiniteLayers
+        } else {
+            val entry = getOrCreateInkEntry(pageId)
+            if (entry.layers.isEmpty()) entry.layers = listOf(Layer.createDefault(pageId))
+            entry.layers
+        }
+    }
+
+    private fun setLayersForPage(pageId: String, layers: List<Layer>) {
+        val norm = LayerOperations.normalized(layers, pageId)
+        if (!isMultiPageMode) {
+            infiniteLayers = norm
+        } else {
+            getOrCreateInkEntry(pageId).layers = norm
+        }
+        ensureActiveLayerId(pageId, norm)
+    }
+
+    private fun getElementsMapForPage(pageId: String): LinkedHashMap<String, Element> =
+        if (!isMultiPageMode) infiniteElementsById else getOrCreateInkEntry(pageId).elementsById
+
+    private fun getSpatialGridForPage(pageId: String): SpatialGrid =
+        if (!isMultiPageMode) infiniteSpatialGrid else getOrCreateInkEntry(pageId).spatialGrid
+
+    private fun ensureActiveLayerId(pageId: String, layers: List<Layer>): String {
+        val current = activeLayerIdByPage[pageId]
+        if (current != null && layers.any { it.id == current }) return current
+        val chosen = layers.lastOrNull { it.isEditable }?.id
+            ?: layers.lastOrNull()?.id
+            ?: Layer.createDefault(pageId).id
+        activeLayerIdByPage[pageId] = chosen
+        return chosen
+    }
+
+    private fun resolveActiveLayerForPage(pageId: String, layers: List<Layer>): Layer? {
+        val id = ensureActiveLayerId(pageId, layers)
+        return layers.firstOrNull { it.id == id } ?: layers.firstOrNull()
+    }
+
+    private fun notifyActivePageLayers() {
+        val pageId = getCurrentPageId()
+        if (pageId.isEmpty()) return
+        val layers = getLayersForPage(pageId)
+        val activeId = ensureActiveLayerId(pageId, layers)
+        engineListener?.onLayersChanged(pageId, layers, activeId)
     }
 
     private fun applyPendingJumpIfReady() {
@@ -957,19 +2150,21 @@ class NoteCanvasView @JvmOverloads constructor(
             try {
                 val snapshot = storage.loadPage(pageId)
                 val existing = pageInkCache[pageId]
-                val entry = existing ?: PageInkEntry(
-                    pageId = pageId,
-                    layers = snapshot.layers.ifEmpty { listOf(Layer.createDefault(pageId)) },
-                )
-                entry.layers = snapshot.layers.ifEmpty { listOf(Layer.createDefault(pageId)) }
+                val normLayers = LayerOperations.normalized(snapshot.layers, pageId)
+                val entry = existing ?: PageInkEntry(pageId = pageId, layers = normLayers)
+                entry.layers = normLayers
                 for (el in snapshot.elements) {
-                    if (el is StrokeElement && !entry.strokesById.containsKey(el.id)) {
-                        entry.strokesById[el.id] = el
-                        entry.spatialGrid.insert(el)
+                    if (!entry.elementsById.containsKey(el.id)) {
+                        entry.elementsById[el.id] = el
+                        entry.spatialGrid.insertElement(el)
                     }
                 }
                 pageInkCache[pageId] = entry
                 evictDistantInkPagesIfNeeded(keepPageId = pageId)
+                if (pageId == getCurrentPageId()) {
+                    notifyActivePageLayers()
+                }
+                onSceneMutated?.invoke()
                 invalidate()
             } finally {
                 loadingPageIds.remove(pageId)
@@ -997,45 +2192,7 @@ class NoteCanvasView @JvmOverloads constructor(
         }
     }
 
-    private fun performEraseAt(screenX: Float, screenY: Float) {
-        val docX = viewport.screenToWorldX(screenX)
-        val docY = viewport.screenToWorldY(screenY)
-        val worldRadius = (eraserRadiusPx * density) / viewport.zoom
-
-        if (!isMultiPageMode) {
-            infiniteSpatialGrid.hitTestStrokes(docX, docY, worldRadius, eraseHitScratch)
-            if (eraseHitScratch.isEmpty()) return
-            for (i in 0 until eraseHitScratch.size) {
-                val hit = eraseHitScratch[i]
-                if (infiniteStrokesById.remove(hit.id) != null) {
-                    infiniteSpatialGrid.remove(hit.id)
-                    currentEraseRemoved.add(hit)
-                }
-            }
-            renderer?.onStrokesRemoved(eraseHitScratch)
-            return
-        }
-
-        val lp = layoutEngine.findTargetPageForPoint(docX, docY) ?: return
-        val entry = pageInkCache[lp.page.id] ?: return
-        val localX = lp.docToLocalX(docX)
-        val localY = lp.docToLocalY(docY)
-
-        entry.spatialGrid.hitTestStrokes(localX, localY, worldRadius, eraseHitScratch)
-        if (eraseHitScratch.isEmpty()) return
-        if (currentErasePageId.isNotEmpty() && currentErasePageId != lp.page.id) {
-            // Keep one clean undo batch per page
-            return
-        }
-        currentErasePageId = lp.page.id
-        for (i in 0 until eraseHitScratch.size) {
-            val hit = eraseHitScratch[i]
-            if (entry.strokesById.remove(hit.id) != null) {
-                entry.spatialGrid.remove(hit.id)
-                currentEraseRemoved.add(hit)
-            }
-        }
-    }
+    // ---- Undo / Redo Execution ----
 
     private fun recordMultiPageAction(pageId: String, action: CanvasAction) {
         if (multiPageUndoStack.size >= 150) {
@@ -1045,89 +2202,91 @@ class NoteCanvasView @JvmOverloads constructor(
         multiPageRedoStack.clear()
     }
 
-    private fun inverseForUndo(action: CanvasAction): UndoRedoDelta = when (action) {
-        is CanvasAction.AddStroke -> UndoRedoDelta(
-            strokeIdsToRemove = listOf(action.stroke.id),
-            walRecord = WalRecord.RemoveStrokes(listOf(action.stroke.id)),
-        )
-        is CanvasAction.RemoveStrokes -> UndoRedoDelta(
-            strokesToAdd = action.strokes,
-            walRecord = WalRecord.RestoreStrokes(action.strokes),
-        )
-        is CanvasAction.ClearPage -> UndoRedoDelta(
-            strokesToAdd = action.removedStrokes,
-            walRecord = WalRecord.RestoreStrokes(action.removedStrokes),
-        )
+    private fun inverseForUndo(action: CanvasAction): UndoRedoDelta {
+        val tmp = UndoRedoManager(maxHistory = 2)
+        tmp.record(action)
+        return tmp.undo()!!
     }
 
-    private fun forwardForRedo(action: CanvasAction): UndoRedoDelta = when (action) {
-        is CanvasAction.AddStroke -> UndoRedoDelta(
-            strokesToAdd = listOf(action.stroke),
-            walRecord = WalRecord.AddStroke(action.stroke),
-        )
-        is CanvasAction.RemoveStrokes -> {
-            val ids = action.strokes.map { it.id }
-            UndoRedoDelta(
-                strokeIdsToRemove = ids,
-                walRecord = WalRecord.RemoveStrokes(ids),
-            )
-        }
-        is CanvasAction.ClearPage -> UndoRedoDelta(
-            clearAll = true,
-            walRecord = WalRecord.ClearPage,
-        )
+    private fun forwardForRedo(action: CanvasAction): UndoRedoDelta {
+        val tmp = UndoRedoManager(maxHistory = 2)
+        tmp.record(action)
+        tmp.undo()
+        return tmp.redo()!!
     }
 
     private fun applyMultiPageDelta(pageId: String, delta: UndoRedoDelta) {
         val entry = getOrCreateInkEntry(pageId)
+        delta.layersToSet?.let { newLayers ->
+            entry.layers = LayerOperations.normalized(newLayers, pageId)
+            ensureActiveLayerId(pageId, entry.layers)
+        }
         if (delta.clearAll) {
-            entry.strokesById.clear()
+            entry.elementsById.clear()
             entry.spatialGrid.clear()
         } else {
-            for (id in delta.strokeIdsToRemove) {
-                if (entry.strokesById.remove(id) != null) {
+            for (id in delta.allIdsToRemove()) {
+                if (entry.elementsById.remove(id) != null) {
                     entry.spatialGrid.remove(id)
                 }
             }
-            for (stroke in delta.strokesToAdd) {
-                entry.strokesById[stroke.id] = stroke
-                entry.spatialGrid.insert(stroke)
+            for (el in delta.allElementsToAdd()) {
+                entry.elementsById[el.id] = el
+                entry.spatialGrid.insertElement(el)
             }
         }
         notifyHistoryChanged()
+        if (delta.layersToSet != null) notifyActivePageLayers()
         engineListener?.onWalEvent(pageId, delta.walRecord)
+        delta.extraWalRecord?.let { engineListener?.onWalEvent(pageId, it) }
+        onSceneMutated?.invoke()
         invalidate()
     }
 
     private fun applyInfiniteUndoRedoDelta(delta: UndoRedoDelta) {
+        var needsFullReload = false
+        delta.layersToSet?.let { newLayers ->
+            infiniteLayers = LayerOperations.normalized(newLayers, infinitePageId)
+            infiniteLayersVersion++
+            ensureActiveLayerId(infinitePageId, infiniteLayers)
+            needsFullReload = true
+        }
         if (delta.clearAll) {
-            infiniteStrokesById.clear()
+            infiniteElementsById.clear()
             infiniteSpatialGrid.clear()
-            renderer?.onSceneReloaded()
+            needsFullReload = true
         } else {
-            val removedForTileInvalidation = ArrayList<StrokeElement>(delta.strokeIdsToRemove.size)
-            for (id in delta.strokeIdsToRemove) {
-                val removed = infiniteStrokesById.remove(id)
+            val removedForInvalidation = ArrayList<Element>()
+            for (id in delta.allIdsToRemove()) {
+                val removed = infiniteElementsById.remove(id)
                 if (removed != null) {
                     infiniteSpatialGrid.remove(id)
-                    removedForTileInvalidation.add(removed)
+                    removedForInvalidation.add(removed)
                 }
             }
-            if (removedForTileInvalidation.isNotEmpty()) {
-                renderer?.onStrokesRemoved(removedForTileInvalidation)
+            if (removedForInvalidation.isNotEmpty() && !needsFullReload) {
+                renderer?.onElementsRemoved(removedForInvalidation)
             }
-            for (stroke in delta.strokesToAdd) {
-                infiniteStrokesById[stroke.id] = stroke
-                infiniteSpatialGrid.insert(stroke)
-                renderer?.onStrokeCommitted(stroke)
+            for (el in delta.allElementsToAdd()) {
+                infiniteElementsById[el.id] = el
+                infiniteSpatialGrid.insertElement(el)
+                if (!needsFullReload) renderer?.onElementCommitted(el)
             }
+        }
+        if (needsFullReload) {
+            renderer?.onSceneReloaded()
         }
         notifyHistoryChanged()
+        if (delta.layersToSet != null) notifyActivePageLayers()
         if (infinitePageId.isNotEmpty()) {
             engineListener?.onWalEvent(infinitePageId, delta.walRecord)
+            delta.extraWalRecord?.let { engineListener?.onWalEvent(infinitePageId, it) }
         }
+        onSceneMutated?.invoke()
         invalidate()
     }
+
+    // ---- Viewport & Notebook Ergonomics ----
 
     private fun isMultiPageHorizontallyLocked(): Boolean {
         if (!isMultiPageMode || freeMovementOfPaper || width <= 0 || viewport.zoom <= 0f) return false
@@ -1162,7 +2321,9 @@ class NoteCanvasView @JvmOverloads constructor(
         if (newIndex != currentActivePageIndex) {
             currentActivePageIndex = newIndex
             layoutEngine.getPage(newIndex)?.let { lp ->
+                ensurePageInkLoaded(lp.page.id)
                 engineListener?.onActivePageChanged(newIndex, lp.page.id)
+                notifyActivePageLayers()
             }
         }
     }
@@ -1239,5 +2400,6 @@ class NoteCanvasView @JvmOverloads constructor(
         private const val AUTO_ADD_PAGE_BOTTOM_FRACTION = 0.86f
         private const val PULL_TO_ADD_THRESHOLD_DP = 72f
         private const val PULL_TO_ADD_MAX_DP = 110f
+        private const val SHAPE_SNAP_STILL_RADIUS_DP = 8f
     }
 }

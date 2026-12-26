@@ -7,10 +7,8 @@ import android.graphics.Color
 import android.graphics.Path
 import android.net.Uri
 import com.bodybth.notelab.core.engine.StrokePaintHelper
-import com.bodybth.notelab.core.engine.StrokeSmoother
 import com.bodybth.notelab.core.model.Document
 import com.bodybth.notelab.core.model.PageGeometry
-import com.bodybth.notelab.core.model.StrokeElement
 import com.bodybth.notelab.core.model.VirtualPage
 import com.bodybth.notelab.core.storage.PageStorageManager
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
@@ -95,16 +93,20 @@ class PdfExportManager(
                 val layerUtility = LayerUtility(outDoc)
 
                 pages.forEachIndexed { idx, rawPage ->
-                    val strokes: List<StrokeElement> = if (includeAnnotations) {
-                        val snapshot = pageStorage.loadPage(rawPage.id)
-                        snapshot.elements.filterIsInstance<StrokeElement>()
+                    val snapshot = if (includeAnnotations) {
+                        pageStorage.loadPage(rawPage.id)
+                    } else {
+                        null
+                    }
+                    val visibleOrdered = if (snapshot != null) {
+                        PdfVectorStrokeWriter.collectVisibleOrderedElements(snapshot.layers, snapshot.elements)
                     } else {
                         emptyList()
                     }
 
-                    // For Infinite Canvas pages (width/height == 0), fit a clean vector page around strokes
+                    // For Infinite Canvas pages (width/height == 0), fit a clean vector page around visible elements
                     val page = if (rawPage.isInfinite) {
-                        buildFittedInfiniteExportPage(rawPage, strokes)
+                        buildFittedInfiniteExportPage(rawPage, visibleOrdered.map { it.first })
                     } else {
                         rawPage
                     }
@@ -165,8 +167,8 @@ class PdfExportManager(
                             cs.fill()
                         }
 
-                        if (strokes.isNotEmpty()) {
-                            PdfVectorStrokeWriter.writeStrokes(cs, page, strokes)
+                        if (snapshot != null && visibleOrdered.isNotEmpty()) {
+                            PdfVectorStrokeWriter.writeVisibleLayers(cs, page, snapshot.layers, snapshot.elements)
                         }
                     }
                     onProgress(idx + 1, pages.size)
@@ -190,7 +192,7 @@ class PdfExportManager(
     }
 
     /**
-     * Exports a single [page] (PDF background + expanded margins + annotations) to a PNG or JPG image.
+     * Exports a single [page] (PDF background + expanded margins + visible layers) to a PNG or JPG image.
      */
     suspend fun exportPageToImage(
         document: Document,
@@ -202,20 +204,21 @@ class PdfExportManager(
         runCatching {
             exportsDir.mkdirs()
 
-            val strokes = if (includeAnnotations) {
-                pageStorage.loadPage(page.id).elements.filterIsInstance<StrokeElement>()
+            val visibleOrdered = if (includeAnnotations) {
+                val snap = pageStorage.loadPage(page.id)
+                PdfVectorStrokeWriter.collectVisibleOrderedElements(snap.layers, snap.elements)
             } else {
                 emptyList()
             }
 
-            // Compute page dimensions (handle Infinite Canvas cleanly by computing stroke bounding box)
+            // Compute page dimensions (handle Infinite Canvas cleanly by computing element bounding box)
             val totalW: Float
             val totalH: Float
             val originOffsetX: Float
             val originOffsetY: Float
 
             if (page.isInfinite) {
-                if (strokes.isEmpty()) {
+                if (visibleOrdered.isEmpty()) {
                     totalW = 1200f
                     totalH = 1600f
                     originOffsetX = 600f
@@ -225,11 +228,11 @@ class PdfExportManager(
                     var minY = Float.POSITIVE_INFINITY
                     var maxX = Float.NEGATIVE_INFINITY
                     var maxY = Float.NEGATIVE_INFINITY
-                    for (s in strokes) {
-                        if (s.boundingBox.left < minX) minX = s.boundingBox.left
-                        if (s.boundingBox.top < minY) minY = s.boundingBox.top
-                        if (s.boundingBox.right > maxX) maxX = s.boundingBox.right
-                        if (s.boundingBox.bottom > maxY) maxY = s.boundingBox.bottom
+                    for ((el, _) in visibleOrdered) {
+                        if (el.boundingBox.left < minX) minX = el.boundingBox.left
+                        if (el.boundingBox.top < minY) minY = el.boundingBox.top
+                        if (el.boundingBox.right > maxX) maxX = el.boundingBox.right
+                        if (el.boundingBox.bottom > maxY) maxY = el.boundingBox.bottom
                     }
                     val pad = 64f
                     totalW = (maxX - minX + pad * 2f).coerceIn(400f, 3200f)
@@ -293,7 +296,7 @@ class PdfExportManager(
                     canvas.restore()
                 }
 
-                if (strokes.isNotEmpty()) {
+                if (visibleOrdered.isNotEmpty()) {
                     val canvas = Canvas(bitmap)
                     val paintHelper = StrokePaintHelper()
                     val path = Path()
@@ -301,9 +304,8 @@ class PdfExportManager(
                     canvas.save()
                     canvas.scale(effectiveScale, effectiveScale)
                     canvas.translate(originOffsetX, originOffsetY)
-                    for (stroke in strokes) {
-                        StrokeSmoother.buildSmoothPath(stroke.points, stroke.pointCount, path)
-                        paintHelper.drawStroke(canvas, path, stroke, darkPdfMode = darkInk)
+                    for ((el, layerAlpha) in visibleOrdered) {
+                        paintHelper.drawElement(canvas, el, path, darkPdfMode = darkInk, layerOpacity = layerAlpha)
                     }
                     canvas.restore()
                 }
@@ -371,20 +373,20 @@ class PdfExportManager(
     companion object {
         private fun buildFittedInfiniteExportPage(
             rawPage: VirtualPage,
-            strokes: List<StrokeElement>,
+            elements: List<com.bodybth.notelab.core.model.Element>,
         ): VirtualPage {
-            if (strokes.isEmpty()) {
+            if (elements.isEmpty()) {
                 return rawPage.copy(width = 595f, height = 842f, isInfinite = false)
             }
             var minX = Float.POSITIVE_INFINITY
             var minY = Float.POSITIVE_INFINITY
             var maxX = Float.NEGATIVE_INFINITY
             var maxY = Float.NEGATIVE_INFINITY
-            for (s in strokes) {
-                if (s.boundingBox.left < minX) minX = s.boundingBox.left
-                if (s.boundingBox.top < minY) minY = s.boundingBox.top
-                if (s.boundingBox.right > maxX) maxX = s.boundingBox.right
-                if (s.boundingBox.bottom > maxY) maxY = s.boundingBox.bottom
+            for (el in elements) {
+                if (el.boundingBox.left < minX) minX = el.boundingBox.left
+                if (el.boundingBox.top < minY) minY = el.boundingBox.top
+                if (el.boundingBox.right > maxX) maxX = el.boundingBox.right
+                if (el.boundingBox.bottom > maxY) maxY = el.boundingBox.bottom
             }
             val pad = 48f
             val contentW = (maxX - minX).coerceAtLeast(100f)

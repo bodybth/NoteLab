@@ -573,6 +573,24 @@ private fun SettingsDetailPane(
                     },
                 )
 
+                SettingToggleRow(
+                    title = "Auto Shape Snap (Hold-to-Snap)",
+                    subtitle = "Hold the stylus stationary at the end of a rough line, arrow, box, triangle, circle, or XY axes to snap into crisp vector geometry.",
+                    checked = settings.autoShapeSnapEnabled,
+                    onCheckedChange = { c -> onUpdateSettings { it.copy(autoShapeSnapEnabled = c) } },
+                )
+
+                if (settings.autoShapeSnapEnabled) {
+                    SettingSliderRow(
+                        title = "Shape Snap Hold Delay",
+                        subtitle = "How long to hold still before snapping into a vector shape.",
+                        valueLabel = "${settings.autoShapeSnapHoldMs} ms",
+                        value = settings.autoShapeSnapHoldMs.toFloat(),
+                        range = 250f..700f,
+                        onValueChange = { v -> onUpdateSettings { it.copy(autoShapeSnapHoldMs = v.roundToInt().toLong()) } },
+                    )
+                }
+
                 HorizontalDivider()
 
                 Text("Wrist Guard Edge", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium))

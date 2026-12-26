@@ -1,5 +1,7 @@
 package com.bodybth.notelab.core.model
 
+import java.util.UUID
+
 data class Layer(
     val id: String,
     val pageId: String,
@@ -9,9 +11,12 @@ data class Layer(
     val opacity: Float = 1f,
     val orderIndex: Int = 0,
 ) {
+    val isEditable: Boolean get() = isVisible && !isLocked
+
     companion object {
         const val DEFAULT_LAYER_NAME = "Layer 1"
         const val DEFAULT_LAYER_ID_SUFFIX = "_default_layer"
+        const val MAX_LAYERS_PER_PAGE = 10
 
         fun createDefault(pageId: String): Layer = Layer(
             id = "$pageId$DEFAULT_LAYER_ID_SUFFIX",
@@ -22,5 +27,72 @@ data class Layer(
             opacity = 1f,
             orderIndex = 0,
         )
+    }
+}
+
+/**
+ * Pure-Kotlin multi-layer management operations capped at [Layer.MAX_LAYERS_PER_PAGE].
+ */
+object LayerOperations {
+    fun normalized(layers: List<Layer>, pageId: String): List<Layer> {
+        val base = if (layers.isEmpty()) listOf(Layer.createDefault(pageId)) else layers
+        return base.sortedBy { it.orderIndex }.mapIndexed { idx, l -> l.copy(orderIndex = idx) }
+    }
+
+    fun addLayer(layers: List<Layer>, pageId: String): Pair<List<Layer>, Layer?> {
+        val sorted = normalized(layers, pageId)
+        if (sorted.size >= Layer.MAX_LAYERS_PER_PAGE) return sorted to null
+        val nextNum = sorted.size + 1
+        val created = Layer(
+            id = "${pageId}_layer_${UUID.randomUUID().toString().take(8)}",
+            pageId = pageId,
+            name = "Layer $nextNum",
+            isVisible = true,
+            isLocked = false,
+            opacity = 1f,
+            orderIndex = sorted.size,
+        )
+        return (sorted + created) to created
+    }
+
+    fun renameLayer(layers: List<Layer>, layerId: String, newName: String): List<Layer> {
+        val cleaned = newName.trim().ifBlank { return layers }
+        return layers.map { if (it.id == layerId) it.copy(name = cleaned) else it }
+    }
+
+    fun toggleVisibility(layers: List<Layer>, layerId: String): List<Layer> =
+        layers.map { if (it.id == layerId) it.copy(isVisible = !it.isVisible) else it }
+
+    fun toggleLock(layers: List<Layer>, layerId: String): List<Layer> =
+        layers.map { if (it.id == layerId) it.copy(isLocked = !it.isLocked) else it }
+
+    fun setOpacity(layers: List<Layer>, layerId: String, opacity: Float): List<Layer> =
+        layers.map { if (it.id == layerId) it.copy(opacity = opacity.coerceIn(0.05f, 1f)) else it }
+
+    fun moveLayer(layers: List<Layer>, layerId: String, delta: Int, pageId: String): List<Layer> {
+        val list = normalized(layers, pageId).toMutableList()
+        val idx = list.indexOfFirst { it.id == layerId }
+        val target = idx + delta
+        if (idx < 0 || target !in list.indices) return list
+        val moved = list.removeAt(idx)
+        list.add(target, moved)
+        return list.mapIndexed { i, l -> l.copy(orderIndex = i) }
+    }
+
+    fun deleteLayer(layers: List<Layer>, layerId: String, pageId: String): Pair<List<Layer>, Boolean> {
+        val list = normalized(layers, pageId)
+        if (list.size <= 1) return list to false
+        val remaining = list.filterNot { it.id == layerId }
+        if (remaining.size == list.size) return list to false
+        return remaining.mapIndexed { i, l -> l.copy(orderIndex = i) } to true
+    }
+
+    /**
+     * Finds the layer immediately below [layerId] (lower `orderIndex`) for Merge Down.
+     */
+    fun mergeDownTarget(layers: List<Layer>, layerId: String, pageId: String): Layer? {
+        val sorted = normalized(layers, pageId)
+        val idx = sorted.indexOfFirst { it.id == layerId }
+        return if (idx > 0) sorted[idx - 1] else null
     }
 }

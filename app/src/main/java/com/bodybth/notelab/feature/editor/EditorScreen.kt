@@ -202,6 +202,8 @@ fun EditorScreen(
         )
     }
 
+    val clipboardHasContent by com.bodybth.notelab.core.engine.NoteLabClipboard.hasContent.collectAsStateWithLifecycle()
+
     // Push tool changes imperatively to NoteCanvasView
     LaunchedEffect(uiState.toolState, canvasViewRef) {
         val view = canvasViewRef ?: return@LaunchedEffect
@@ -210,8 +212,22 @@ fun EditorScreen(
             toolType = ts.toolType,
             brushConfig = ts.activeBrush,
             eraserRadiusPx = ts.eraserRadiusPx,
+            eraserMode = ts.eraserMode,
+            eraserHighlighterOnly = ts.eraserHighlighterOnly,
+            shapeType = ts.shapeType,
+            shapeColorArgb = ts.shapeColorArgb,
+            shapeWidthPx = ts.shapeWidthPx,
+            shapeOpacity = ts.shapeOpacity,
+            shapeFillEnabled = ts.shapeFillEnabled,
+            laserMode = ts.laserMode,
+            laserColorArgb = ts.laserColorArgb,
             zoomLocked = ts.zoomLocked,
         )
+    }
+
+    // Push Zoom Box state imperatively to NoteCanvasView
+    LaunchedEffect(uiState.zoomBoxState, canvasViewRef) {
+        canvasViewRef?.setZoomBoxState(uiState.zoomBoxState)
     }
 
     // Push user settings imperatively to NoteCanvasView
@@ -307,6 +323,8 @@ fun EditorScreen(
             canRedo = uiState.canRedo,
             wristGuardEnabled = uiState.settings.wristGuardEnabled,
             floatingDockVisible = uiState.settings.showFloatingPenDock,
+            zoomBoxEnabled = uiState.zoomBoxState.isEnabled,
+            layersPanelOpen = uiState.layersPanelOpen,
             dockEdge = toolbarEdge,
             onBack = {
                 viewModel.flushAllSnapshotsNow()
@@ -319,6 +337,13 @@ fun EditorScreen(
             onUndo = { canvasViewRef?.undo() },
             onRedo = { canvasViewRef?.redo() },
             onToolTap = viewModel::onToolTapped,
+            onToggleZoomBox = viewModel::toggleZoomBox,
+            onToggleLayersPanel = {
+                canvasViewRef?.getCurrentPageLayers()?.let { (layers, activeId) ->
+                    viewModel.onLayersChanged(layers, activeId)
+                }
+                viewModel.toggleLayersPanel()
+            },
             onToggleZoomLock = viewModel::toggleZoomLock,
             onToggleWristGuard = viewModel::toggleWristGuard,
             onToggleFloatingDock = viewModel::toggleFloatingPenDock,
@@ -356,7 +381,7 @@ fun EditorScreen(
 
             // Compute safe insets inside canvasArea depending on toolbar edge and immersive mode
             val statusTopPx = if (toolbarEdge == DockEdge.TOP) 0f else WindowInsets.statusBars.getTop(density).toFloat()
-            val navBottomPx = if (hideSystemNavBars || toolbarEdge == DockEdge.BOTTOM) {
+            val navBottomPx = if (hideSystemNavBars || toolbarEdge == DockEdge.BOTTOM || uiState.zoomBoxState.isEnabled) {
                 0f
             } else {
                 WindowInsets.navigationBars.getBottom(density).toFloat()
@@ -399,6 +424,29 @@ fun EditorScreen(
 
                                 override fun onAutoAppendNewPage() {
                                     viewModel.autoAppendNewPage()
+                                }
+
+                                override fun onLayersChanged(
+                                    pageId: String,
+                                    layers: List<com.bodybth.notelab.core.model.Layer>,
+                                    activeLayerId: String,
+                                ) {
+                                    viewModel.onLayersChanged(layers, activeLayerId)
+                                }
+
+                                override fun onLassoSelectionChanged(
+                                    selectedCount: Int,
+                                    screenBounds: com.bodybth.notelab.core.engine.ScreenRect?,
+                                ) {
+                                    viewModel.onLassoSelectionChanged(selectedCount, screenBounds)
+                                }
+
+                                override fun onZoomBoxStateChanged(state: com.bodybth.notelab.core.engine.ZoomBoxState) {
+                                    viewModel.updateZoomBoxState(state)
+                                }
+
+                                override fun onBlockedByLayerState(message: String) {
+                                    viewModel.setStatusMessage(message)
                                 }
                             },
                         )
@@ -453,7 +501,7 @@ fun EditorScreen(
             }
 
             // Two-Layer Bulletproof Capacitive Wrist Guard Shield (docked flush against physical edge)
-            if (uiState.settings.wristGuardEnabled) {
+            if (uiState.settings.wristGuardEnabled && !uiState.zoomBoxState.isEnabled) {
                 WristGuardOverlay(
                     edge = uiState.settings.wristGuardEdge,
                     sizeDp = uiState.settings.wristGuardSizeDp,
@@ -486,21 +534,118 @@ fun EditorScreen(
                 )
             }
 
+            // Floating Lasso Selection Bar
+            val lassoBounds = uiState.lassoScreenBounds
+            if (uiState.lassoSelectedCount > 0 && lassoBounds != null) {
+                LassoSelectionBar(
+                    selectedCount = uiState.lassoSelectedCount,
+                    screenBounds = lassoBounds,
+                    containerWidthPx = containerWidthPx,
+                    containerHeightPx = containerHeightPx,
+                    layers = uiState.activePageLayers,
+                    onOpenStyle = { viewModel.openPopover(ActivePopover.LASSO_STYLE) },
+                    onCopy = {
+                        canvasViewRef?.lassoCopy()
+                        viewModel.setStatusMessage("Copied ${uiState.lassoSelectedCount} item(s)")
+                    },
+                    onCut = {
+                        canvasViewRef?.lassoCut()
+                        viewModel.setStatusMessage("Cut selection to clipboard")
+                    },
+                    onDuplicate = { canvasViewRef?.lassoDuplicate() },
+                    onMoveToLayer = { targetId -> canvasViewRef?.lassoMoveToLayer(targetId) },
+                    onDelete = { canvasViewRef?.lassoDelete() },
+                    onClearSelection = { canvasViewRef?.clearLassoSelection() },
+                    modifier = Modifier.zIndex(7f),
+                )
+            } else if (
+                uiState.toolState.toolType == com.bodybth.notelab.core.model.ToolType.LASSO &&
+                clipboardHasContent
+            ) {
+                LassoPastePill(
+                    itemCount = com.bodybth.notelab.core.engine.NoteLabClipboard.itemCount,
+                    onPaste = { canvasViewRef?.lassoPaste() },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 18.dp)
+                        .zIndex(7f),
+                )
+            }
+
+            // StarNote-Style Floating Layers Panel (top-right corner)
+            if (uiState.layersPanelOpen) {
+                LayersPanel(
+                    layers = uiState.activePageLayers,
+                    activeLayerId = uiState.activeLayerId,
+                    refreshTick = uiState.layersRefreshTick,
+                    renderThumbnails = {
+                        canvasViewRef?.renderCurrentPageLayerThumbnails(sizePx = 96) ?: emptyMap()
+                    },
+                    onSelectLayer = { id -> canvasViewRef?.selectActiveLayer(id) },
+                    onAddLayer = { canvasViewRef?.addLayer() },
+                    onRenameLayer = { id, name -> canvasViewRef?.renameLayer(id, name) },
+                    onToggleVisibility = { id -> canvasViewRef?.toggleLayerVisibility(id) },
+                    onToggleLock = { id -> canvasViewRef?.toggleLayerLock(id) },
+                    onSetOpacity = { id, op -> canvasViewRef?.setLayerOpacity(id, op) },
+                    onMoveLayer = { id, delta -> canvasViewRef?.moveLayer(id, delta) },
+                    onClearLayer = { id -> canvasViewRef?.clearLayer(id) },
+                    onMergeDown = { id -> canvasViewRef?.mergeLayerDown(id) },
+                    onDeleteLayer = { id -> canvasViewRef?.deleteLayer(id) },
+                    onDismiss = viewModel::closeLayersPanel,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 12.dp, end = 12.dp)
+                        .zIndex(9f),
+                )
+            }
+
             // Tool Options Popover
             if (uiState.activePopover == ActivePopover.TOOL_OPTIONS) {
                 ToolOptionsPopover(
                     toolState = uiState.toolState,
                     recentColors = uiState.settings.recentColors,
+                    autoShapeSnapEnabled = uiState.settings.autoShapeSnapEnabled,
+                    clipboardHasContent = clipboardHasContent,
+                    clipboardItemCount = com.bodybth.notelab.core.engine.NoteLabClipboard.itemCount,
                     onUpdateBrush = viewModel::updateActiveBrush,
                     onSelectQuickColor = viewModel::applyColorToActiveTool,
                     onOpenColorPalette = { viewModel.openPopover(ActivePopover.COLOR_PALETTE) },
+                    onToggleAutoShapeSnap = viewModel::setAutoShapeSnapEnabled,
                     onUpdateEraserRadius = viewModel::updateEraserRadius,
+                    onSelectEraserMode = viewModel::setEraserMode,
+                    onToggleEraserHighlighterOnly = viewModel::setEraserHighlighterOnly,
+                    onSelectShapeType = viewModel::setShapeType,
+                    onUpdateShapeWidth = viewModel::updateShapeWidth,
+                    onUpdateShapeOpacity = viewModel::updateShapeOpacity,
+                    onToggleShapeFill = viewModel::setShapeFillEnabled,
+                    onSelectLaserMode = viewModel::setLaserMode,
+                    onSelectLaserColor = viewModel::setLaserColor,
+                    onLassoPaste = { canvasViewRef?.lassoPaste() },
                     onClearPage = { canvasViewRef?.clearCurrentPage() },
                     onDismiss = viewModel::dismissPopovers,
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .padding(top = 12.dp)
                         .zIndex(8f),
+                )
+            }
+
+            // Lasso Style Popover (recolor / resize selection in place)
+            if (uiState.activePopover == ActivePopover.LASSO_STYLE && uiState.lassoSelectedCount > 0) {
+                LassoStylePopover(
+                    recentColors = uiState.settings.recentColors,
+                    onApplyColor = { color ->
+                        canvasViewRef?.lassoUpdateStyle(newColorArgb = color)
+                        viewModel.recordRecentColor(color)
+                    },
+                    onApplyWidthPx = { w ->
+                        canvasViewRef?.lassoUpdateStyle(newWidthWorld = w)
+                    },
+                    onDismiss = viewModel::dismissPopovers,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 12.dp)
+                        .zIndex(9f),
                 )
             }
 
@@ -512,7 +657,7 @@ fun EditorScreen(
                     recentColors = uiState.settings.recentColors,
                     favoriteColors = uiState.settings.favoriteColors,
                     onSelectColor = viewModel::applyColorToActiveTool,
-                    onOpacityChange = { op -> viewModel.updateActiveBrush { it.copy(opacity = op) } },
+                    onOpacityChange = viewModel::updateActiveToolOpacity,
                     onToggleFavorite = viewModel::toggleFavoriteColor,
                     onDismiss = viewModel::dismissPopovers,
                     modifier = Modifier
@@ -535,22 +680,43 @@ fun EditorScreen(
         }
     }
 
+    val canvasWithOptionalZoomBox: @Composable (Modifier) -> Unit = { containerMod ->
+        Column(modifier = containerMod) {
+            canvasArea(Modifier.weight(1f).fillMaxWidth())
+            if (uiState.zoomBoxState.isEnabled) {
+                ZoomBoxPanel(
+                    hostCanvasView = canvasViewRef,
+                    zoomBoxState = uiState.zoomBoxState,
+                    toolState = uiState.toolState,
+                    settings = uiState.settings,
+                    hideNavBarPadding = hideSystemNavBars || toolbarEdge == DockEdge.BOTTOM,
+                    onZoomChange = { z -> viewModel.zoomBoxChangeZoom(z, canvasViewRef?.getDocumentClampBounds()) },
+                    onStepLeft = { viewModel.zoomBoxStepLeft(canvasViewRef?.getDocumentClampBounds()) },
+                    onStepRight = { viewModel.zoomBoxStepRight(canvasViewRef?.getDocumentClampBounds()) },
+                    onCarriageReturn = { viewModel.zoomBoxCarriageReturn(canvasViewRef?.getDocumentClampBounds()) },
+                    onToggleAutoAdvance = viewModel::zoomBoxToggleAutoAdvance,
+                    onClose = viewModel::toggleZoomBox,
+                )
+            }
+        }
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
         when (toolbarEdge) {
             DockEdge.TOP -> Column(modifier = Modifier.fillMaxSize()) {
                 toolbarContent()
-                canvasArea(Modifier.weight(1f).fillMaxWidth())
+                canvasWithOptionalZoomBox(Modifier.weight(1f).fillMaxWidth())
             }
             DockEdge.BOTTOM -> Column(modifier = Modifier.fillMaxSize()) {
-                canvasArea(Modifier.weight(1f).fillMaxWidth())
+                canvasWithOptionalZoomBox(Modifier.weight(1f).fillMaxWidth())
                 toolbarContent()
             }
             DockEdge.LEFT -> Row(modifier = Modifier.fillMaxSize()) {
                 toolbarContent()
-                canvasArea(Modifier.weight(1f).fillMaxSize())
+                canvasWithOptionalZoomBox(Modifier.weight(1f).fillMaxSize())
             }
             DockEdge.RIGHT -> Row(modifier = Modifier.fillMaxSize()) {
-                canvasArea(Modifier.weight(1f).fillMaxSize())
+                canvasWithOptionalZoomBox(Modifier.weight(1f).fillMaxSize())
                 toolbarContent()
             }
         }

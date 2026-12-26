@@ -13,6 +13,8 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.bodybth.notelab.core.model.BrushConfig
 import com.bodybth.notelab.core.model.DockEdge
 import com.bodybth.notelab.core.model.DockOrientation
+import com.bodybth.notelab.core.model.EraserMode
+import com.bodybth.notelab.core.model.LaserMode
 import com.bodybth.notelab.core.model.LibrarySortOrder
 import com.bodybth.notelab.core.model.LibraryViewMode
 import com.bodybth.notelab.core.model.PageTemplateType
@@ -20,6 +22,7 @@ import com.bodybth.notelab.core.model.PaperSize
 import com.bodybth.notelab.core.model.PaperTint
 import com.bodybth.notelab.core.model.PdfRenderQuality
 import com.bodybth.notelab.core.model.PenPreset
+import com.bodybth.notelab.core.model.ShapeType
 import com.bodybth.notelab.core.model.TemplateSpacing
 import com.bodybth.notelab.core.model.ToolType
 import com.bodybth.notelab.core.model.UserSettings
@@ -118,6 +121,19 @@ class PreferencesRepository(context: Context) {
             prefs[KEY_HL_ADAPTIVE] = next.highlighterConfig.adaptiveWidth
 
             prefs[KEY_ERASER_RADIUS] = next.eraserRadiusPx
+            prefs[KEY_ERASER_MODE] = next.eraserMode.name
+            prefs[KEY_ERASER_HL_ONLY] = next.eraserHighlighterOnly
+            prefs[KEY_AUTO_SHAPE_SNAP] = next.autoShapeSnapEnabled
+            prefs[KEY_AUTO_SHAPE_HOLD_MS] = next.autoShapeSnapHoldMs
+            prefs[KEY_SHAPE_TYPE] = next.shapeType.id.toInt()
+            prefs[KEY_SHAPE_COLOR] = next.shapeColorArgb
+            prefs[KEY_SHAPE_WIDTH] = next.shapeWidthPx
+            prefs[KEY_SHAPE_OPACITY] = next.shapeOpacity
+            prefs[KEY_SHAPE_FILL] = next.shapeFillEnabled
+            prefs[KEY_LASER_MODE] = next.laserMode.name
+            prefs[KEY_LASER_COLOR] = next.laserColorArgb
+            prefs[KEY_ZOOM_BOX_AUTO_ADVANCE] = next.zoomBoxAutoAdvance
+            prefs[KEY_ZOOM_BOX_ZOOM_FACTOR] = next.zoomBoxZoomFactor
             prefs[KEY_RECENT_COLORS] = encodeColorList(next.recentColors)
             prefs[KEY_FAVORITE_COLORS] = encodeColorList(next.favoriteColors)
         }
@@ -200,6 +216,21 @@ class PreferencesRepository(context: Context) {
                 adaptiveWidth = prefs[KEY_HL_ADAPTIVE] ?: defaults.highlighterConfig.adaptiveWidth,
             ),
             eraserRadiusPx = prefs[KEY_ERASER_RADIUS] ?: defaults.eraserRadiusPx,
+            eraserMode = prefs[KEY_ERASER_MODE]?.let { runCatching { EraserMode.valueOf(it) }.getOrNull() }
+                ?: defaults.eraserMode,
+            eraserHighlighterOnly = prefs[KEY_ERASER_HL_ONLY] ?: defaults.eraserHighlighterOnly,
+            autoShapeSnapEnabled = prefs[KEY_AUTO_SHAPE_SNAP] ?: defaults.autoShapeSnapEnabled,
+            autoShapeSnapHoldMs = prefs[KEY_AUTO_SHAPE_HOLD_MS] ?: defaults.autoShapeSnapHoldMs,
+            shapeType = prefs[KEY_SHAPE_TYPE]?.let { ShapeType.fromId(it.toByte()) } ?: defaults.shapeType,
+            shapeColorArgb = prefs[KEY_SHAPE_COLOR] ?: defaults.shapeColorArgb,
+            shapeWidthPx = prefs[KEY_SHAPE_WIDTH] ?: defaults.shapeWidthPx,
+            shapeOpacity = prefs[KEY_SHAPE_OPACITY] ?: defaults.shapeOpacity,
+            shapeFillEnabled = prefs[KEY_SHAPE_FILL] ?: defaults.shapeFillEnabled,
+            laserMode = prefs[KEY_LASER_MODE]?.let { runCatching { LaserMode.valueOf(it) }.getOrNull() }
+                ?: defaults.laserMode,
+            laserColorArgb = prefs[KEY_LASER_COLOR] ?: defaults.laserColorArgb,
+            zoomBoxAutoAdvance = prefs[KEY_ZOOM_BOX_AUTO_ADVANCE] ?: defaults.zoomBoxAutoAdvance,
+            zoomBoxZoomFactor = prefs[KEY_ZOOM_BOX_ZOOM_FACTOR] ?: defaults.zoomBoxZoomFactor,
             recentColors = decodeColorList(prefs[KEY_RECENT_COLORS]) ?: defaults.recentColors,
             favoriteColors = decodeColorList(prefs[KEY_FAVORITE_COLORS]) ?: defaults.favoriteColors,
         )
@@ -311,6 +342,19 @@ class PreferencesRepository(context: Context) {
         private val KEY_HL_ADAPTIVE = booleanPreferencesKey("hl_adaptive")
 
         private val KEY_ERASER_RADIUS = floatPreferencesKey("eraser_radius")
+        private val KEY_ERASER_MODE = stringPreferencesKey("eraser_mode")
+        private val KEY_ERASER_HL_ONLY = booleanPreferencesKey("eraser_hl_only")
+        private val KEY_AUTO_SHAPE_SNAP = booleanPreferencesKey("auto_shape_snap")
+        private val KEY_AUTO_SHAPE_HOLD_MS = longPreferencesKey("auto_shape_hold_ms")
+        private val KEY_SHAPE_TYPE = intPreferencesKey("shape_type")
+        private val KEY_SHAPE_COLOR = intPreferencesKey("shape_color")
+        private val KEY_SHAPE_WIDTH = floatPreferencesKey("shape_width")
+        private val KEY_SHAPE_OPACITY = floatPreferencesKey("shape_opacity")
+        private val KEY_SHAPE_FILL = booleanPreferencesKey("shape_fill")
+        private val KEY_LASER_MODE = stringPreferencesKey("laser_mode")
+        private val KEY_LASER_COLOR = intPreferencesKey("laser_color")
+        private val KEY_ZOOM_BOX_AUTO_ADVANCE = booleanPreferencesKey("zoom_box_auto_advance")
+        private val KEY_ZOOM_BOX_ZOOM_FACTOR = floatPreferencesKey("zoom_box_zoom_factor")
         private val KEY_RECENT_COLORS = stringPreferencesKey("recent_colors")
         private val KEY_FAVORITE_COLORS = stringPreferencesKey("favorite_colors")
         private val KEY_PEN_PRESETS = stringPreferencesKey("pen_presets")

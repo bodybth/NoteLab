@@ -33,12 +33,16 @@ import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.BorderColor
 import androidx.compose.material.icons.filled.Brush
+import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Dock
+import androidx.compose.material.icons.filled.Flare
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.HighlightAlt
 import androidx.compose.material.icons.filled.IosShare
+import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Margin
@@ -49,6 +53,7 @@ import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material.icons.filled.ViewCarousel
 import androidx.compose.material.icons.filled.ViewColumn
+import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -77,9 +82,8 @@ import com.bodybth.notelab.core.model.ToolType
 
 /**
  * Always-visible, StarNote-inspired Main Toolbar supporting Top, Bottom, Left, and Right docking.
- * Keeps the core writing row clutter-free; PDF page study actions (Margins, Add Page, Document
- * Overview, Browsing Mode, Smart Dark Mode, Export) live cleanly in the compact `More` menu
- * plus an interactive page indicator pill (`3 / 150`) when viewing a multi-page PDF.
+ * Exposes core writing + Phase 4 pro tools (Shapes, Lasso, Laser, Zoom Box, Layers) cleanly in
+ * a scrollable bar without cluttering the canvas.
  */
 @Composable
 fun MainToolbar(
@@ -98,12 +102,16 @@ fun MainToolbar(
     canRedo: Boolean,
     wristGuardEnabled: Boolean,
     floatingDockVisible: Boolean,
+    zoomBoxEnabled: Boolean,
+    layersPanelOpen: Boolean,
     dockEdge: DockEdge,
     onBack: () -> Unit,
     onTitleClick: () -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onToolTap: (ToolType) -> Unit,
+    onToggleZoomBox: () -> Unit,
+    onToggleLayersPanel: () -> Unit,
     onToggleZoomLock: () -> Unit,
     onToggleWristGuard: () -> Unit,
     onToggleFloatingDock: () -> Unit,
@@ -367,9 +375,13 @@ fun MainToolbar(
                     )
                     ToolbarDividerVertical()
                     UtilityButtons(
+                        zoomBoxEnabled = zoomBoxEnabled,
+                        layersPanelOpen = layersPanelOpen,
                         zoomLocked = toolState.zoomLocked,
                         wristGuardEnabled = wristGuardEnabled,
                         floatingDockVisible = floatingDockVisible,
+                        onToggleZoomBox = onToggleZoomBox,
+                        onToggleLayersPanel = onToggleLayersPanel,
                         onToggleZoomLock = onToggleZoomLock,
                         onToggleWristGuard = onToggleWristGuard,
                         onToggleFloatingDock = onToggleFloatingDock,
@@ -440,9 +452,13 @@ fun MainToolbar(
                     )
                     ToolbarDividerHorizontal()
                     UtilityButtons(
+                        zoomBoxEnabled = zoomBoxEnabled,
+                        layersPanelOpen = layersPanelOpen,
                         zoomLocked = toolState.zoomLocked,
                         wristGuardEnabled = wristGuardEnabled,
                         floatingDockVisible = floatingDockVisible,
+                        onToggleZoomBox = onToggleZoomBox,
+                        onToggleLayersPanel = onToggleLayersPanel,
                         onToggleZoomLock = onToggleZoomLock,
                         onToggleWristGuard = onToggleWristGuard,
                         onToggleFloatingDock = onToggleFloatingDock,
@@ -508,9 +524,29 @@ private fun ToolModeButtons(
     )
     ToolbarIconButton(
         icon = Icons.Filled.AutoFixNormal,
-        contentDescription = "Stroke Eraser",
+        contentDescription = "Eraser",
         selected = toolState.toolType == ToolType.ERASER,
         onClick = { onToolTap(ToolType.ERASER) },
+    )
+    ToolbarIconButton(
+        icon = Icons.Filled.Category,
+        contentDescription = "Shapes",
+        selected = toolState.toolType == ToolType.SHAPES,
+        accentDotColor = Color(toolState.shapeColorArgb),
+        onClick = { onToolTap(ToolType.SHAPES) },
+    )
+    ToolbarIconButton(
+        icon = Icons.Filled.HighlightAlt,
+        contentDescription = "Lasso",
+        selected = toolState.toolType == ToolType.LASSO,
+        onClick = { onToolTap(ToolType.LASSO) },
+    )
+    ToolbarIconButton(
+        icon = Icons.Filled.Flare,
+        contentDescription = "Laser Pointer",
+        selected = toolState.toolType == ToolType.LASER,
+        accentDotColor = Color(toolState.laserColorArgb),
+        onClick = { onToolTap(ToolType.LASER) },
     )
     ToolbarIconButton(
         icon = Icons.Filled.PanTool,
@@ -522,15 +558,31 @@ private fun ToolModeButtons(
 
 @Composable
 private fun UtilityButtons(
+    zoomBoxEnabled: Boolean,
+    layersPanelOpen: Boolean,
     zoomLocked: Boolean,
     wristGuardEnabled: Boolean,
     floatingDockVisible: Boolean,
+    onToggleZoomBox: () -> Unit,
+    onToggleLayersPanel: () -> Unit,
     onToggleZoomLock: () -> Unit,
     onToggleWristGuard: () -> Unit,
     onToggleFloatingDock: () -> Unit,
     onOpenSettings: () -> Unit,
     moreMenuButton: @Composable () -> Unit,
 ) {
+    ToolbarIconButton(
+        icon = Icons.Filled.ZoomIn,
+        contentDescription = "Zoom Box",
+        selected = zoomBoxEnabled,
+        onClick = onToggleZoomBox,
+    )
+    ToolbarIconButton(
+        icon = Icons.Filled.Layers,
+        contentDescription = "Layers",
+        selected = layersPanelOpen,
+        onClick = onToggleLayersPanel,
+    )
     ToolbarIconButton(
         icon = if (zoomLocked) Icons.Filled.Lock else Icons.Filled.LockOpen,
         contentDescription = "Zoom Lock",

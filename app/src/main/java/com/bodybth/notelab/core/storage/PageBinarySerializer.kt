@@ -3,6 +3,8 @@ package com.bodybth.notelab.core.storage
 import com.bodybth.notelab.core.model.Element
 import com.bodybth.notelab.core.model.Layer
 import com.bodybth.notelab.core.model.PageSnapshot
+import com.bodybth.notelab.core.model.ShapeElement
+import com.bodybth.notelab.core.model.ShapeType
 import com.bodybth.notelab.core.model.StrokeElement
 import com.bodybth.notelab.core.model.ToolType
 import com.bodybth.notelab.core.model.WorldBounds
@@ -23,22 +25,29 @@ import java.util.zip.InflaterInputStream
  *
  * File Layout:
  *  - 4 bytes magic: "NLAB"
- *  - 2 bytes format version: 1
+ *  - 2 bytes format version: 1 (Phase 1-3) or 2 (Phase 4: StrokeElement + ShapeElement + Multi-Layer)
  *  - 1 byte compression flag: 1 = DEFLATE
  *  - DEFLATE-compressed payload:
  *      - pageId (UTF)
  *      - layerCount (Int) + Layer records
  *      - elementCount (Int) + [typeTag (Byte) + elementPayload] records
+ *
+ * Strictly backwards-compatible: `readSnapshot` seamlessly reads both `version = 1` and `version = 2` files.
  */
 object PageBinarySerializer {
     private val MAGIC = byteArrayOf('N'.code.toByte(), 'L'.code.toByte(), 'A'.code.toByte(), 'B'.code.toByte())
-    const val FORMAT_VERSION: Short = 1
+    const val FORMAT_VERSION_V1: Short = 1
+    const val FORMAT_VERSION: Short = 2
     private const val COMPRESSION_DEFLATE: Byte = 1
 
-    fun writeSnapshot(snapshot: PageSnapshot, outputStream: OutputStream) {
+    fun writeSnapshot(
+        snapshot: PageSnapshot,
+        outputStream: OutputStream,
+        formatVersion: Short = FORMAT_VERSION,
+    ) {
         val headerOut = DataOutputStream(BufferedOutputStream(outputStream, 8192))
         headerOut.write(MAGIC)
-        headerOut.writeShort(FORMAT_VERSION.toInt())
+        headerOut.writeShort(formatVersion.toInt())
         headerOut.writeByte(COMPRESSION_DEFLATE.toInt())
         headerOut.flush()
 
@@ -74,7 +83,7 @@ object PageBinarySerializer {
             throw IOException("Invalid NoteLab page file magic header")
         }
         val version = headerIn.readShort()
-        if (version != FORMAT_VERSION) {
+        if (version != FORMAT_VERSION_V1 && version != FORMAT_VERSION) {
             throw IOException("Unsupported NoteLab page format version: $version")
         }
         val compression = headerIn.readByte()
@@ -113,7 +122,7 @@ object PageBinarySerializer {
         )
     }
 
-    private fun writeLayer(out: DataOutputStream, layer: Layer) {
+    internal fun writeLayer(out: DataOutputStream, layer: Layer) {
         out.writeUTF(layer.id)
         out.writeUTF(layer.pageId)
         out.writeUTF(layer.name)
@@ -123,7 +132,7 @@ object PageBinarySerializer {
         out.writeInt(layer.orderIndex)
     }
 
-    private fun readLayer(input: DataInputStream): Layer {
+    internal fun readLayer(input: DataInputStream): Layer {
         val id = input.readUTF()
         val pageId = input.readUTF()
         val name = input.readUTF()
@@ -146,6 +155,7 @@ object PageBinarySerializer {
         out.writeByte(element.typeTag.toInt())
         when (element) {
             is StrokeElement -> writeStrokeBody(out, element)
+            is ShapeElement -> writeShapeBody(out, element)
         }
     }
 
@@ -153,6 +163,7 @@ object PageBinarySerializer {
         val typeTag = input.readByte()
         return when (typeTag) {
             Element.TYPE_STROKE -> readStrokeBody(input)
+            Element.TYPE_SHAPE -> readShapeBody(input)
             else -> throw IOException("Unknown element typeTag: $typeTag")
         }
     }
@@ -208,6 +219,65 @@ object PageBinarySerializer {
             softness = softness,
             adaptiveWidth = adaptiveWidth,
             points = points,
+            boundingBox = WorldBounds(left, top, right, bottom),
+        )
+    }
+
+    internal fun writeShapeBody(out: DataOutputStream, shape: ShapeElement) {
+        out.writeUTF(shape.id)
+        out.writeUTF(shape.layerId)
+        out.writeByte(shape.shapeType.id.toInt())
+        out.writeInt(shape.colorArgb)
+        out.writeFloat(shape.widthWorld)
+        out.writeFloat(shape.opacity)
+        out.writeBoolean(shape.fillEnabled)
+        out.writeInt(shape.fillColorArgb)
+        out.writeFloat(shape.fillOpacity)
+        out.writeFloat(shape.startX)
+        out.writeFloat(shape.startY)
+        out.writeFloat(shape.endX)
+        out.writeFloat(shape.endY)
+        out.writeFloat(shape.rotationDeg)
+        out.writeFloat(shape.boundingBox.left)
+        out.writeFloat(shape.boundingBox.top)
+        out.writeFloat(shape.boundingBox.right)
+        out.writeFloat(shape.boundingBox.bottom)
+    }
+
+    internal fun readShapeBody(input: DataInputStream): ShapeElement {
+        val id = input.readUTF()
+        val layerId = input.readUTF()
+        val shapeType = ShapeType.fromId(input.readByte())
+        val colorArgb = input.readInt()
+        val widthWorld = input.readFloat()
+        val opacity = input.readFloat()
+        val fillEnabled = input.readBoolean()
+        val fillColorArgb = input.readInt()
+        val fillOpacity = input.readFloat()
+        val startX = input.readFloat()
+        val startY = input.readFloat()
+        val endX = input.readFloat()
+        val endY = input.readFloat()
+        val rotationDeg = input.readFloat()
+        val left = input.readFloat()
+        val top = input.readFloat()
+        val right = input.readFloat()
+        val bottom = input.readFloat()
+        return ShapeElement(
+            id = id,
+            layerId = layerId,
+            shapeType = shapeType,
+            colorArgb = colorArgb,
+            widthWorld = widthWorld,
+            opacity = opacity,
+            fillEnabled = fillEnabled,
+            fillColorArgb = fillColorArgb,
+            fillOpacity = fillOpacity,
+            startX = startX,
+            startY = startY,
+            endX = endX,
+            endY = endY,
+            rotationDeg = rotationDeg,
             boundingBox = WorldBounds(left, top, right, bottom),
         )
     }

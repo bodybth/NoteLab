@@ -5,18 +5,17 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
 import android.util.LruCache
-import com.bodybth.notelab.core.model.StrokeElement
+import com.bodybth.notelab.core.model.Element
+import com.bodybth.notelab.core.model.Layer
 import com.bodybth.notelab.core.model.WorldBounds
 import kotlin.math.abs
 
 /**
  * Offscreen `512×512` tile cache backed by [LruCache] and [MemoryGovernor.bitmapPool].
  *
- * Uses power-of-two LOD zoom buckets (`0.25x, 0.5x, 1x, 2x, 4x`) so strokes stay sharp at high zoom
- * while preventing excessive tile counts when zoomed far out.
- *
- * Each tile is cleared with the opaque canvas background color before drawing strokes so that
- * Multiply Highlighter strokes blend accurately against both the canvas and underlying dark ink.
+ * Zero-Extra-RAM Multi-Layer Architecture:
+ * All visible [Layer]s (sorted by `orderIndex`, honoring per-layer `opacity`) are composited
+ * directly into the single per-tile `512×512` bitmap—never allocating separate tile caches per layer.
  */
 class TileCache(
     private val memoryGovernor: MemoryGovernor,
@@ -28,6 +27,7 @@ class TileCache(
         val tileX: Int,
         val tileY: Int,
         val backgroundColor: Int,
+        val layersVersion: Int,
     )
 
     private val lru = object : LruCache<Long, TileEntry>(memoryGovernor.tileCacheBudgetBytes) {
@@ -48,7 +48,7 @@ class TileCache(
 
     private val tileCanvas = Canvas()
     private val reusablePath = Path()
-    private val scratchStrokes = ArrayList<StrokeElement>(256)
+    private val scratchElements = ArrayList<Element>(256)
     private val originGuidePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 1.5f
@@ -79,7 +79,8 @@ class TileCache(
     }
 
     /**
-     * Returns an existing cached tile or renders a fresh one on cache miss using [SpatialGrid].
+     * Returns an existing cached tile or renders a fresh one on cache miss using [SpatialGrid],
+     * compositing all visible [layers] directly into the single tile bitmap.
      */
     fun getOrRenderTile(
         lodIndex: Int,
@@ -87,10 +88,18 @@ class TileCache(
         tileY: Int,
         backgroundColor: Int,
         spatialGrid: SpatialGrid,
+        layers: List<Layer> = emptyList(),
+        layersVersion: Int = 0,
+        hiddenElementIds: Set<String> = emptySet(),
     ): Bitmap {
         val key = packTileKey(lodIndex, tileX, tileY)
         val cached = lru.get(key)
-        if (cached != null && cached.backgroundColor == backgroundColor && !cached.bitmap.isRecycled) {
+        if (
+            cached != null &&
+            cached.backgroundColor == backgroundColor &&
+            cached.layersVersion == layersVersion &&
+            !cached.bitmap.isRecycled
+        ) {
             return cached.bitmap
         }
 
@@ -122,18 +131,42 @@ class TileCache(
             tileCanvas.drawLine(0f, -arm, 0f, arm, originGuidePaint)
         }
 
-        spatialGrid.queryRect(
+        spatialGrid.queryRectElements(
             left = worldLeft,
             top = worldTop,
             right = worldRight,
             bottom = worldBottom,
-            outStrokes = scratchStrokes,
+            outElements = scratchElements,
         )
-        for (i in 0 until scratchStrokes.size) {
-            val stroke = scratchStrokes[i]
-            StrokeSmoother.buildSmoothPath(stroke.points, stroke.pointCount, reusablePath)
-            paintHelper.drawStroke(tileCanvas, reusablePath, stroke)
+
+        if (scratchElements.isNotEmpty()) {
+            if (layers.size <= 1) {
+                val singleLayer = layers.firstOrNull()
+                if (singleLayer == null || singleLayer.isVisible) {
+                    val layerAlpha = singleLayer?.opacity ?: 1f
+                    for (i in 0 until scratchElements.size) {
+                        val el = scratchElements[i]
+                        if (hiddenElementIds.isNotEmpty() && el.id in hiddenElementIds) continue
+                        paintHelper.drawElement(tileCanvas, el, reusablePath, darkPdfMode = false, layerOpacity = layerAlpha)
+                    }
+                }
+            } else {
+                // Composite visible layers in strict ascending orderIndex order (zero extra bitmaps)
+                for (lIdx in layers.indices) {
+                    val layer = layers[lIdx]
+                    if (!layer.isVisible) continue
+                    val targetLayerId = layer.id
+                    val layerAlpha = layer.opacity
+                    for (i in 0 until scratchElements.size) {
+                        val el = scratchElements[i]
+                        if (el.layerId != targetLayerId) continue
+                        if (hiddenElementIds.isNotEmpty() && el.id in hiddenElementIds) continue
+                        paintHelper.drawElement(tileCanvas, el, reusablePath, darkPdfMode = false, layerOpacity = layerAlpha)
+                    }
+                }
+            }
         }
+
         tileCanvas.restore()
         tileCanvas.setBitmap(null)
 
@@ -145,6 +178,7 @@ class TileCache(
                 tileX = tileX,
                 tileY = tileY,
                 backgroundColor = backgroundColor,
+                layersVersion = layersVersion,
             ),
         )
         return bitmap

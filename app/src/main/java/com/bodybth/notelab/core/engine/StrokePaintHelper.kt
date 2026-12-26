@@ -8,15 +8,22 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
+import android.graphics.RectF
 import android.os.Build
+import com.bodybth.notelab.core.model.Element
+import com.bodybth.notelab.core.model.ShapeElement
+import com.bodybth.notelab.core.model.ShapeType
 import com.bodybth.notelab.core.model.StrokeElement
 import com.bodybth.notelab.core.model.ToolType
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
- * Reusable [Paint] registry for zero-allocation stroke drawing across both the static TileCache,
- * multi-page PDF overlay, and the hardware-accelerated active stroke layer.
+ * Reusable [Paint] registry for zero-allocation stroke & vector shape drawing across
+ * the static TileCache, multi-page PDF/Notebook overlay, Zoom Box, and HW active layer.
  */
 class StrokePaintHelper {
     private val penPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -25,6 +32,14 @@ class StrokePaintHelper {
         strokeJoin = Paint.Join.ROUND
         isDither = true
     }
+
+    private val shapeFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        isDither = true
+    }
+
+    private val shapePath = Path()
+    private val shapeRectF = RectF()
 
     private val pencilHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -78,11 +93,30 @@ class StrokePaintHelper {
     private var cachedGrainKey: Int = -1
     private var cachedGrainEffect: DashPathEffect? = null
 
+    fun drawElement(
+        canvas: Canvas,
+        element: Element,
+        reusablePath: Path,
+        darkPdfMode: Boolean = false,
+        layerOpacity: Float = 1f,
+    ) {
+        when (element) {
+            is StrokeElement -> {
+                StrokeSmoother.buildSmoothPath(element.points, element.pointCount, reusablePath)
+                drawStroke(canvas, reusablePath, element, darkPdfMode, layerOpacity)
+            }
+            is ShapeElement -> {
+                drawShape(canvas, element, layerOpacity)
+            }
+        }
+    }
+
     fun drawStroke(
         canvas: Canvas,
         path: Path,
         stroke: StrokeElement,
         darkPdfMode: Boolean = false,
+        layerOpacity: Float = 1f,
     ) {
         drawPathStyled(
             canvas = canvas,
@@ -90,10 +124,106 @@ class StrokePaintHelper {
             toolType = stroke.toolType,
             colorArgb = stroke.colorArgb,
             widthWorld = stroke.widthWorld,
-            opacity = stroke.opacity,
+            opacity = stroke.opacity * layerOpacity,
             softness = stroke.softness,
             darkPdfMode = darkPdfMode,
         )
+    }
+
+    fun drawShape(
+        canvas: Canvas,
+        shape: ShapeElement,
+        layerOpacity: Float = 1f,
+    ) {
+        val effOpacity = (shape.opacity * layerOpacity).coerceIn(0.02f, 1f)
+        val effWidth = shape.widthWorld.coerceAtLeast(0.5f)
+        val baseRgb = shape.colorArgb and 0x00FFFFFF
+
+        val hasRot = abs(shape.rotationDeg) >= 0.01f
+        val cx = (shape.startX + shape.endX) * 0.5f
+        val cy = (shape.startY + shape.endY) * 0.5f
+
+        if (hasRot) {
+            canvas.save()
+            canvas.rotate(shape.rotationDeg, cx, cy)
+        }
+
+        val minX = min(shape.startX, shape.endX)
+        val maxX = max(shape.startX, shape.endX)
+        val minY = min(shape.startY, shape.endY)
+        val maxY = max(shape.startY, shape.endY)
+
+        // Optional translucent fill for closed shapes
+        if (shape.fillEnabled && shape.shapeType.supportsFill) {
+            val fillRgb = shape.fillColorArgb and 0x00FFFFFF
+            val fillAlpha = (shape.fillOpacity * effOpacity).coerceIn(0.02f, 0.9f)
+            shapeFillPaint.color = fillRgb or (toAlphaInt(fillAlpha) shl 24)
+            when (shape.shapeType) {
+                ShapeType.RECTANGLE -> {
+                    canvas.drawRect(minX, minY, maxX, maxY, shapeFillPaint)
+                }
+                ShapeType.CIRCLE_ELLIPSE -> {
+                    shapeRectF.set(minX, minY, maxX, maxY)
+                    canvas.drawOval(shapeRectF, shapeFillPaint)
+                }
+                ShapeType.TRIANGLE -> {
+                    shapePath.reset()
+                    shapePath.moveTo((minX + maxX) * 0.5f, minY)
+                    shapePath.lineTo(maxX, maxY)
+                    shapePath.lineTo(minX, maxY)
+                    shapePath.close()
+                    canvas.drawPath(shapePath, shapeFillPaint)
+                }
+                else -> Unit
+            }
+        }
+
+        penPaint.color = baseRgb or (toAlphaInt(effOpacity) shl 24)
+        penPaint.strokeWidth = effWidth
+
+        when (shape.shapeType) {
+            ShapeType.RECTANGLE -> {
+                canvas.drawRect(minX, minY, maxX, maxY, penPaint)
+            }
+            ShapeType.CIRCLE_ELLIPSE -> {
+                shapeRectF.set(minX, minY, maxX, maxY)
+                canvas.drawOval(shapeRectF, penPaint)
+            }
+            ShapeType.TRIANGLE -> {
+                shapePath.reset()
+                shapePath.moveTo((minX + maxX) * 0.5f, minY)
+                shapePath.lineTo(maxX, maxY)
+                shapePath.lineTo(minX, maxY)
+                shapePath.close()
+                canvas.drawPath(shapePath, penPaint)
+            }
+            ShapeType.LINE, ShapeType.ARROW, ShapeType.DOUBLE_ARROW, ShapeType.AXES -> {
+                val subpaths = ShapeElement.buildUnrotatedSubpaths(
+                    shapeType = shape.shapeType,
+                    startX = shape.startX,
+                    startY = shape.startY,
+                    endX = shape.endX,
+                    endY = shape.endY,
+                    widthWorld = effWidth,
+                    ellipseSegments = 24,
+                )
+                for (sub in subpaths) {
+                    if (sub.size < 4) continue
+                    shapePath.reset()
+                    shapePath.moveTo(sub[0], sub[1])
+                    var i = 2
+                    while (i + 1 < sub.size) {
+                        shapePath.lineTo(sub[i], sub[i + 1])
+                        i += 2
+                    }
+                    canvas.drawPath(shapePath, penPaint)
+                }
+            }
+        }
+
+        if (hasRot) {
+            canvas.restore()
+        }
     }
 
     fun drawPathStyled(
@@ -106,7 +236,7 @@ class StrokePaintHelper {
         softness: Float,
         darkPdfMode: Boolean = false,
     ) {
-        val clampedOpacity = opacity.coerceIn(0.05f, 1f)
+        val clampedOpacity = opacity.coerceIn(0.02f, 1f)
         val clampedWidth = widthWorld.coerceAtLeast(0.5f)
         val baseRgb = colorArgb and 0x00FFFFFF
 
@@ -149,7 +279,7 @@ class StrokePaintHelper {
                 canvas.drawPath(path, hlPaint)
             }
 
-            ToolType.ERASER, ToolType.HAND -> Unit
+            ToolType.ERASER, ToolType.HAND, ToolType.SHAPES, ToolType.LASSO, ToolType.LASER -> Unit
         }
     }
 

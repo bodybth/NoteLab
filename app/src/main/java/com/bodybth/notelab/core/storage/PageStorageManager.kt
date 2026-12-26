@@ -49,7 +49,7 @@ class PageStorageManager(
         val snapFile = snapshotFile(pageId)
         val wal = walFile(pageId)
 
-        var layers: List<Layer> = listOf(Layer.createDefault(pageId))
+        val layers = mutableListOf(Layer.createDefault(pageId))
         val orderedElements = LinkedHashMap<String, Element>()
 
         if (snapFile.exists() && snapFile.length() > 0L) {
@@ -57,7 +57,8 @@ class PageStorageManager(
                 FileInputStream(snapFile).use { fis ->
                     val loaded = PageBinarySerializer.readSnapshot(fis)
                     if (loaded.layers.isNotEmpty()) {
-                        layers = loaded.layers
+                        layers.clear()
+                        layers.addAll(loaded.layers)
                     }
                     for (element in loaded.elements) {
                         orderedElements[element.id] = element
@@ -69,12 +70,12 @@ class PageStorageManager(
         }
 
         if (wal.exists() && wal.length() > 0L) {
-            WalJournal.replayInto(wal, orderedElements)
+            WalJournal.replayInto(wal, orderedElements, layers)
         }
 
         PageSnapshot(
             pageId = pageId,
-            layers = layers,
+            layers = layers.toList(),
             elements = orderedElements.values.toList(),
         )
     }
@@ -165,7 +166,7 @@ class PageStorageManager(
     private fun loadPageDirect(pageId: String): PageSnapshot {
         val snapFile = snapshotFile(pageId)
         val wal = walFile(pageId)
-        var layers: List<Layer> = listOf(Layer.createDefault(pageId))
+        val layers = mutableListOf(Layer.createDefault(pageId))
         val orderedElements = LinkedHashMap<String, Element>()
 
         if (snapFile.exists() && snapFile.length() > 0L) {
@@ -173,7 +174,8 @@ class PageStorageManager(
                 FileInputStream(snapFile).use { fis ->
                     val loaded = PageBinarySerializer.readSnapshot(fis)
                     if (loaded.layers.isNotEmpty()) {
-                        layers = loaded.layers
+                        layers.clear()
+                        layers.addAll(loaded.layers)
                     }
                     for (element in loaded.elements) {
                         orderedElements[element.id] = element
@@ -183,11 +185,11 @@ class PageStorageManager(
             }
         }
         if (wal.exists() && wal.length() > 0L) {
-            WalJournal.replayInto(wal, orderedElements)
+            WalJournal.replayInto(wal, orderedElements, layers)
         }
         return PageSnapshot(
             pageId = pageId,
-            layers = layers,
+            layers = layers.toList(),
             elements = orderedElements.values.toList(),
         )
     }

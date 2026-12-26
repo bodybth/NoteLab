@@ -1,20 +1,24 @@
 package com.bodybth.notelab.core.engine
 
+import com.bodybth.notelab.core.model.Element
+import com.bodybth.notelab.core.model.ShapeElement
 import com.bodybth.notelab.core.model.StrokeElement
+import com.bodybth.notelab.core.model.ToolType
 import kotlin.math.floor
 
 /**
- * Uniform spatial hash grid indexing [StrokeElement]s by their world [StrokeElement.boundingBox].
+ * Uniform spatial hash grid indexing [Element]s ([StrokeElement] and [ShapeElement]) by
+ * their world [Element.boundingBox].
  *
  * Uses packed 64-bit `(cx, cy)` cell keys and integer query stamps to avoid object allocations
- * during viewport culling and stroke-eraser hit-testing.
+ * during viewport culling and eraser hit-testing.
  * Pure Kotlin (no Android framework dependencies) so it can be thoroughly unit tested on JVM.
  */
 class SpatialGrid(
     val cellSize: Float = 256f,
 ) {
     private class Entry(
-        val stroke: StrokeElement,
+        val element: Element,
         val zOrder: Int,
         var lastQueryStamp: Int = 0,
     )
@@ -29,13 +33,17 @@ class SpatialGrid(
         get() = entriesById.size
 
     fun insert(stroke: StrokeElement) {
-        if (entriesById.containsKey(stroke.id)) {
-            remove(stroke.id)
-        }
-        val entry = Entry(stroke = stroke, zOrder = nextZOrder++)
-        entriesById[stroke.id] = entry
+        insertElement(stroke)
+    }
 
-        val bounds = stroke.boundingBox
+    fun insertElement(element: Element) {
+        if (entriesById.containsKey(element.id)) {
+            remove(element.id)
+        }
+        val entry = Entry(element = element, zOrder = nextZOrder++)
+        entriesById[element.id] = entry
+
+        val bounds = element.boundingBox
         val minCx = cellCoord(bounds.left)
         val maxCx = cellCoord(bounds.right)
         val minCy = cellCoord(bounds.top)
@@ -50,9 +58,9 @@ class SpatialGrid(
         }
     }
 
-    fun remove(strokeId: String): Boolean {
-        val entry = entriesById.remove(strokeId) ?: return false
-        val bounds = entry.stroke.boundingBox
+    fun remove(elementId: String): Boolean {
+        val entry = entriesById.remove(elementId) ?: return false
+        val bounds = entry.element.boundingBox
         val minCx = cellCoord(bounds.left)
         val maxCx = cellCoord(bounds.right)
         val minCy = cellCoord(bounds.top)
@@ -81,13 +89,20 @@ class SpatialGrid(
     fun rebuild(strokes: List<StrokeElement>) {
         clear()
         for (i in strokes.indices) {
-            insert(strokes[i])
+            insertElement(strokes[i])
+        }
+    }
+
+    fun rebuildElements(elements: Collection<Element>) {
+        clear()
+        for (el in elements) {
+            insertElement(el)
         }
     }
 
     /**
-     * Populates [outStrokes] with all strokes whose world bounding box intersects the given rect,
-     * sorted in ascending insertion (z) order so overlapping strokes render deterministically.
+     * Populates [outStrokes] with all [StrokeElement]s whose world bounding box intersects
+     * the given rect, sorted in ascending insertion (z) order.
      */
     fun queryRect(
         left: Float,
@@ -97,6 +112,40 @@ class SpatialGrid(
         outStrokes: MutableList<StrokeElement>,
     ) {
         outStrokes.clear()
+        queryEntries(left, top, right, bottom)
+        for (i in 0 until scratchEntries.size) {
+            val el = scratchEntries[i].element
+            if (el is StrokeElement) {
+                outStrokes.add(el)
+            }
+        }
+    }
+
+    /**
+     * Populates [outElements] with all [Element]s ([StrokeElement] & [ShapeElement]) whose
+     * world bounding box intersects the given rect, sorted in ascending insertion (z) order.
+     */
+    fun queryRectElements(
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float,
+        outElements: MutableList<Element>,
+    ) {
+        outElements.clear()
+        queryEntries(left, top, right, bottom)
+        for (i in 0 until scratchEntries.size) {
+            outElements.add(scratchEntries[i].element)
+        }
+    }
+
+    private fun queryEntries(
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float,
+    ) {
+        scratchEntries.clear()
         if (entriesById.isEmpty()) return
 
         val stamp = nextStamp()
@@ -105,9 +154,6 @@ class SpatialGrid(
         val minCy = cellCoord(top)
         val maxCy = cellCoord(bottom)
 
-        // Reuse scratch list to sort by zOrder
-        scratchEntries.clear()
-
         for (cx in minCx..maxCx) {
             for (cy in minCy..maxCy) {
                 val bucket = cells[packCellKey(cx, cy)] ?: continue
@@ -115,7 +161,7 @@ class SpatialGrid(
                     val entry = bucket[i]
                     if (entry.lastQueryStamp == stamp) continue
                     entry.lastQueryStamp = stamp
-                    if (entry.stroke.boundingBox.intersects(left, top, right, bottom)) {
+                    if (entry.element.boundingBox.intersects(left, top, right, bottom)) {
                         scratchEntries.add(entry)
                     }
                 }
@@ -125,21 +171,45 @@ class SpatialGrid(
         if (scratchEntries.size > 1) {
             scratchEntries.sortWith(Z_ORDER_COMPARATOR)
         }
-        for (i in 0 until scratchEntries.size) {
-            outStrokes.add(scratchEntries[i].stroke)
-        }
     }
 
     /**
-     * Finds all strokes intersected by a circular eraser brush at `(worldX, worldY)` with
-     * radius [hitRadiusWorld]. Performs coarse cell + AABB lookup followed by exact
-     * point-to-segment squared distance checks.
+     * Backwards-compatible hit-test for [StrokeElement]s only.
      */
     fun hitTestStrokes(
         worldX: Float,
         worldY: Float,
         hitRadiusWorld: Float,
         outHits: MutableList<StrokeElement>,
+    ) {
+        outHits.clear()
+        scratchHitElements.clear()
+        hitTestElements(
+            worldX = worldX,
+            worldY = worldY,
+            hitRadiusWorld = hitRadiusWorld,
+            allowedLayerIds = null,
+            highlighterOnly = false,
+            outHits = scratchHitElements,
+        )
+        for (i in 0 until scratchHitElements.size) {
+            val el = scratchHitElements[i]
+            if (el is StrokeElement) outHits.add(el)
+        }
+    }
+
+    /**
+     * Finds all [Element]s intersected by a circular eraser brush at `(worldX, worldY)` with
+     * radius [hitRadiusWorld]. Supports optional [allowedLayerIds] filter (for locked/hidden layers)
+     * and [highlighterOnly] filter.
+     */
+    fun hitTestElements(
+        worldX: Float,
+        worldY: Float,
+        hitRadiusWorld: Float,
+        allowedLayerIds: Set<String>? = null,
+        highlighterOnly: Boolean = false,
+        outHits: MutableList<Element>,
     ) {
         outHits.clear()
         if (entriesById.isEmpty()) return
@@ -163,12 +233,21 @@ class SpatialGrid(
                     val entry = bucket[i]
                     if (entry.lastQueryStamp == stamp) continue
                     entry.lastQueryStamp = stamp
-                    val stroke = entry.stroke
-                    if (!stroke.boundingBox.intersects(qLeft, qTop, qRight, qBottom)) continue
+                    val element = entry.element
+                    if (allowedLayerIds != null && element.layerId !in allowedLayerIds) continue
+                    if (highlighterOnly) {
+                        if (element !is StrokeElement || element.toolType != ToolType.HIGHLIGHTER) continue
+                    }
+                    if (!element.boundingBox.intersects(qLeft, qTop, qRight, qBottom)) continue
 
-                    val threshold = r + stroke.widthWorld * 0.5f
-                    if (isPointNearStroke(worldX, worldY, stroke.points, threshold * threshold)) {
-                        outHits.add(stroke)
+                    val threshold = r + element.widthWorld * 0.5f
+                    val thresholdSq = threshold * threshold
+                    val hit = when (element) {
+                        is StrokeElement -> isPointNearStroke(worldX, worldY, element.points, thresholdSq)
+                        is ShapeElement -> isPointNearShape(worldX, worldY, element, thresholdSq)
+                    }
+                    if (hit) {
+                        outHits.add(element)
                     }
                 }
             }
@@ -176,6 +255,7 @@ class SpatialGrid(
     }
 
     private val scratchEntries = ArrayList<Entry>(128)
+    private val scratchHitElements = ArrayList<Element>(32)
 
     private fun cellCoord(worldCoord: Float): Int =
         floor(worldCoord * invCellSize).toInt()
@@ -198,6 +278,19 @@ class SpatialGrid(
 
         private fun packCellKey(cx: Int, cy: Int): Long =
             (cx.toLong() shl 32) or (cy.toLong() and 0xFFFFFFFFL)
+
+        internal fun isPointNearShape(
+            px: Float,
+            py: Float,
+            shape: ShapeElement,
+            thresholdSq: Float,
+        ): Boolean {
+            val subpaths = shape.toPolylineSubpaths(ellipseSegments = 28)
+            for (i in subpaths.indices) {
+                if (isPointNearStroke(px, py, subpaths[i], thresholdSq)) return true
+            }
+            return false
+        }
 
         internal fun isPointNearStroke(
             px: Float,

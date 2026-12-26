@@ -1,6 +1,7 @@
 package com.bodybth.notelab.core.storage
 
 import com.bodybth.notelab.core.model.Element
+import com.bodybth.notelab.core.model.Layer
 import com.bodybth.notelab.core.model.StrokeElement
 import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
@@ -18,6 +19,14 @@ sealed class WalRecord {
     data class RemoveStrokes(val strokeIds: List<String>) : WalRecord()
     data class RestoreStrokes(val strokes: List<StrokeElement>) : WalRecord()
     data object ClearPage : WalRecord()
+
+    // Phase 4 extensible records (shapes, partial erase splits, lasso transforms, multi-layer updates)
+    data class AddElement(val element: Element) : WalRecord()
+    data class ReplaceElements(
+        val removeIds: List<String>,
+        val addElements: List<Element>,
+    ) : WalRecord()
+    data class SetLayers(val layers: List<Layer>) : WalRecord()
 }
 
 /**
@@ -35,6 +44,9 @@ object WalJournal {
     private const val OP_REMOVE_STROKES: Byte = 2
     private const val OP_RESTORE_STROKES: Byte = 3
     private const val OP_CLEAR_PAGE: Byte = 4
+    private const val OP_ADD_ELEMENT: Byte = 5
+    private const val OP_REPLACE_ELEMENTS: Byte = 6
+    private const val OP_SET_LAYERS: Byte = 7
     private const val MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
 
     fun appendRecord(walFile: File, record: WalRecord) {
@@ -64,6 +76,28 @@ object WalJournal {
             }
             WalRecord.ClearPage -> {
                 opCode = OP_CLEAR_PAGE
+            }
+            is WalRecord.AddElement -> {
+                opCode = OP_ADD_ELEMENT
+                PageBinarySerializer.writeElement(dataOut, record.element)
+            }
+            is WalRecord.ReplaceElements -> {
+                opCode = OP_REPLACE_ELEMENTS
+                dataOut.writeInt(record.removeIds.size)
+                for (id in record.removeIds) {
+                    dataOut.writeUTF(id)
+                }
+                dataOut.writeInt(record.addElements.size)
+                for (el in record.addElements) {
+                    PageBinarySerializer.writeElement(dataOut, el)
+                }
+            }
+            is WalRecord.SetLayers -> {
+                opCode = OP_SET_LAYERS
+                dataOut.writeInt(record.layers.size)
+                for (layer in record.layers) {
+                    PageBinarySerializer.writeLayer(dataOut, layer)
+                }
             }
         }
         dataOut.flush()
@@ -107,12 +141,10 @@ object WalJournal {
                     input.readFully(payload)
                     storedCrc = input.readInt()
                 } catch (_: EOFException) {
-                    // Truncated trailing record after sudden crash -> stop replay safely.
                     break
                 }
 
                 if (computeCrc(opCode, payload) != storedCrc) {
-                    // Corrupted trailing record -> stop replay safely.
                     break
                 }
 
@@ -123,7 +155,11 @@ object WalJournal {
         return records
     }
 
-    fun replayInto(walFile: File, orderedElements: LinkedHashMap<String, Element>): Int {
+    fun replayInto(
+        walFile: File,
+        orderedElements: LinkedHashMap<String, Element>,
+        layersOut: MutableList<Layer>? = null,
+    ): Int {
         val records = readValidRecords(walFile)
         for (record in records) {
             when (record) {
@@ -142,6 +178,23 @@ object WalJournal {
                 }
                 WalRecord.ClearPage -> {
                     orderedElements.clear()
+                }
+                is WalRecord.AddElement -> {
+                    orderedElements[record.element.id] = record.element
+                }
+                is WalRecord.ReplaceElements -> {
+                    for (id in record.removeIds) {
+                        orderedElements.remove(id)
+                    }
+                    for (el in record.addElements) {
+                        orderedElements[el.id] = el
+                    }
+                }
+                is WalRecord.SetLayers -> {
+                    if (layersOut != null && record.layers.isNotEmpty()) {
+                        layersOut.clear()
+                        layersOut.addAll(record.layers)
+                    }
                 }
             }
         }
@@ -168,6 +221,31 @@ object WalJournal {
                     WalRecord.RestoreStrokes(strokes)
                 }
                 OP_CLEAR_PAGE -> WalRecord.ClearPage
+                OP_ADD_ELEMENT -> {
+                    val el = PageBinarySerializer.readElement(input) ?: return null
+                    WalRecord.AddElement(el)
+                }
+                OP_REPLACE_ELEMENTS -> {
+                    val removeCount = input.readInt()
+                    if (removeCount < 0 || removeCount > 500_000) return null
+                    val removeIds = ArrayList<String>(removeCount)
+                    repeat(removeCount) { removeIds.add(input.readUTF()) }
+
+                    val addCount = input.readInt()
+                    if (addCount < 0 || addCount > 500_000) return null
+                    val addElements = ArrayList<Element>(addCount)
+                    repeat(addCount) {
+                        PageBinarySerializer.readElement(input)?.let { addElements.add(it) }
+                    }
+                    WalRecord.ReplaceElements(removeIds, addElements)
+                }
+                OP_SET_LAYERS -> {
+                    val count = input.readInt()
+                    if (count < 0 || count > 1_000) return null
+                    val layers = ArrayList<Layer>(count)
+                    repeat(count) { layers.add(PageBinarySerializer.readLayer(input)) }
+                    WalRecord.SetLayers(layers)
+                }
                 else -> null
             }
         } catch (_: Exception) {

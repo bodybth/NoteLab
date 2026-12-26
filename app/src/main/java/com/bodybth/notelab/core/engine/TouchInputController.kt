@@ -490,7 +490,8 @@ class TouchInputController(
                 callbacks.onEraseBegin(x, y, eventTime)
                 Mode.PENDING_GRACE
             }
-            ToolType.PEN, ToolType.PENCIL, ToolType.HIGHLIGHTER -> {
+            ToolType.PEN, ToolType.PENCIL, ToolType.HIGHLIGHTER,
+            ToolType.SHAPES, ToolType.LASSO, ToolType.LASER -> {
                 callbacks.onStrokeBegin(x, y, eventTime)
                 Mode.PENDING_GRACE
             }

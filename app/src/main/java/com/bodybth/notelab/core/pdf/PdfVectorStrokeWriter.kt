@@ -1,123 +1,360 @@
 package com.bodybth.notelab.core.pdf
 
+import com.bodybth.notelab.core.model.Element
+import com.bodybth.notelab.core.model.Layer
 import com.bodybth.notelab.core.model.PageGeometry
+import com.bodybth.notelab.core.model.ShapeElement
+import com.bodybth.notelab.core.model.ShapeType
 import com.bodybth.notelab.core.model.StrokeElement
 import com.bodybth.notelab.core.model.ToolType
 import com.bodybth.notelab.core.model.VirtualPage
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.graphics.blend.BlendMode
 import com.tom_roush.pdfbox.pdmodel.graphics.state.PDExtendedGraphicsState
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
- * Pure PDFBox vector path writer that renders [StrokeElement]s directly as native PDF vector paths
- * (cubic Bézier curves degree-elevated from our Quadratic Bézier midpoint curves).
+ * Pure PDFBox vector writer rendering [StrokeElement]s and [ShapeElement]s directly as native
+ * PDF vector paths across visible [Layer]s in ascending `orderIndex` order.
  *
  * - Pen: Crisp vector stroke with round caps/joins + exact opacity.
  * - Pencil (Matte Soft Vector): Multi-pass soft vector paths (zero bitmap rasterization).
  * - Highlighter: Vector stroke with [BlendMode.MULTIPLY] so underlying PDF text remains razor-sharp.
+ * - Shapes: True vector geometry (`moveTo`, `lineTo`, `curveTo`, arrow heads, optional translucent fill).
+ * - Multi-Layer: Exports ONLY `isVisible == true` layers in `orderIndex` order, honoring `layer.opacity`.
  */
 object PdfVectorStrokeWriter {
+
+    /**
+     * Collects all elements belonging to `isVisible == true` layers in strict ascending `orderIndex`
+     * order, paired with each element's layer opacity. Falls back to `1f` when `layers` is empty.
+     */
+    fun collectVisibleOrderedElements(
+        layers: List<Layer>,
+        elements: List<Element>,
+    ): List<Pair<Element, Float>> {
+        if (elements.isEmpty()) return emptyList()
+        if (layers.isEmpty()) return elements.map { it to 1f }
+
+        val sortedVisible = layers.filter { it.isVisible }.sortedBy { it.orderIndex }
+        if (sortedVisible.isEmpty()) return emptyList()
+
+        val result = ArrayList<Pair<Element, Float>>(elements.size)
+        for (layer in sortedVisible) {
+            val lid = layer.id
+            val alpha = layer.opacity.coerceIn(0.05f, 1f)
+            for (el in elements) {
+                if (el.layerId == lid) {
+                    result.add(el to alpha)
+                }
+            }
+        }
+        return result
+    }
+
+    /**
+     * Writes all elements on visible [layers] in ascending `orderIndex` order, honoring per-layer
+     * opacity for both [StrokeElement]s and [ShapeElement]s.
+     */
+    fun writeVisibleLayers(
+        contentStream: PDPageContentStream,
+        page: VirtualPage,
+        layers: List<Layer>,
+        elements: List<Element>,
+    ) {
+        val ordered = collectVisibleOrderedElements(layers, elements)
+        if (ordered.isEmpty()) return
+
+        val gsCache = HashMap<Int, PDExtendedGraphicsState>()
+        contentStream.setLineCapStyle(1) // Round cap
+        contentStream.setLineJoinStyle(1) // Round join
+
+        for ((element, layerOpacity) in ordered) {
+            when (element) {
+                is StrokeElement -> writeSingleStroke(contentStream, page, element, layerOpacity, gsCache)
+                is ShapeElement -> writeSingleShape(contentStream, page, element, layerOpacity, gsCache)
+            }
+        }
+    }
 
     fun writeStrokes(
         contentStream: PDPageContentStream,
         page: VirtualPage,
         strokes: List<StrokeElement>,
+        layerOpacity: Float = 1f,
     ) {
         if (strokes.isEmpty()) return
-
-        // Cache graphics states by quantized (alpha, isMultiply) to keep exported PDF compact
         val gsCache = HashMap<Int, PDExtendedGraphicsState>()
+        contentStream.setLineCapStyle(1)
+        contentStream.setLineJoinStyle(1)
+        for (stroke in strokes) {
+            writeSingleStroke(contentStream, page, stroke, layerOpacity, gsCache)
+        }
+    }
 
-        fun getGraphicsState(opacity: Float, multiply: Boolean): PDExtendedGraphicsState {
-            val alphaBucket = (opacity.coerceIn(0.02f, 1f) * 100f).roundToInt()
-            val key = (alphaBucket shl 1) or (if (multiply) 1 else 0)
-            return gsCache.getOrPut(key) {
-                PDExtendedGraphicsState().apply {
-                    strokingAlphaConstant = alphaBucket / 100f
-                    if (multiply) {
-                        blendMode = BlendMode.MULTIPLY
-                    }
+    private fun getGraphicsState(
+        gsCache: HashMap<Int, PDExtendedGraphicsState>,
+        opacity: Float,
+        multiply: Boolean,
+        isFill: Boolean,
+    ): PDExtendedGraphicsState {
+        val alphaBucket = (opacity.coerceIn(0.02f, 1f) * 100f).roundToInt()
+        val key = (alphaBucket shl 2) or (if (multiply) 2 else 0) or (if (isFill) 1 else 0)
+        return gsCache.getOrPut(key) {
+            PDExtendedGraphicsState().apply {
+                val a = alphaBucket / 100f
+                if (isFill) {
+                    nonStrokingAlphaConstant = a
+                } else {
+                    strokingAlphaConstant = a
+                }
+                if (multiply) {
+                    blendMode = BlendMode.MULTIPLY
                 }
             }
         }
+    }
 
-        contentStream.setLineCapStyle(1) // Round cap
-        contentStream.setLineJoinStyle(1) // Round join
+    private fun writeSingleStroke(
+        contentStream: PDPageContentStream,
+        page: VirtualPage,
+        stroke: StrokeElement,
+        layerOpacity: Float,
+        gsCache: HashMap<Int, PDExtendedGraphicsState>,
+    ) {
+        if (stroke.pointCount <= 0) return
+        val r = ((stroke.colorArgb shr 16) and 0xFF) / 255f
+        val g = ((stroke.colorArgb shr 8) and 0xFF) / 255f
+        val b = (stroke.colorArgb and 0xFF) / 255f
+        val baseOpacity = (stroke.opacity * layerOpacity).coerceIn(0.02f, 1f)
+        val width = stroke.widthWorld.coerceAtLeast(0.5f)
 
-        for (stroke in strokes) {
-            if (stroke.pointCount <= 0) continue
-            val r = ((stroke.colorArgb shr 16) and 0xFF) / 255f
-            val g = ((stroke.colorArgb shr 8) and 0xFF) / 255f
-            val b = (stroke.colorArgb and 0xFF) / 255f
-            val baseOpacity = stroke.opacity.coerceIn(0.05f, 1f)
-            val width = stroke.widthWorld.coerceAtLeast(0.5f)
-
-            when (stroke.toolType) {
-                ToolType.PEN -> {
-                    contentStream.saveGraphicsState()
-                    contentStream.setGraphicsStateParameters(getGraphicsState(baseOpacity, multiply = false))
-                    contentStream.setStrokingColor(r, g, b)
-                    contentStream.setLineWidth(width)
-                    traceSmoothPdfPath(contentStream, page, stroke.points, stroke.pointCount)
-                    contentStream.stroke()
-                    contentStream.restoreGraphicsState()
-                }
-
-                ToolType.PENCIL -> {
-                    val s = stroke.softness.coerceIn(0f, 1f)
-                    val luma = 0.299f * r + 0.587f * g + 0.114f * b
-                    val desat = 0.12f + s * 0.14f
-                    val mr = (r + (luma - r) * desat).coerceIn(0f, 1f)
-                    val mg = (g + (luma - g) * desat).coerceIn(0f, 1f)
-                    val mb = (b + (luma - b) * desat).coerceIn(0f, 1f)
-
-                    // Pass 1: Soft outer matte halo
-                    contentStream.saveGraphicsState()
-                    contentStream.setGraphicsStateParameters(
-                        getGraphicsState(baseOpacity * (0.12f + s * 0.16f), multiply = false),
-                    )
-                    contentStream.setStrokingColor(mr, mg, mb)
-                    contentStream.setLineWidth(width * (1.08f + s * 1.10f))
-                    traceSmoothPdfPath(contentStream, page, stroke.points, stroke.pointCount)
-                    contentStream.stroke()
-                    contentStream.restoreGraphicsState()
-
-                    // Pass 2: Matte translucent body
-                    contentStream.saveGraphicsState()
-                    contentStream.setGraphicsStateParameters(
-                        getGraphicsState(baseOpacity * (0.56f - s * 0.18f), multiply = false),
-                    )
-                    contentStream.setStrokingColor(mr, mg, mb)
-                    contentStream.setLineWidth(width * (0.88f + s * 0.20f))
-                    traceSmoothPdfPath(contentStream, page, stroke.points, stroke.pointCount)
-                    contentStream.stroke()
-                    contentStream.restoreGraphicsState()
-
-                    // Pass 3: Graphite micro-core
-                    contentStream.saveGraphicsState()
-                    contentStream.setGraphicsStateParameters(
-                        getGraphicsState(baseOpacity * (0.48f - s * 0.10f), multiply = false),
-                    )
-                    contentStream.setStrokingColor(r, g, b)
-                    contentStream.setLineWidth((width * (0.64f - s * 0.16f)).coerceAtLeast(0.5f))
-                    traceSmoothPdfPath(contentStream, page, stroke.points, stroke.pointCount)
-                    contentStream.stroke()
-                    contentStream.restoreGraphicsState()
-                }
-
-                ToolType.HIGHLIGHTER -> {
-                    contentStream.saveGraphicsState()
-                    contentStream.setGraphicsStateParameters(getGraphicsState(baseOpacity, multiply = true))
-                    contentStream.setStrokingColor(r, g, b)
-                    contentStream.setLineWidth(width)
-                    traceSmoothPdfPath(contentStream, page, stroke.points, stroke.pointCount)
-                    contentStream.stroke()
-                    contentStream.restoreGraphicsState()
-                }
-
-                ToolType.ERASER, ToolType.HAND -> Unit
+        when (stroke.toolType) {
+            ToolType.PEN -> {
+                contentStream.saveGraphicsState()
+                contentStream.setGraphicsStateParameters(
+                    getGraphicsState(gsCache, baseOpacity, multiply = false, isFill = false),
+                )
+                contentStream.setStrokingColor(r, g, b)
+                contentStream.setLineWidth(width)
+                traceSmoothPdfPath(contentStream, page, stroke.points, stroke.pointCount)
+                contentStream.stroke()
+                contentStream.restoreGraphicsState()
             }
+
+            ToolType.PENCIL -> {
+                val s = stroke.softness.coerceIn(0f, 1f)
+                val luma = 0.299f * r + 0.587f * g + 0.114f * b
+                val desat = 0.12f + s * 0.14f
+                val mr = (r + (luma - r) * desat).coerceIn(0f, 1f)
+                val mg = (g + (luma - g) * desat).coerceIn(0f, 1f)
+                val mb = (b + (luma - b) * desat).coerceIn(0f, 1f)
+
+                // Pass 1: Soft outer matte halo
+                contentStream.saveGraphicsState()
+                contentStream.setGraphicsStateParameters(
+                    getGraphicsState(gsCache, baseOpacity * (0.12f + s * 0.16f), multiply = false, isFill = false),
+                )
+                contentStream.setStrokingColor(mr, mg, mb)
+                contentStream.setLineWidth(width * (1.08f + s * 1.10f))
+                traceSmoothPdfPath(contentStream, page, stroke.points, stroke.pointCount)
+                contentStream.stroke()
+                contentStream.restoreGraphicsState()
+
+                // Pass 2: Matte translucent body
+                contentStream.saveGraphicsState()
+                contentStream.setGraphicsStateParameters(
+                    getGraphicsState(gsCache, baseOpacity * (0.56f - s * 0.18f), multiply = false, isFill = false),
+                )
+                contentStream.setStrokingColor(mr, mg, mb)
+                contentStream.setLineWidth(width * (0.88f + s * 0.20f))
+                traceSmoothPdfPath(contentStream, page, stroke.points, stroke.pointCount)
+                contentStream.stroke()
+                contentStream.restoreGraphicsState()
+
+                // Pass 3: Graphite micro-core
+                contentStream.saveGraphicsState()
+                contentStream.setGraphicsStateParameters(
+                    getGraphicsState(gsCache, baseOpacity * (0.48f - s * 0.10f), multiply = false, isFill = false),
+                )
+                contentStream.setStrokingColor(r, g, b)
+                contentStream.setLineWidth((width * (0.64f - s * 0.16f)).coerceAtLeast(0.5f))
+                traceSmoothPdfPath(contentStream, page, stroke.points, stroke.pointCount)
+                contentStream.stroke()
+                contentStream.restoreGraphicsState()
+            }
+
+            ToolType.HIGHLIGHTER -> {
+                contentStream.saveGraphicsState()
+                contentStream.setGraphicsStateParameters(
+                    getGraphicsState(gsCache, baseOpacity, multiply = true, isFill = false),
+                )
+                contentStream.setStrokingColor(r, g, b)
+                contentStream.setLineWidth(width)
+                traceSmoothPdfPath(contentStream, page, stroke.points, stroke.pointCount)
+                contentStream.stroke()
+                contentStream.restoreGraphicsState()
+            }
+
+            ToolType.ERASER, ToolType.HAND, ToolType.SHAPES, ToolType.LASSO, ToolType.LASER -> Unit
+        }
+    }
+
+    private fun writeSingleShape(
+        contentStream: PDPageContentStream,
+        page: VirtualPage,
+        shape: ShapeElement,
+        layerOpacity: Float,
+        gsCache: HashMap<Int, PDExtendedGraphicsState>,
+    ) {
+        val effOpacity = (shape.opacity * layerOpacity).coerceIn(0.02f, 1f)
+        val width = shape.widthWorld.coerceAtLeast(0.5f)
+        val r = ((shape.colorArgb shr 16) and 0xFF) / 255f
+        val g = ((shape.colorArgb shr 8) and 0xFF) / 255f
+        val b = (shape.colorArgb and 0xFF) / 255f
+
+        val cx = (shape.startX + shape.endX) * 0.5f
+        val cy = (shape.startY + shape.endY) * 0.5f
+        val hasRot = abs(shape.rotationDeg) >= 0.01f
+        val rad = if (hasRot) Math.toRadians(shape.rotationDeg.toDouble()).toFloat() else 0f
+        val cosR = if (hasRot) cos(rad) else 1f
+        val sinR = if (hasRot) sin(rad) else 0f
+
+        fun toPdfX(wx: Float, wy: Float): Float {
+            val rx = if (hasRot) cx + (wx - cx) * cosR - (wy - cy) * sinR else wx
+            return PageGeometry.worldToPdfX(page, rx)
+        }
+
+        fun toPdfY(wx: Float, wy: Float): Float {
+            val ry = if (hasRot) cy + (wx - cx) * sinR + (wy - cy) * cosR else wy
+            return PageGeometry.worldToPdfY(page, ry)
+        }
+
+        val minX = min(shape.startX, shape.endX)
+        val maxX = max(shape.startX, shape.endX)
+        val minY = min(shape.startY, shape.endY)
+        val maxY = max(shape.startY, shape.endY)
+
+        // 1. Optional translucent fill for closed shapes
+        if (shape.fillEnabled && shape.shapeType.supportsFill) {
+            val fr = ((shape.fillColorArgb shr 16) and 0xFF) / 255f
+            val fg = ((shape.fillColorArgb shr 8) and 0xFF) / 255f
+            val fb = (shape.fillColorArgb and 0xFF) / 255f
+            val fillAlpha = (shape.fillOpacity * effOpacity).coerceIn(0.02f, 0.9f)
+
+            contentStream.saveGraphicsState()
+            contentStream.setGraphicsStateParameters(
+                getGraphicsState(gsCache, fillAlpha, multiply = false, isFill = true),
+            )
+            contentStream.setNonStrokingColor(fr, fg, fb)
+            emitClosedShapePath(contentStream, shape.shapeType, minX, minY, maxX, maxY, ::toPdfX, ::toPdfY)
+            contentStream.fill()
+            contentStream.restoreGraphicsState()
+        }
+
+        // 2. Vector stroke path
+        contentStream.saveGraphicsState()
+        contentStream.setGraphicsStateParameters(
+            getGraphicsState(gsCache, effOpacity, multiply = false, isFill = false),
+        )
+        contentStream.setStrokingColor(r, g, b)
+        contentStream.setLineWidth(width)
+
+        when (shape.shapeType) {
+            ShapeType.RECTANGLE, ShapeType.CIRCLE_ELLIPSE, ShapeType.TRIANGLE -> {
+                emitClosedShapePath(contentStream, shape.shapeType, minX, minY, maxX, maxY, ::toPdfX, ::toPdfY)
+                contentStream.stroke()
+            }
+
+            ShapeType.LINE, ShapeType.ARROW, ShapeType.DOUBLE_ARROW, ShapeType.AXES -> {
+                val subpaths = shape.toPolylineSubpaths(ellipseSegments = 36)
+                for (sub in subpaths) {
+                    if (sub.size < 4) continue
+                    contentStream.moveTo(
+                        PageGeometry.worldToPdfX(page, sub[0]),
+                        PageGeometry.worldToPdfY(page, sub[1]),
+                    )
+                    var i = 2
+                    while (i + 1 < sub.size) {
+                        contentStream.lineTo(
+                            PageGeometry.worldToPdfX(page, sub[i]),
+                            PageGeometry.worldToPdfY(page, sub[i + 1]),
+                        )
+                        i += 2
+                    }
+                    contentStream.stroke()
+                }
+            }
+        }
+        contentStream.restoreGraphicsState()
+    }
+
+    private fun emitClosedShapePath(
+        cs: PDPageContentStream,
+        shapeType: ShapeType,
+        minX: Float,
+        minY: Float,
+        maxX: Float,
+        maxY: Float,
+        toPdfX: (Float, Float) -> Float,
+        toPdfY: (Float, Float) -> Float,
+    ) {
+        when (shapeType) {
+            ShapeType.RECTANGLE -> {
+                cs.moveTo(toPdfX(minX, minY), toPdfY(minX, minY))
+                cs.lineTo(toPdfX(maxX, minY), toPdfY(maxX, minY))
+                cs.lineTo(toPdfX(maxX, maxY), toPdfY(maxX, maxY))
+                cs.lineTo(toPdfX(minX, maxY), toPdfY(minX, maxY))
+                cs.closePath()
+            }
+
+            ShapeType.TRIANGLE -> {
+                val apexX = (minX + maxX) * 0.5f
+                cs.moveTo(toPdfX(apexX, minY), toPdfY(apexX, minY))
+                cs.lineTo(toPdfX(maxX, maxY), toPdfY(maxX, maxY))
+                cs.lineTo(toPdfX(minX, maxY), toPdfY(minX, maxY))
+                cs.closePath()
+            }
+
+            ShapeType.CIRCLE_ELLIPSE -> {
+                // Exact 4-segment cubic Bézier ellipse approximation (kappa = 0.55228475)
+                val cx = (minX + maxX) * 0.5f
+                val cy = (minY + maxY) * 0.5f
+                val rx = ((maxX - minX) * 0.5f).coerceAtLeast(0.5f)
+                val ry = ((maxY - minY) * 0.5f).coerceAtLeast(0.5f)
+                val kx = rx * KAPPA
+                val ky = ry * KAPPA
+
+                cs.moveTo(toPdfX(cx + rx, cy), toPdfY(cx + rx, cy))
+                cs.curveTo(
+                    toPdfX(cx + rx, cy + ky), toPdfY(cx + rx, cy + ky),
+                    toPdfX(cx + kx, cy + ry), toPdfY(cx + kx, cy + ry),
+                    toPdfX(cx, cy + ry), toPdfY(cx, cy + ry),
+                )
+                cs.curveTo(
+                    toPdfX(cx - kx, cy + ry), toPdfY(cx - kx, cy + ry),
+                    toPdfX(cx - rx, cy + ky), toPdfY(cx - rx, cy + ky),
+                    toPdfX(cx - rx, cy), toPdfY(cx - rx, cy),
+                )
+                cs.curveTo(
+                    toPdfX(cx - rx, cy - ky), toPdfY(cx - rx, cy - ky),
+                    toPdfX(cx - kx, cy - ry), toPdfY(cx - kx, cy - ry),
+                    toPdfX(cx, cy - ry), toPdfY(cx, cy - ry),
+                )
+                cs.curveTo(
+                    toPdfX(cx + kx, cy - ry), toPdfY(cx + kx, cy - ry),
+                    toPdfX(cx + rx, cy - ky), toPdfY(cx + rx, cy - ky),
+                    toPdfX(cx + rx, cy), toPdfY(cx + rx, cy),
+                )
+                cs.closePath()
+            }
+
+            else -> Unit
         }
     }
 
@@ -192,4 +429,5 @@ object PdfVectorStrokeWriter {
     }
 
     private const val TWO_THIRDS = 2f / 3f
+    private const val KAPPA = 0.55228475f
 }

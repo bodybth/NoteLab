@@ -147,4 +147,123 @@ class PdfVectorExportTest {
             assertEquals(842f, reloaded.getPage(1).mediaBox.width, 0.5f)
         }
     }
+
+    @Test
+    fun visibleOnlyLayerExportExcludesHiddenLayersAndExportsShapesAsVectors() {
+        val page = VirtualPage(
+            id = "p_layers",
+            documentId = "doc_layers",
+            orderIndex = 0,
+            width = 595f,
+            height = 842f,
+            isInfinite = false,
+        )
+        val layers = listOf(
+            com.bodybth.notelab.core.model.Layer(
+                id = "l_bottom",
+                pageId = page.id,
+                name = "Bottom",
+                isVisible = true,
+                opacity = 0.8f,
+                orderIndex = 0,
+            ),
+            com.bodybth.notelab.core.model.Layer(
+                id = "l_hidden",
+                pageId = page.id,
+                name = "Hidden Scratch",
+                isVisible = false,
+                opacity = 1.0f,
+                orderIndex = 1,
+            ),
+            com.bodybth.notelab.core.model.Layer(
+                id = "l_top",
+                pageId = page.id,
+                name = "Diagrams",
+                isVisible = true,
+                opacity = 0.9f,
+                orderIndex = 2,
+            ),
+        )
+
+        val visibleStroke = StrokeElement(
+            id = "s_vis",
+            layerId = "l_bottom",
+            toolType = ToolType.PEN,
+            colorArgb = 0xFF1A1C1E.toInt(),
+            widthWorld = 3f,
+            opacity = 1f,
+            points = floatArrayOf(20f, 20f, 180f, 60f),
+        )
+        val hiddenStroke = StrokeElement(
+            id = "s_hid",
+            layerId = "l_hidden",
+            toolType = ToolType.PEN,
+            colorArgb = 0xFFC62828.toInt(),
+            widthWorld = 5f,
+            opacity = 1f,
+            points = floatArrayOf(50f, 50f, 200f, 200f),
+        )
+        val shapes = listOf(
+            com.bodybth.notelab.core.model.ShapeElement(
+                id = "sh_rect",
+                layerId = "l_top",
+                shapeType = com.bodybth.notelab.core.model.ShapeType.RECTANGLE,
+                colorArgb = 0xFF1565C0.toInt(),
+                widthWorld = 3f,
+                fillEnabled = true,
+                startX = 40f,
+                startY = 100f,
+                endX = 240f,
+                endY = 220f,
+            ),
+            com.bodybth.notelab.core.model.ShapeElement(
+                id = "sh_circle",
+                layerId = "l_top",
+                shapeType = com.bodybth.notelab.core.model.ShapeType.CIRCLE_ELLIPSE,
+                colorArgb = 0xFF2E7D32.toInt(),
+                widthWorld = 3f,
+                fillEnabled = true,
+                startX = 280f,
+                startY = 100f,
+                endX = 400f,
+                endY = 220f,
+            ),
+            com.bodybth.notelab.core.model.ShapeElement(
+                id = "sh_axes",
+                layerId = "l_top",
+                shapeType = com.bodybth.notelab.core.model.ShapeType.AXES,
+                colorArgb = 0xFF1A1C1E.toInt(),
+                widthWorld = 2.5f,
+                startX = 60f,
+                startY = 300f,
+                endX = 360f,
+                endY = 520f,
+            ),
+        )
+
+        val allElements = listOf(hiddenStroke, shapes[0], visibleStroke, shapes[1], shapes[2])
+        val ordered = PdfVectorStrokeWriter.collectVisibleOrderedElements(layers, allElements)
+
+        // Hidden layer element must be excluded, and l_bottom must precede l_top!
+        assertEquals(4, ordered.size)
+        assertEquals("s_vis", ordered[0].first.id)
+        assertEquals(0.8f, ordered[0].second, 0.001f)
+        assertEquals("sh_rect", ordered[1].first.id)
+        assertEquals(0.9f, ordered[1].second, 0.001f)
+
+        val outFile = File(tempFolder.root, "shapes_and_layers_export.pdf")
+        PDDocument(MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+            val pdPage = PDPage(PDRectangle(page.width, page.height))
+            doc.addPage(pdPage)
+            PDPageContentStream(doc, pdPage).use { cs ->
+                PdfVectorStrokeWriter.writeVisibleLayers(cs, page, layers, allElements)
+            }
+            doc.save(outFile)
+        }
+
+        assertTrue("Shapes & layers PDF must be valid and non-empty", outFile.exists() && outFile.length() > 400L)
+        PDDocument.load(outFile, MemoryUsageSetting.setupTempFileOnly()).use { reloaded ->
+            assertEquals(1, reloaded.numberOfPages)
+        }
+    }
 }

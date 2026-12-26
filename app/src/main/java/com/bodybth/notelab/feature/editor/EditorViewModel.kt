@@ -6,10 +6,15 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.bodybth.notelab.core.engine.MemoryGovernor
 import com.bodybth.notelab.core.engine.PerformanceMonitor
+import com.bodybth.notelab.core.engine.ScreenRect
+import com.bodybth.notelab.core.engine.ZoomBoxState
 import com.bodybth.notelab.core.model.BrushConfig
 import com.bodybth.notelab.core.model.BrowsingMode
 import com.bodybth.notelab.core.model.DockOrientation
 import com.bodybth.notelab.core.model.DocumentMode
+import com.bodybth.notelab.core.model.EraserMode
+import com.bodybth.notelab.core.model.LaserMode
+import com.bodybth.notelab.core.model.Layer
 import com.bodybth.notelab.core.model.PageInsertPosition
 import com.bodybth.notelab.core.model.PageMargins
 import com.bodybth.notelab.core.model.PageOperations
@@ -18,6 +23,7 @@ import com.bodybth.notelab.core.model.PageTemplateType
 import com.bodybth.notelab.core.model.PaperTint
 import com.bodybth.notelab.core.model.PdfImportMode
 import com.bodybth.notelab.core.model.PenPreset
+import com.bodybth.notelab.core.model.ShapeType
 import com.bodybth.notelab.core.model.StrokeThickness
 import com.bodybth.notelab.core.model.TemplateSpacing
 import com.bodybth.notelab.core.model.ToolType
@@ -84,13 +90,31 @@ class EditorViewModel(
                             pencilConfig = settings.pencilConfig,
                             highlighterConfig = settings.highlighterConfig,
                             eraserRadiusPx = settings.eraserRadiusPx,
+                            eraserMode = settings.eraserMode,
+                            eraserHighlighterOnly = settings.eraserHighlighterOnly,
+                            shapeType = settings.shapeType,
+                            shapeColorArgb = settings.shapeColorArgb,
+                            shapeWidthPx = settings.shapeWidthPx,
+                            shapeOpacity = settings.shapeOpacity,
+                            shapeFillEnabled = settings.shapeFillEnabled,
+                            laserMode = settings.laserMode,
+                            laserColorArgb = settings.laserColorArgb,
                         )
                     } else {
                         state.toolState
                     }
+                    val nextZoomBox = if (state.zoomBoxState.isEnabled) {
+                        state.zoomBoxState
+                    } else {
+                        state.zoomBoxState.copy(
+                            zoomFactor = settings.zoomBoxZoomFactor,
+                            autoAdvanceEnabled = settings.zoomBoxAutoAdvance,
+                        )
+                    }
                     state.copy(
                         settings = settings,
                         toolState = nextToolState,
+                        zoomBoxState = nextZoomBox,
                     )
                 }
             }
@@ -251,8 +275,26 @@ class EditorViewModel(
 
     fun applyColorToActiveTool(colorArgb: Int) {
         val opaqueRgb = colorArgb or (0xFF shl 24)
-        updateActiveBrush { it.copy(colorArgb = opaqueRgb) }
+        if (_uiState.value.toolState.toolType == ToolType.SHAPES) {
+            _uiState.update { state ->
+                state.copy(toolState = state.toolState.copy(shapeColorArgb = opaqueRgb))
+            }
+            viewModelScope.launch {
+                preferencesRepository.updateSettings { it.copy(shapeColorArgb = opaqueRgb) }
+            }
+        } else {
+            updateActiveBrush { it.copy(colorArgb = opaqueRgb) }
+        }
         recordRecentColor(opaqueRgb)
+    }
+
+    fun updateActiveToolOpacity(opacity: Float) {
+        val clamped = opacity.coerceIn(0.10f, 1.0f)
+        if (_uiState.value.toolState.toolType == ToolType.SHAPES) {
+            updateShapeOpacity(clamped)
+        } else {
+            updateActiveBrush { it.copy(opacity = clamped) }
+        }
     }
 
     fun recordRecentColor(colorArgb: Int) {
@@ -286,6 +328,169 @@ class EditorViewModel(
         }
         viewModelScope.launch {
             preferencesRepository.updateSettings { it.copy(eraserRadiusPx = clamped) }
+        }
+    }
+
+    fun setEraserMode(mode: EraserMode) {
+        _uiState.update { it.copy(toolState = it.toolState.copy(eraserMode = mode)) }
+        viewModelScope.launch {
+            preferencesRepository.updateSettings { it.copy(eraserMode = mode) }
+        }
+    }
+
+    fun setEraserHighlighterOnly(enabled: Boolean) {
+        _uiState.update { it.copy(toolState = it.toolState.copy(eraserHighlighterOnly = enabled)) }
+        viewModelScope.launch {
+            preferencesRepository.updateSettings { it.copy(eraserHighlighterOnly = enabled) }
+        }
+    }
+
+    fun setAutoShapeSnapEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.updateSettings { it.copy(autoShapeSnapEnabled = enabled) }
+        }
+    }
+
+    fun setShapeType(shapeType: ShapeType) {
+        _uiState.update { it.copy(toolState = it.toolState.copy(shapeType = shapeType)) }
+        viewModelScope.launch {
+            preferencesRepository.updateSettings { it.copy(shapeType = shapeType) }
+        }
+    }
+
+    fun updateShapeWidth(widthPx: Float) {
+        val clamped = widthPx.coerceIn(1f, 60f)
+        _uiState.update { it.copy(toolState = it.toolState.copy(shapeWidthPx = clamped)) }
+        viewModelScope.launch {
+            preferencesRepository.updateSettings { it.copy(shapeWidthPx = clamped) }
+        }
+    }
+
+    fun updateShapeOpacity(opacity: Float) {
+        val clamped = opacity.coerceIn(0.10f, 1.0f)
+        _uiState.update { it.copy(toolState = it.toolState.copy(shapeOpacity = clamped)) }
+        viewModelScope.launch {
+            preferencesRepository.updateSettings { it.copy(shapeOpacity = clamped) }
+        }
+    }
+
+    fun setShapeFillEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(toolState = it.toolState.copy(shapeFillEnabled = enabled)) }
+        viewModelScope.launch {
+            preferencesRepository.updateSettings { it.copy(shapeFillEnabled = enabled) }
+        }
+    }
+
+    fun setLaserMode(mode: LaserMode) {
+        _uiState.update { it.copy(toolState = it.toolState.copy(laserMode = mode)) }
+        viewModelScope.launch {
+            preferencesRepository.updateSettings { it.copy(laserMode = mode) }
+        }
+    }
+
+    fun setLaserColor(colorArgb: Int) {
+        val opaque = colorArgb or (0xFF shl 24)
+        _uiState.update { it.copy(toolState = it.toolState.copy(laserColorArgb = opaque)) }
+        viewModelScope.launch {
+            preferencesRepository.updateSettings { it.copy(laserColorArgb = opaque) }
+        }
+    }
+
+    fun toggleLayersPanel() {
+        _uiState.update { state ->
+            val next = !state.layersPanelOpen
+            state.copy(
+                layersPanelOpen = next,
+                layersRefreshTick = if (next) state.layersRefreshTick + 1 else state.layersRefreshTick,
+                activePopover = if (next) ActivePopover.NONE else state.activePopover,
+            )
+        }
+    }
+
+    fun closeLayersPanel() {
+        _uiState.update { it.copy(layersPanelOpen = false) }
+    }
+
+    fun onLayersChanged(layers: List<Layer>, activeLayerId: String) {
+        _uiState.update {
+            it.copy(
+                activePageLayers = layers,
+                activeLayerId = activeLayerId,
+                layersRefreshTick = it.layersRefreshTick + 1,
+            )
+        }
+    }
+
+    fun onLassoSelectionChanged(selectedCount: Int, screenBounds: ScreenRect?) {
+        _uiState.update { state ->
+            if (state.lassoSelectedCount == selectedCount && state.lassoScreenBounds == screenBounds) {
+                state
+            } else {
+                state.copy(
+                    lassoSelectedCount = selectedCount,
+                    lassoScreenBounds = screenBounds,
+                    activePopover = if (selectedCount == 0 && state.activePopover == ActivePopover.LASSO_STYLE) {
+                        ActivePopover.NONE
+                    } else {
+                        state.activePopover
+                    },
+                )
+            }
+        }
+    }
+
+    fun toggleZoomBox() {
+        _uiState.update { state ->
+            state.copy(
+                zoomBoxState = state.zoomBoxState.copy(isEnabled = !state.zoomBoxState.isEnabled),
+                activePopover = ActivePopover.NONE,
+            )
+        }
+    }
+
+    fun updateZoomBoxState(next: ZoomBoxState) {
+        _uiState.update { it.copy(zoomBoxState = next) }
+    }
+
+    fun zoomBoxChangeZoom(newZoom: Float, clampBounds: com.bodybth.notelab.core.model.WorldBounds?) {
+        val clamped = newZoom.coerceIn(ZoomBoxState.MIN_ZOOM, ZoomBoxState.MAX_ZOOM)
+        _uiState.update { state ->
+            state.copy(
+                zoomBoxState = state.zoomBoxState
+                    .withZoom(clamped, panelAspect = 2.6f)
+                    .clampToBounds(clampBounds),
+            )
+        }
+        viewModelScope.launch {
+            preferencesRepository.updateSettings { it.copy(zoomBoxZoomFactor = clamped) }
+        }
+    }
+
+    fun zoomBoxStepLeft(clampBounds: com.bodybth.notelab.core.model.WorldBounds?) {
+        _uiState.update { state ->
+            state.copy(zoomBoxState = state.zoomBoxState.stepLeft().clampToBounds(clampBounds))
+        }
+    }
+
+    fun zoomBoxStepRight(clampBounds: com.bodybth.notelab.core.model.WorldBounds?) {
+        _uiState.update { state ->
+            state.copy(zoomBoxState = state.zoomBoxState.stepRight().clampToBounds(clampBounds))
+        }
+    }
+
+    fun zoomBoxCarriageReturn(clampBounds: com.bodybth.notelab.core.model.WorldBounds?) {
+        _uiState.update { state ->
+            state.copy(zoomBoxState = state.zoomBoxState.carriageReturn().clampToBounds(clampBounds))
+        }
+    }
+
+    fun zoomBoxToggleAutoAdvance() {
+        val next = !_uiState.value.zoomBoxState.autoAdvanceEnabled
+        _uiState.update { state ->
+            state.copy(zoomBoxState = state.zoomBoxState.copy(autoAdvanceEnabled = next))
+        }
+        viewModelScope.launch {
+            preferencesRepository.updateSettings { it.copy(zoomBoxAutoAdvance = next) }
         }
     }
 

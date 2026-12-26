@@ -315,27 +315,22 @@ class NoteRepository(
 
     suspend fun copyPageInk(sourcePageId: String, targetPageId: String) {
         val loaded = pageStorage.loadPage(sourcePageId)
-        val newLayerId = Layer.createDefault(targetPageId).id
+        val srcLayers = loaded.layers.ifEmpty { listOf(Layer.createDefault(sourcePageId)) }
+        val layerIdMap = HashMap<String, String>(srcLayers.size)
+        val clonedLayers = srcLayers.mapIndexed { idx, layer ->
+            val newId = if (idx == 0) Layer.createDefault(targetPageId).id else "${targetPageId}_layer_${UUID.randomUUID().toString().take(8)}"
+            layerIdMap[layer.id] = newId
+            layer.copy(id = newId, pageId = targetPageId, orderIndex = idx)
+        }
+        val fallbackLayerId = clonedLayers.first().id
         val remappedElements = loaded.elements.map { el ->
-            when (el) {
-                is StrokeElement -> StrokeElement(
-                    id = UUID.randomUUID().toString(),
-                    layerId = newLayerId,
-                    toolType = el.toolType,
-                    colorArgb = el.colorArgb,
-                    widthWorld = el.widthWorld,
-                    opacity = el.opacity,
-                    softness = el.softness,
-                    adaptiveWidth = el.adaptiveWidth,
-                    points = el.points.copyOf(),
-                    boundingBox = el.boundingBox,
-                )
-            }
+            val targetLayerId = layerIdMap[el.layerId] ?: fallbackLayerId
+            el.cloneWithNewId(UUID.randomUUID().toString(), targetLayerId)
         }
         pageStorage.compactNow(
             PageSnapshot(
                 pageId = targetPageId,
-                layers = listOf(Layer.createDefault(targetPageId)),
+                layers = clonedLayers,
                 elements = remappedElements,
             ),
         )

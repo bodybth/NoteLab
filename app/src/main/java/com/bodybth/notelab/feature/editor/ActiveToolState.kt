@@ -1,9 +1,15 @@
 package com.bodybth.notelab.feature.editor
 
+import com.bodybth.notelab.core.engine.ScreenRect
+import com.bodybth.notelab.core.engine.ZoomBoxState
 import com.bodybth.notelab.core.model.BrushConfig
 import com.bodybth.notelab.core.model.Document
+import com.bodybth.notelab.core.model.EraserMode
+import com.bodybth.notelab.core.model.LaserMode
+import com.bodybth.notelab.core.model.Layer
 import com.bodybth.notelab.core.model.PageSnapshot
 import com.bodybth.notelab.core.model.PenPreset
+import com.bodybth.notelab.core.model.ShapeType
 import com.bodybth.notelab.core.model.ToolType
 import com.bodybth.notelab.core.model.UserSettings
 import com.bodybth.notelab.core.model.VirtualPage
@@ -11,7 +17,8 @@ import com.bodybth.notelab.core.pdf.ExportResult
 
 /**
  * Single source of truth for the active drawing/navigation tool shared between the
- * Main Toolbar, Floating Pen Dock, Tool Options Popover, Color Palette Popover, and NoteCanvasView.
+ * Main Toolbar, Floating Pen Dock, Tool Options Popover, Color Palette Popover,
+ * Zoom Box, and NoteCanvasView.
  */
 data class ActiveToolState(
     val toolType: ToolType = ToolType.PEN,
@@ -20,6 +27,15 @@ data class ActiveToolState(
     val pencilConfig: BrushConfig = UserSettings().pencilConfig,
     val highlighterConfig: BrushConfig = UserSettings().highlighterConfig,
     val eraserRadiusPx: Float = 18f,
+    val eraserMode: EraserMode = EraserMode.STROKE,
+    val eraserHighlighterOnly: Boolean = false,
+    val shapeType: ShapeType = ShapeType.LINE,
+    val shapeColorArgb: Int = 0xFF1A1C1E.toInt(),
+    val shapeWidthPx: Float = 3.5f,
+    val shapeOpacity: Float = 1.0f,
+    val shapeFillEnabled: Boolean = false,
+    val laserMode: LaserMode = LaserMode.TRAIL,
+    val laserColorArgb: Int = 0xFFE53935.toInt(),
     val zoomLocked: Boolean = false,
 ) {
     val activeBrush: BrushConfig
@@ -27,7 +43,13 @@ data class ActiveToolState(
             ToolType.PEN -> penConfig
             ToolType.PENCIL -> pencilConfig
             ToolType.HIGHLIGHTER -> highlighterConfig
-            ToolType.ERASER, ToolType.HAND -> penConfig
+            ToolType.SHAPES -> BrushConfig(
+                toolType = ToolType.SHAPES,
+                colorArgb = shapeColorArgb,
+                widthPx = shapeWidthPx,
+                opacity = shapeOpacity,
+            )
+            ToolType.ERASER, ToolType.HAND, ToolType.LASSO, ToolType.LASER -> penConfig
         }
 }
 
@@ -35,6 +57,7 @@ enum class ActivePopover {
     NONE,
     TOOL_OPTIONS,
     COLOR_PALETTE,
+    LASSO_STYLE,
     SETTINGS,
     PAGE_MARGINS,
     ADD_PAGE,
@@ -62,6 +85,13 @@ data class EditorUiState(
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
     val activePopover: ActivePopover = ActivePopover.NONE,
+    val layersPanelOpen: Boolean = false,
+    val activePageLayers: List<Layer> = emptyList(),
+    val activeLayerId: String = "",
+    val layersRefreshTick: Int = 0,
+    val lassoSelectedCount: Int = 0,
+    val lassoScreenBounds: ScreenRect? = null,
+    val zoomBoxState: ZoomBoxState = ZoomBoxState(),
     val editingPreset: PenPreset? = null,
     val isCreatingPreset: Boolean = false,
     val isPdfSourceMissing: Boolean = false,

@@ -23,6 +23,9 @@ data class TabWorkspaceState(
     val secondaryDocId: String? = null,
     val splitRatio: Float = 0.5f,
     val activePane: WorkspacePane = WorkspacePane.PRIMARY,
+    val primarySlotId: String = "slot_left",
+    val secondarySlotId: String = "slot_right",
+    val swapGeneration: Int = 0,
 ) {
     val activePaneCount: Int
         get() = if (splitEnabled && primaryDocId != null && secondaryDocId != null) 2 else 1
@@ -160,7 +163,10 @@ object TabWorkspaceController {
         return current.copy(
             primaryDocId = current.secondaryDocId,
             secondaryDocId = current.primaryDocId,
+            primarySlotId = current.secondarySlotId,
+            secondarySlotId = current.primarySlotId,
             activePane = if (current.activePane == WorkspacePane.PRIMARY) WorkspacePane.SECONDARY else WorkspacePane.PRIMARY,
+            swapGeneration = current.swapGeneration + 1,
         )
     }
 

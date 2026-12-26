@@ -3,6 +3,7 @@ package com.bodybth.notelab.core.storage
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
@@ -10,8 +11,10 @@ import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.util.UUID
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -57,6 +60,37 @@ object ImageDownsampler {
         val h = (srcHeight * scale).roundToInt().coerceAtLeast(1)
         return w to h
     }
+
+    /**
+     * Copies a one-shot, non-resettable [InputStream] into [destFile] in a single streaming pass
+     * using a fixed 32KB buffer so Android content providers (Samsung Gallery, Photo Picker, SAF)
+     * are NEVER opened more than once.
+     */
+    fun copyStreamSinglePass(
+        inputStream: InputStream,
+        destFile: File,
+        bufferSize: Int = STREAM_BUFFER_BYTES,
+    ): Long {
+        destFile.parentFile?.mkdirs()
+        val buf = ByteArray(bufferSize.coerceAtLeast(4096))
+        var totalBytes = 0L
+        FileOutputStream(destFile).use { fos ->
+            while (true) {
+                val read = inputStream.read(buf)
+                if (read <= 0) break
+                fos.write(buf, 0, read)
+                totalBytes += read
+            }
+            fos.flush()
+        }
+        if (totalBytes <= 0L) {
+            destFile.delete()
+            throw IOException("Selected image file is empty.")
+        }
+        return totalBytes
+    }
+
+    const val STREAM_BUFFER_BYTES = 32 * 1024
 }
 
 data class ImportedImageAsset(
@@ -89,55 +123,150 @@ class ImageAssetStore(
     }
 
     /**
-     * Imports an external Gallery/Camera [Uri] with two-pass `inJustDecodeBounds` + `inSampleSize`
-     * downsampling (`<= 1600px`), honoring EXIF orientation, and encodes as quality-90 WebP.
+     * Imports an external Gallery/Camera [Uri] by opening it **strictly ONCE**, streaming into a
+     * local temp file under `cacheDir`, reading EXIF + bounds + downsampled decode strictly from
+     * that local file (with API 28+ [ImageDecoder] fallback for HEIC/HEIF), and always deleting
+     * the temporary file in `finally`.
      */
     suspend fun importFromUri(
         context: Context,
         uri: Uri,
         maxDimPx: Int = ImageDownsampler.DEFAULT_MAX_DIMENSION_PX,
     ): ImportedImageAsset = withContext(Dispatchers.IO) {
-        val resolver = context.applicationContext.contentResolver
+        val appContext = context.applicationContext
+        val cacheImportDir = File(appContext.cacheDir, "image_import").apply { mkdirs() }
+        val tempFile = File(cacheImportDir, "import_${UUID.randomUUID()}.tmp")
 
-        // Pass 1: inspect dimensions only (zero pixel allocation)
-        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { ins ->
-            BitmapFactory.decodeStream(ins, null, boundsOpts)
-        } ?: throw IOException("Unable to read image stream")
+        try {
+            streamUriOnceToFile(appContext, uri, tempFile)
+            importFromLocalFile(tempFile, maxDimPx)
+        } finally {
+            runCatching { tempFile.delete() }
+        }
+    }
 
-        val srcW = boundsOpts.outWidth
-        val srcH = boundsOpts.outHeight
-        if (srcW <= 0 || srcH <= 0) {
-            throw IOException("Unsupported or corrupt image")
+    /**
+     * Single-pass import from an already-opened non-resettable [InputStream] into a temp file.
+     */
+    suspend fun importFromInputStream(
+        inputStream: InputStream,
+        tempDir: File,
+        maxDimPx: Int = ImageDownsampler.DEFAULT_MAX_DIMENSION_PX,
+    ): ImportedImageAsset = withContext(Dispatchers.IO) {
+        tempDir.mkdirs()
+        val tempFile = File(tempDir, "import_${UUID.randomUUID()}.tmp")
+        try {
+            inputStream.use { ins ->
+                ImageDownsampler.copyStreamSinglePass(ins, tempFile)
+            }
+            importFromLocalFile(tempFile, maxDimPx)
+        } finally {
+            runCatching { tempFile.delete() }
+        }
+    }
+
+    private fun streamUriOnceToFile(context: Context, uri: Uri, destFile: File) {
+        // Fast path for direct file:// URIs (e.g., internal camera capture file)
+        if (uri.scheme == "file" && !uri.path.isNullOrEmpty()) {
+            val src = File(uri.path!!)
+            if (!src.exists() || src.length() <= 0L) {
+                throw IOException("Captured photo file not found.")
+            }
+            FileInputStream(src).use { ins ->
+                ImageDownsampler.copyStreamSinglePass(ins, destFile)
+            }
+            return
         }
 
-        // Read EXIF orientation if present (built-in API 26+ android.media.ExifInterface)
-        val exifOrientation = runCatching {
-            resolver.openInputStream(uri)?.use { ins ->
-                ExifInterface(ins).getAttributeInt(
+        val resolver = context.contentResolver
+        var firstError: Throwable? = null
+
+        // Attempt 1: standard ContentResolver.openInputStream (opened strictly ONCE)
+        val openedStream = runCatching { resolver.openInputStream(uri) }
+            .onFailure { firstError = it }
+            .getOrNull()
+        if (openedStream != null) {
+            openedStream.use { ins ->
+                ImageDownsampler.copyStreamSinglePass(ins, destFile)
+            }
+            return
+        }
+
+        // Attempt 2: fallback to ContentResolver.openFileDescriptor(uri, "r") for SAF/Gallery providers
+        val pfd = runCatching { resolver.openFileDescriptor(uri, "r") }
+            .onFailure { if (firstError == null) firstError = it }
+            .getOrNull()
+        if (pfd != null) {
+            pfd.use { descriptor ->
+                FileInputStream(descriptor.fileDescriptor).use { ins ->
+                    ImageDownsampler.copyStreamSinglePass(ins, destFile)
+                }
+            }
+            return
+        }
+
+        val detail = firstError?.localizedMessage?.takeIf { it.isNotBlank() }
+        throw IOException(
+            if (detail != null) "Unable to read selected image ($detail)."
+            else "Unable to read selected image. Please try another file or save it locally first.",
+        )
+    }
+
+    private fun importFromLocalFile(
+        localFile: File,
+        maxDimPx: Int,
+    ): ImportedImageAsset {
+        // Pass 1: inspect dimensions on local file (zero pixel allocation)
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(localFile.absolutePath, boundsOpts)
+        val srcW = boundsOpts.outWidth
+        val srcH = boundsOpts.outHeight
+
+        val decodedBitmap: Bitmap = if (srcW > 0 && srcH > 0) {
+            // Read EXIF orientation safely from local file
+            val exifOrientation = runCatching {
+                ExifInterface(localFile.absolutePath).getAttributeInt(
                     ExifInterface.TAG_ORIENTATION,
                     ExifInterface.ORIENTATION_NORMAL,
                 )
-            } ?: ExifInterface.ORIENTATION_NORMAL
-        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
 
-        // Pass 2: decode safely with power-of-2 inSampleSize
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = ImageDownsampler.calculateInSampleSize(srcW, srcH, maxDimPx)
-            inPreferredConfig = Bitmap.Config.ARGB_8888
+            // Pass 2: decode downsampled on local file
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = ImageDownsampler.calculateInSampleSize(srcW, srcH, maxDimPx)
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val sampled = BitmapFactory.decodeFile(localFile.absolutePath, decodeOpts)
+                ?: decodeWithImageDecoderFallback(localFile, maxDimPx)
+                ?: throw IOException("Unsupported or corrupt image format.")
+
+            val oriented = applyExifOrientation(sampled, exifOrientation)
+            if (oriented !== sampled && !sampled.isRecycled) sampled.recycle()
+            oriented
+        } else {
+            // BitmapFactory could not parse header (e.g., HEIC/HEIF or exotic container): use API 28+ ImageDecoder
+            decodeWithImageDecoderFallback(localFile, maxDimPx)
+                ?: throw IOException("Unsupported or corrupt image format.")
         }
-        val sampled = resolver.openInputStream(uri)?.use { ins ->
-            BitmapFactory.decodeStream(ins, null, decodeOpts)
-        } ?: throw IOException("Failed to decode image")
-
-        val oriented = applyExifOrientation(sampled, exifOrientation)
-        if (oriented !== sampled) sampled.recycle()
 
         try {
-            saveBitmapInternal(oriented, maxDimPx)
+            return saveBitmapInternal(decodedBitmap, maxDimPx)
         } finally {
-            if (!oriented.isRecycled) oriented.recycle()
+            if (!decodedBitmap.isRecycled) decodedBitmap.recycle()
         }
+    }
+
+    private fun decodeWithImageDecoderFallback(localFile: File, maxDimPx: Int): Bitmap? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        return runCatching {
+            val source = ImageDecoder.createSource(localFile)
+            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                val size = info.size
+                val (tw, th) = ImageDownsampler.computeTargetSize(size.width, size.height, maxDimPx)
+                decoder.setTargetSize(tw, th)
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            }
+        }.getOrNull()
     }
 
     /**

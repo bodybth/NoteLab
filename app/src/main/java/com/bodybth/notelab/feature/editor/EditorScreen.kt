@@ -150,9 +150,10 @@ fun WorkspaceScreen(
         }
     }
 
-    // Create independent ViewModels per pane key (even when splitting the exact same document!)
+    // Create independent ViewModels per slot+doc key so swapping left/right works cleanly
+    // for BOTH different documents AND two independent views of the exact same document!
     val primaryViewModel: EditorViewModel = viewModel(
-        key = "editor_primary_$primaryDocId",
+        key = "editor_${workspaceState.primarySlotId}_$primaryDocId",
         factory = EditorViewModel.Factory(
             documentId = primaryDocId,
             noteRepository = container.noteRepository,
@@ -170,7 +171,7 @@ fun WorkspaceScreen(
 
     val secondaryViewModel: EditorViewModel? = if (secondaryDocId != null) {
         viewModel(
-            key = "editor_secondary_$secondaryDocId",
+            key = "editor_${workspaceState.secondarySlotId}_$secondaryDocId",
             factory = EditorViewModel.Factory(
                 documentId = secondaryDocId,
                 noteRepository = container.noteRepository,
@@ -605,7 +606,7 @@ fun WorkspaceScreen(
             val density = LocalDensity.current
             val containerWidthPx = with(density) { maxWidth.toPx() }
             val containerHeightPx = with(density) { maxHeight.toPx() }
-            val dividerWidthDp = 26.dp
+            val dividerWidthDp = 32.dp
             val dividerWidthPx = with(density) { dividerWidthDp.toPx() }
 
             val statusTopPx = if (toolbarEdge == DockEdge.TOP || showTabBar) {
@@ -643,7 +644,7 @@ fun WorkspaceScreen(
 
             // Primary + optional Split Secondary panes
             if (secondaryViewModel == null || secondaryUiState == null) {
-                key("pane_primary_$primaryDocId") {
+                key("pane_primary_${workspaceState.primarySlotId}_$primaryDocId") {
                     EditorPaneHost(
                         pane = WorkspacePane.PRIMARY,
                         documentId = primaryDocId,
@@ -656,7 +657,10 @@ fun WorkspaceScreen(
                         clipboardHasContent = clipboardHasContent,
                         hasSystemClipboardText = !systemClipboardText.isNullOrBlank(),
                         cropSession = activeCropSession?.takeIf { it.pane == WorkspacePane.PRIMARY },
-                        onCanvasRefChanged = { primaryCanvasRef = it },
+                        onCanvasRefAttached = { primaryCanvasRef = it },
+                        onCanvasRefDetached = { detached ->
+                            if (primaryCanvasRef === detached) primaryCanvasRef = null
+                        },
                         onPaneFocused = {},
                         onRelinkPdf = { relinkPdfLauncher.launch(arrayOf("application/pdf")) },
                         onOpenTextEditor = { pageId, textEl ->
@@ -682,7 +686,7 @@ fun WorkspaceScreen(
                 val latestTotalW by rememberUpdatedState(containerWidthPx.coerceAtLeast(1f))
 
                 Row(modifier = Modifier.fillMaxSize()) {
-                    key("pane_primary_$primaryDocId") {
+                    key("pane_left_${workspaceState.primarySlotId}_${primaryDocId}_${workspaceState.swapGeneration}") {
                         EditorPaneHost(
                             pane = WorkspacePane.PRIMARY,
                             documentId = primaryDocId,
@@ -695,7 +699,10 @@ fun WorkspaceScreen(
                             clipboardHasContent = clipboardHasContent,
                             hasSystemClipboardText = !systemClipboardText.isNullOrBlank(),
                             cropSession = activeCropSession?.takeIf { it.pane == WorkspacePane.PRIMARY },
-                            onCanvasRefChanged = { primaryCanvasRef = it },
+                            onCanvasRefAttached = { primaryCanvasRef = it },
+                            onCanvasRefDetached = { detached ->
+                                if (primaryCanvasRef === detached) primaryCanvasRef = null
+                            },
                             onPaneFocused = {
                                 if (latestWorkspace.activePane != WorkspacePane.PRIMARY) {
                                     onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.PRIMARY))
@@ -739,6 +746,8 @@ fun WorkspaceScreen(
                             onUpdateWorkspace(TabWorkspaceController.updateSplitRatio(latestWorkspace, 0.5f))
                         },
                         onSwapPanes = {
+                            primaryViewModel.flushAllSnapshotsNow()
+                            secondaryViewModel.flushAllSnapshotsNow()
                             onUpdateWorkspace(TabWorkspaceController.swapPanes(latestWorkspace))
                         },
                         onPickSecondaryDoc = {
@@ -754,7 +763,7 @@ fun WorkspaceScreen(
                             .zIndex(8f),
                     )
 
-                    key("pane_secondary_$secondaryDocId") {
+                    key("pane_right_${workspaceState.secondarySlotId}_${secondaryDocId}_${workspaceState.swapGeneration}") {
                         EditorPaneHost(
                             pane = WorkspacePane.SECONDARY,
                             documentId = secondaryDocId!!,
@@ -767,7 +776,10 @@ fun WorkspaceScreen(
                             clipboardHasContent = clipboardHasContent,
                             hasSystemClipboardText = !systemClipboardText.isNullOrBlank(),
                             cropSession = activeCropSession?.takeIf { it.pane == WorkspacePane.SECONDARY },
-                            onCanvasRefChanged = { secondaryCanvasRef = it },
+                            onCanvasRefAttached = { secondaryCanvasRef = it },
+                            onCanvasRefDetached = { detached ->
+                                if (secondaryCanvasRef === detached) secondaryCanvasRef = null
+                            },
                             onPaneFocused = {
                                 if (latestWorkspace.activePane != WorkspacePane.SECONDARY) {
                                     onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.SECONDARY))
@@ -889,7 +901,27 @@ fun WorkspaceScreen(
                     onLassoPaste = { activeCanvasRef?.lassoPaste() },
                     onPasteSystemText = { pasteSystemTextForPane(activePane) },
                     onAddStickyNote = insertStickyNoteOnActivePane,
-                    onClearPage = { activeCanvasRef?.clearCurrentPage() },
+                    onClearPage = {
+                        val res = activeCanvasRef?.clearCurrentPage()
+                        if (res != null && res.removedIds.isNotEmpty()) {
+                            // If both Split Screen panes show the same document, sync clear immediately
+                            if (secondaryViewModel != null && primaryDocId == secondaryDocId) {
+                                val otherCanvas = if (activePane == WorkspacePane.PRIMARY) {
+                                    secondaryCanvasRef
+                                } else {
+                                    primaryCanvasRef
+                                }
+                                otherCanvas?.applyExternalPageClear(res.pageId, res.removedIds)
+                            }
+                            if (res.skippedLockedCount > 0) {
+                                activeViewModel.setStatusMessage(
+                                    "Cleared ${res.removedIds.size} items (${res.skippedLockedCount} on locked/hidden layers kept)",
+                                )
+                            } else {
+                                activeViewModel.setStatusMessage("Cleared page (${res.removedIds.size} items)")
+                            }
+                        }
+                    },
                     onDismiss = activeViewModel::dismissPopovers,
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -1026,10 +1058,13 @@ fun WorkspaceScreen(
                 onUpdateSettings = activeViewModel::updateSettings,
                 localBackupManager = container.localBackupManager,
                 onRunStressTest = {
-                    val total = activeCanvasRef?.generateStressTestStrokes(5_000) ?: 0
-                    activeViewModel.flushAllSnapshotsNow()
-                    activeViewModel.dismissPopovers()
-                    activeViewModel.setStatusMessage("Stress test added 5,000 strokes (total: $total)")
+                    val targetVm = activeViewModel
+                    val targetCanvas = activeCanvasRef
+                    targetVm.dismissPopovers()
+                    targetVm.setStatusMessage("Generating 5,000 strokes…")
+                    targetCanvas?.generateStressTestStrokesAsync(5_000) { total ->
+                        targetVm.setStatusMessage("Stress test added 5,000 strokes (total: $total)")
+                    }
                 },
                 onClearTileCache = {
                     primaryCanvasRef?.clearTileCache()
@@ -1132,9 +1167,14 @@ fun WorkspaceScreen(
 
     // Collapsible Sticky Note Editor Card
     activeStickySession?.let { session ->
+        val vm = viewModelFor(session.pane)
         val canvas = canvasRefFor(session.pane)
         StickyNoteEditorDialog(
             note = session.note,
+            recentColors = vm.uiState.value.settings.recentColors,
+            favoriteColors = vm.uiState.value.settings.favoriteColors,
+            onToggleFavoriteColor = vm::toggleFavoriteColor,
+            onRecordRecentColor = vm::recordRecentColor,
             onSave = { updated ->
                 canvas?.updateStickyNoteElement(session.pageId, updated)
                 activeStickySession = null
@@ -1328,7 +1368,8 @@ private fun EditorPaneHost(
     clipboardHasContent: Boolean,
     hasSystemClipboardText: Boolean,
     cropSession: CropSession?,
-    onCanvasRefChanged: (NoteCanvasView?) -> Unit,
+    onCanvasRefAttached: (NoteCanvasView) -> Unit,
+    onCanvasRefDetached: (NoteCanvasView) -> Unit,
     onPaneFocused: () -> Unit,
     onRelinkPdf: () -> Unit,
     onOpenTextEditor: (String, TextElement) -> Unit,
@@ -1351,9 +1392,12 @@ private fun EditorPaneHost(
     DisposableEffect(pane, documentId) {
         onDispose {
             viewModel.flushAllSnapshotsNow()
-            canvasViewRef?.releaseResources()
+            val disposing = canvasViewRef
             canvasViewRef = null
-            onCanvasRefChanged(null)
+            if (disposing != null) {
+                disposing.releaseResources()
+                onCanvasRefDetached(disposing)
+            }
         }
     }
 
@@ -1533,7 +1577,7 @@ private fun EditorPaneHost(
                         },
                     )
                     canvasViewRef = this
-                    onCanvasRefChanged(this)
+                    onCanvasRefAttached(this)
                 }
             },
         )
@@ -1754,7 +1798,8 @@ private fun EditorPaneHost(
 }
 
 /**
- * Draggable Split Screen center divider with double-tap 50/50 reset and compact Swap / Pick / Close controls.
+ * Draggable Split Screen center divider with dedicated non-competing Swap / Pick / Close buttons
+ * on top and a smooth drag-to-resize + double-tap 50/50 reset grab strip below.
  */
 @Composable
 private fun SplitScreenDivider(
@@ -1767,52 +1812,60 @@ private fun SplitScreenDivider(
 ) {
     val latestOnDrag by rememberUpdatedState(onDragDeltaPx)
     val latestOnReset by rememberUpdatedState(onResetRatio)
+    val latestOnSwap by rememberUpdatedState(onSwapPanes)
+    val latestOnPick by rememberUpdatedState(onPickSecondaryDoc)
+    val latestOnClose by rememberUpdatedState(onCloseSplit)
 
-    Box(
+    Column(
         modifier = modifier
-            .background(MaterialTheme.colorScheme.surfaceVariant)
-            .pointerInput(Unit) {
-                detectTapGestures(onDoubleTap = { latestOnReset() })
-            }
-            .pointerInput(Unit) {
-                detectHorizontalDragGestures { change, dragAmount ->
-                    change.consume()
-                    latestOnDrag(dragAmount)
-                }
-            },
-        contentAlignment = Alignment.Center,
+            .background(MaterialTheme.colorScheme.surfaceVariant),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        // Slim vertical grab handle pill in the center
-        Box(
-            modifier = Modifier
-                .width(4.dp)
-                .height(44.dp)
-                .clip(RoundedCornerShape(2.dp))
-                .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)),
-        )
-
-        // Compact Swap / Pick / Close buttons neatly stacked near the top of the divider
+        // Dedicated Swap / Pick / Close buttons with ZERO competing drag/tap pointerInput on parent
         Column(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(top = 10.dp, bottom = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             DividerMiniButton(
                 icon = Icons.Filled.SwapHoriz,
                 contentDescription = "Swap Left/Right",
-                onClick = onSwapPanes,
+                onClick = { latestOnSwap() },
             )
             DividerMiniButton(
                 icon = Icons.Filled.FolderOpen,
                 contentDescription = "Pick Note for Right Pane",
-                onClick = onPickSecondaryDoc,
+                onClick = { latestOnPick() },
             )
             DividerMiniButton(
                 icon = Icons.Filled.Close,
                 contentDescription = "Close Split Screen",
-                onClick = onCloseSplit,
+                onClick = { latestOnClose() },
+            )
+        }
+
+        // Draggable resize + double-tap 50/50 reset strip below the action buttons
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .pointerInput(Unit) {
+                    detectTapGestures(onDoubleTap = { latestOnReset() })
+                }
+                .pointerInput(Unit) {
+                    detectHorizontalDragGestures { change, dragAmount ->
+                        change.consume()
+                        latestOnDrag(dragAmount)
+                    }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(4.dp)
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)),
             )
         }
     }
@@ -1826,18 +1879,19 @@ private fun DividerMiniButton(
 ) {
     Surface(
         modifier = Modifier
-            .size(22.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .size(28.dp)
+            .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick),
         color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 2.dp,
+        tonalElevation = 3.dp,
+        shadowElevation = 2.dp,
     ) {
         Box(contentAlignment = Alignment.Center) {
             Icon(
                 imageVector = icon,
                 contentDescription = contentDescription,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(14.dp),
+                modifier = Modifier.size(17.dp),
             )
         }
     }

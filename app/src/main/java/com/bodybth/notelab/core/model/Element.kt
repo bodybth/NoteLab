@@ -1033,7 +1033,9 @@ data class ImageElement(
 
 /**
  * Collapsible study sticky note (`typeTag = 5`).
- * Renders as a neat compact pin/badge when [isCollapsed] is `true`, or a pastel note card when expanded.
+ * Renders as a neat compact pin/badge with an expand (`+`) affordance at `(x, y)` when [isCollapsed]
+ * is `true`, or an expanded pastel note card anchored at the exact same `(x, y)` with direct on-canvas
+ * Collapse (`−`) and Edit (`✎`) buttons.
  */
 data class StickyNoteElement(
     override val id: String,
@@ -1045,6 +1047,7 @@ data class StickyNoteElement(
     val title: String = "Note",
     val body: String = "",
     val noteColorArgb: Int = COLOR_YELLOW,
+    val textColorArgb: Int = DEFAULT_TEXT_COLOR,
     val isCollapsed: Boolean = true,
     override val opacity: Float = 1f,
     override val boundingBox: WorldBounds = computeStickyBounds(x, y, widthWorld, heightWorld, isCollapsed),
@@ -1057,14 +1060,54 @@ data class StickyNoteElement(
         title: String = this.title,
         body: String = this.body,
         noteColorArgb: Int = this.noteColorArgb,
+        textColorArgb: Int = this.textColorArgb,
         isCollapsed: Boolean = this.isCollapsed,
     ): StickyNoteElement = copy(
         title = title,
         body = body,
         noteColorArgb = noteColorArgb,
+        textColorArgb = textColorArgb,
         isCollapsed = isCollapsed,
         boundingBox = computeStickyBounds(x, y, widthWorld, heightWorld, isCollapsed),
     )
+
+    /**
+     * Toggles [isCollapsed] in place while strictly preserving the exact `(x, y)` anchor origin.
+     */
+    fun toggleCollapsed(): StickyNoteElement {
+        val next = !isCollapsed
+        return copy(
+            isCollapsed = next,
+            boundingBox = computeStickyBounds(x, y, widthWorld, heightWorld, next),
+        )
+    }
+
+    /** World bounds of the collapsed badge at `(x, y)`. */
+    fun collapsedBadgeBounds(): WorldBounds =
+        WorldBounds(x, y, x + COLLAPSED_BADGE_SIZE, y + COLLAPSED_BADGE_SIZE)
+
+    /** World bounds of the Collapse (`−`) button in the top-right header of an expanded note. */
+    fun collapseButtonBounds(): WorldBounds {
+        val w = widthWorld.coerceAtLeast(120f)
+        return WorldBounds(
+            left = x + w - HEADER_BUTTON_SIZE - 4f,
+            top = y + 2f,
+            right = x + w - 4f,
+            bottom = y + HEADER_HEIGHT - 2f,
+        )
+    }
+
+    /** World bounds of the Edit (`✎`) button beside Collapse in the top-right header. */
+    fun editButtonBounds(): WorldBounds {
+        val w = widthWorld.coerceAtLeast(120f)
+        val right = x + w - HEADER_BUTTON_SIZE - 8f
+        return WorldBounds(
+            left = right - HEADER_BUTTON_SIZE,
+            top = y + 2f,
+            right = right,
+            bottom = y + HEADER_HEIGHT - 2f,
+        )
+    }
 
     override fun cloneWithNewId(newId: String, targetLayerId: String): StickyNoteElement =
         copy(id = newId, layerId = targetLayerId)
@@ -1121,9 +1164,23 @@ data class StickyNoteElement(
     }
 
     companion object {
-        const val COLLAPSED_BADGE_SIZE = 40f
+        const val COLLAPSED_BADGE_SIZE = 42f
         const val DEFAULT_WIDTH_WORLD = 220f
         const val DEFAULT_HEIGHT_WORLD = 168f
+        const val HEADER_HEIGHT = 28f
+        const val HEADER_BUTTON_SIZE = 24f
+
+        const val DEFAULT_TEXT_COLOR: Int = 0xFF1F2328.toInt()
+        const val TEXT_COLOR_NAVY: Int = 0xFF1E3A8A.toInt()
+        const val TEXT_COLOR_BROWN: Int = 0xFF4E342E.toInt()
+        const val TEXT_COLOR_WHITE: Int = 0xFFFFFFFF.toInt()
+
+        val QUICK_TEXT_COLORS: List<Pair<String, Int>> = listOf(
+            "Charcoal" to DEFAULT_TEXT_COLOR,
+            "Dark Navy" to TEXT_COLOR_NAVY,
+            "Dark Brown" to TEXT_COLOR_BROWN,
+            "White" to TEXT_COLOR_WHITE,
+        )
 
         const val COLOR_YELLOW: Int = 0xFFFFF59D.toInt()
         const val COLOR_MINT: Int = 0xFFC8E6C9.toInt()

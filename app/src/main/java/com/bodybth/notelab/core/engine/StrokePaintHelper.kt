@@ -122,11 +122,17 @@ class StrokePaintHelper(
         reusablePath: Path,
         darkPdfMode: Boolean = false,
         layerOpacity: Float = 1f,
+        renderScale: Float = 1f,
     ) {
         when (element) {
             is StrokeElement -> {
-                StrokeSmoother.buildSmoothPath(element.points, element.pointCount, reusablePath)
-                drawStroke(canvas, reusablePath, element, darkPdfMode, layerOpacity)
+                if (renderScale < 0.6f && element.pointCount > 4) {
+                    val minWorldStep = 1.5f / renderScale.coerceAtLeast(0.05f)
+                    StrokeSmoother.buildSmoothPathLod(element.points, element.pointCount, reusablePath, minWorldStep)
+                } else {
+                    StrokeSmoother.buildSmoothPath(element.points, element.pointCount, reusablePath)
+                }
+                drawStroke(canvas, reusablePath, element, darkPdfMode, layerOpacity, renderScale)
             }
             is ShapeElement -> {
                 drawShape(canvas, element, layerOpacity)
@@ -149,6 +155,7 @@ class StrokePaintHelper(
         stroke: StrokeElement,
         darkPdfMode: Boolean = false,
         layerOpacity: Float = 1f,
+        renderScale: Float = 1f,
     ) {
         drawPathStyled(
             canvas = canvas,
@@ -159,6 +166,7 @@ class StrokePaintHelper(
             opacity = stroke.opacity * layerOpacity,
             softness = stroke.softness,
             darkPdfMode = darkPdfMode,
+            renderScale = renderScale,
         )
     }
 
@@ -372,45 +380,46 @@ class StrokePaintHelper(
         val effOpacity = (note.opacity * layerOpacity).coerceIn(0.01f, 1f)
         val alphaInt = toAlphaInt(effOpacity)
         val baseRgb = note.noteColorArgb and 0x00FFFFFF
-        val borderRgb = darkenRgb(baseRgb, 0.25f)
-        val headerRgb = darkenRgb(baseRgb, 0.12f)
+        val borderRgb = darkenRgb(baseRgb, 0.28f)
+        val headerRgb = darkenRgb(baseRgb, 0.13f)
+        val textRgb = note.textColorArgb and 0x00FFFFFF
 
         if (note.isCollapsed) {
             val s = StickyNoteElement.COLLAPSED_BADGE_SIZE
             shapeRectF.set(note.x, note.y, note.x + s, note.y + s)
             stickyFillPaint.color = baseRgb or (alphaInt shl 24)
-            canvas.drawRoundRect(shapeRectF, 7f, 7f, stickyFillPaint)
-
-            // Folded dog-ear triangle in bottom-right corner
-            val fold = s * 0.28f
-            shapePath.reset()
-            shapePath.moveTo(note.x + s - fold, note.y + s)
-            shapePath.lineTo(note.x + s, note.y + s - fold)
-            shapePath.lineTo(note.x + s - fold, note.y + s - fold)
-            shapePath.close()
-            stickyFillPaint.color = borderRgb or (alphaInt shl 24)
-            canvas.drawPath(shapePath, stickyFillPaint)
+            canvas.drawRoundRect(shapeRectF, 8f, 8f, stickyFillPaint)
 
             stickyStrokePaint.color = borderRgb or (alphaInt shl 24)
-            stickyStrokePaint.strokeWidth = 1.4f
-            canvas.drawRoundRect(shapeRectF, 7f, 7f, stickyStrokePaint)
+            stickyStrokePaint.strokeWidth = 1.5f
+            canvas.drawRoundRect(shapeRectF, 8f, 8f, stickyStrokePaint)
 
-            // Three miniature note lines inside the badge
-            val lineX0 = note.x + 8f
-            val lineX1 = note.x + s - 8f
-            val lineXShort = note.x + s - 14f
-            stickyStrokePaint.color = 0xFF334155.toInt() and 0x00FFFFFF or (toAlphaInt(effOpacity * 0.72f) shl 24)
-            stickyStrokePaint.strokeWidth = 1.8f
+            // Miniature note lines on the left side
+            val lineX0 = note.x + 7f
+            val lineX1 = note.x + s - 16f
+            stickyStrokePaint.color = textRgb or (toAlphaInt(effOpacity * 0.65f) shl 24)
+            stickyStrokePaint.strokeWidth = 1.7f
             canvas.drawLine(lineX0, note.y + 12f, lineX1, note.y + 12f, stickyStrokePaint)
             canvas.drawLine(lineX0, note.y + 19f, lineX1, note.y + 19f, stickyStrokePaint)
-            canvas.drawLine(lineX0, note.y + 26f, lineXShort, note.y + 26f, stickyStrokePaint)
+            canvas.drawLine(lineX0, note.y + 26f, lineX0 + (lineX1 - lineX0) * 0.65f, note.y + 26f, stickyStrokePaint)
+
+            // Crisp "+" expand affordance pill in bottom-right corner
+            val plusCx = note.x + s - 11f
+            val plusCy = note.y + s - 11f
+            val plusR = 8f
+            stickyFillPaint.color = headerRgb or (alphaInt shl 24)
+            canvas.drawCircle(plusCx, plusCy, plusR, stickyFillPaint)
+            stickyStrokePaint.color = textRgb or (alphaInt shl 24)
+            stickyStrokePaint.strokeWidth = 1.8f
+            canvas.drawLine(plusCx - 3.6f, plusCy, plusCx + 3.6f, plusCy, stickyStrokePaint)
+            canvas.drawLine(plusCx, plusCy - 3.6f, plusCx, plusCy + 3.6f, stickyStrokePaint)
             return
         }
 
-        // Expanded sticky note card
+        // Expanded sticky note card anchored at exact (note.x, note.y)
         val w = note.widthWorld.coerceAtLeast(120f)
         val h = note.heightWorld.coerceAtLeast(90f)
-        val headerH = 26f
+        val headerH = StickyNoteElement.HEADER_HEIGHT
 
         shapeRectF.set(note.x, note.y, note.x + w, note.y + h)
         stickyFillPaint.color = baseRgb or (alphaInt shl 24)
@@ -421,36 +430,61 @@ class StrokePaintHelper(
         stickyFillPaint.color = headerRgb or (alphaInt shl 24)
         canvas.drawRoundRect(shapeRectF, 8f, 8f, stickyFillPaint)
 
-        // Border
+        // Card border
         shapeRectF.set(note.x, note.y, note.x + w, note.y + h)
         stickyStrokePaint.color = borderRgb or (alphaInt shl 24)
         stickyStrokePaint.strokeWidth = 1.3f
         canvas.drawRoundRect(shapeRectF, 8f, 8f, stickyStrokePaint)
 
-        val textPad = 8f
-        val innerW = (w - textPad * 2f).roundToInt().coerceAtLeast(32)
+        // Direct on-canvas Collapse (−) button in top-right header
+        val collapseBounds = note.collapseButtonBounds()
+        shapeRectF.set(collapseBounds.left, collapseBounds.top, collapseBounds.right, collapseBounds.bottom)
+        stickyFillPaint.color = borderRgb or (toAlphaInt(effOpacity * 0.25f) shl 24)
+        canvas.drawRoundRect(shapeRectF, 5f, 5f, stickyFillPaint)
+        val colCx = collapseBounds.centerX
+        val colCy = collapseBounds.centerY
+        stickyStrokePaint.color = textRgb or (alphaInt shl 24)
+        stickyStrokePaint.strokeWidth = 2.0f
+        canvas.drawLine(colCx - 4.5f, colCy, colCx + 4.5f, colCy, stickyStrokePaint)
 
-        // Title in header
-        richTextPaint.color = (0xFF1E293B.toInt() and 0x00FFFFFF) or (alphaInt shl 24)
+        // Direct on-canvas Edit (✎) button beside Collapse
+        val editBounds = note.editButtonBounds()
+        shapeRectF.set(editBounds.left, editBounds.top, editBounds.right, editBounds.bottom)
+        stickyFillPaint.color = borderRgb or (toAlphaInt(effOpacity * 0.20f) shl 24)
+        canvas.drawRoundRect(shapeRectF, 5f, 5f, stickyFillPaint)
+        val edCx = editBounds.centerX
+        val edCy = editBounds.centerY
+        stickyStrokePaint.color = textRgb or (alphaInt shl 24)
+        stickyStrokePaint.strokeWidth = 1.7f
+        canvas.drawLine(edCx - 4f, edCy + 4f, edCx + 4f, edCy - 4f, stickyStrokePaint)
+        canvas.drawLine(edCx + 1.5f, edCy - 4f, edCx + 4.5f, edCy - 1f, stickyStrokePaint)
+
+        val textPad = 8f
+        val titleMaxW = (editBounds.left - (note.x + textPad) - 4f).roundToInt().coerceAtLeast(24)
+        val bodyMaxW = (w - textPad * 2f).roundToInt().coerceAtLeast(32)
+
+        // Title in header using user's chosen textColorArgb
+        richTextPaint.color = textRgb or (alphaInt shl 24)
         richTextPaint.textSize = 12.5f
         richTextPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         val titleText = note.title.ifBlank { "Note" }
         val titleLayout = StaticLayout.Builder
-            .obtain(titleText, 0, titleText.length, richTextPaint, innerW)
+            .obtain(titleText, 0, titleText.length, richTextPaint, titleMaxW)
             .setMaxLines(1)
             .setIncludePad(false)
             .build()
         canvas.save()
-        canvas.translate(note.x + textPad, note.y + 5f)
+        canvas.translate(note.x + textPad, note.y + 6f)
         titleLayout.draw(canvas)
         canvas.restore()
 
-        // Body wrapped cleanly inside card clip
+        // Body wrapped cleanly inside card clip using user's chosen textColorArgb
         if (note.body.isNotBlank()) {
+            richTextPaint.color = textRgb or (alphaInt shl 24)
             richTextPaint.textSize = 12f
             richTextPaint.typeface = Typeface.SANS_SERIF
             val bodyLayout = StaticLayout.Builder
-                .obtain(note.body, 0, note.body.length, richTextPaint, innerW)
+                .obtain(note.body, 0, note.body.length, richTextPaint, bodyMaxW)
                 .setLineSpacing(0f, 1.15f)
                 .setIncludePad(false)
                 .build()
@@ -524,6 +558,7 @@ class StrokePaintHelper(
         opacity: Float,
         softness: Float,
         darkPdfMode: Boolean = false,
+        renderScale: Float = 1f,
     ) {
         val clampedOpacity = opacity.coerceIn(0.01f, 1f)
         val clampedWidth = widthWorld.coerceAtLeast(0.5f)
@@ -539,6 +574,13 @@ class StrokePaintHelper(
             ToolType.PENCIL -> {
                 val s = softness.coerceIn(0f, 1f)
                 val matteRgb = softenToMatteRgb(baseRgb, s)
+                // Fast 1-pass matte LOD when zoomed out so 5,000-stroke rendering stays silky on Tab A7
+                if (clampedWidth * renderScale < 1.5f) {
+                    pencilBodyPaint.color = matteRgb or (toAlphaInt(clampedOpacity * 0.72f) shl 24)
+                    pencilBodyPaint.strokeWidth = clampedWidth
+                    canvas.drawPath(path, pencilBodyPaint)
+                    return
+                }
 
                 val haloWidth = clampedWidth * (1.08f + s * 1.10f)
                 val haloAlpha = clampedOpacity * (0.12f + s * 0.16f)

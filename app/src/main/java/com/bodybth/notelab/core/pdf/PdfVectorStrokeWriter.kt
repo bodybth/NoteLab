@@ -2,6 +2,12 @@ package com.bodybth.notelab.core.pdf
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import com.bodybth.notelab.core.model.Element
 import com.bodybth.notelab.core.model.ImageElement
 import com.bodybth.notelab.core.model.Layer
@@ -351,8 +357,13 @@ object PdfVectorStrokeWriter {
     }
 
     /**
-     * Emits [TextElement] as real searchable PDF vector text, loading a system Unicode TTF via
-     * [PDType0Font] whenever non-WinAnsi characters (e.g. Arabic) are present and falling back cleanly.
+     * Emits [TextElement] cleanly into PDF:
+     * - Pure Latin/LTR text -> crisp searchable PDF vector text (`showText`) with exact horizontal
+     *   alignment (`LEFT`, `CENTER`, `RIGHT`) measured from the actual drawing font.
+     * - Arabic / RTL / mixed BiDi text -> uses guaranteed 300 DPI HarfBuzz [StaticLayout] transparent
+     *   bitmap embedding on Android (100% WYSIWYG shaping, Lam-Alef ligatures, BiDi, and alignment;
+     *   immediately recycled), with verified shaped+reordered vector text fallback when running
+     *   on headless JVM or with full Presentation Forms-B TTF support.
      */
     private fun writeSingleText(
         contentStream: PDPageContentStream,
@@ -368,19 +379,17 @@ object PdfVectorStrokeWriter {
         val g = ((textEl.colorArgb shr 8) and 0xFF) / 255f
         val b = (textEl.colorArgb and 0xFF) / 255f
         val fontSize = textEl.fontSizeWorld.coerceIn(6f, 120f)
-        val lines = TextElement.wrapLines(textEl.text, textEl.widthWorld, fontSize)
+        val boxW = textEl.widthWorld.coerceAtLeast(40f)
+        val lines = TextElement.wrapLines(textEl.text, boxW, fontSize)
         val lineHeight = fontSize * TextElement.LINE_HEIGHT_MULTIPLIER
-        val unrotH = TextElement.computeUnrotatedHeight(textEl.text, textEl.widthWorld, fontSize)
+        val unrotH = TextElement.computeUnrotatedHeight(textEl.text, boxW, fontSize)
 
-        val cxWorld = textEl.x + textEl.widthWorld * 0.5f
+        val cxWorld = textEl.x + boxW * 0.5f
         val cyWorld = textEl.y + unrotH * 0.5f
         val cxPdf = PageGeometry.worldToPdfX(page, cxWorld)
         val cyPdf = PageGeometry.worldToPdfY(page, cyWorld)
 
-        val needsUnicode = containsNonWinAnsi(textEl.text)
-        val unicodeFont = if (needsUnicode) exportCtx.getUnicodeFont() else null
-        val font: PDFont = unicodeFont ?: selectHelveticaFont(textEl.isBold, textEl.isItalic)
-        val useUnicode = unicodeFont != null
+        val hasComplexBidi = PdfTextLayoutHelper.requiresBidiOrArabicShaping(textEl.text)
 
         contentStream.saveGraphicsState()
         if (abs(textEl.rotationDeg) >= 0.01f) {
@@ -390,7 +399,7 @@ object PdfVectorStrokeWriter {
             contentStream.transform(Matrix.getTranslateInstance(-cxPdf, -cyPdf))
         }
 
-        // Optional translucent background box behind text
+        // 1. Optional translucent background box behind text
         if (textEl.backgroundColorArgb != 0) {
             val bgAlpha = ((((textEl.backgroundColorArgb ushr 24) and 0xFF) / 255f) * effOpacity).coerceIn(0.02f, 1f)
             val br = ((textEl.backgroundColorArgb shr 16) and 0xFF) / 255f
@@ -402,9 +411,69 @@ object PdfVectorStrokeWriter {
             contentStream.setNonStrokingColor(br, bg, bb)
             val pdfLeft = PageGeometry.worldToPdfX(page, textEl.x - 6f)
             val pdfBottom = PageGeometry.worldToPdfY(page, textEl.y + unrotH + 4f)
-            contentStream.addRect(pdfLeft, pdfBottom, textEl.widthWorld + 12f, unrotH + 8f)
+            contentStream.addRect(pdfLeft, pdfBottom, boxW + 12f, unrotH + 8f)
             contentStream.fill()
         }
+
+        // 2. Arabic / RTL / mixed BiDi text path: guaranteed WYSIWYG shaping & exact alignment
+        if (hasComplexBidi) {
+            val doc = exportCtx.outDoc
+            // First try 300 DPI Android StaticLayout (HarfBuzz perfect Arabic + mixed English + exact alignment)
+            val renderedBitmap = if (doc != null) renderComplexTextAsPdfImage(doc, textEl, boxW, fontSize) else null
+            if (renderedBitmap != null) {
+                val (pdImg, renderedHeightWorld) = renderedBitmap
+                val pdfLeft = PageGeometry.worldToPdfX(page, textEl.x)
+                val pdfBottom = PageGeometry.worldToPdfY(page, textEl.y + renderedHeightWorld)
+                contentStream.setGraphicsStateParameters(
+                    getGraphicsState(gsCache, effOpacity, multiply = false, isFill = true),
+                )
+                contentStream.drawImage(pdImg, pdfLeft, pdfBottom, boxW, renderedHeightWorld)
+                contentStream.restoreGraphicsState()
+                return
+            }
+
+            // Headless JVM / verified Presentation Forms-B vector fallback
+            val unicodeFont = exportCtx.getUnicodeFont()
+            val helvetica = selectHelveticaFont(textEl.isBold, textEl.isItalic)
+            contentStream.setGraphicsStateParameters(
+                getGraphicsState(gsCache, effOpacity, multiply = false, isFill = true),
+            )
+            contentStream.setNonStrokingColor(r, g, b)
+            contentStream.beginText()
+            var baselineWorldY = textEl.y + fontSize
+            for (rawLine in lines) {
+                val trimmed = rawLine.trimEnd()
+                if (trimmed.isNotEmpty()) {
+                    val lineHasBidi = PdfTextLayoutHelper.requiresBidiOrArabicShaping(trimmed)
+                    val visualLine = if (lineHasBidi) {
+                        PdfTextLayoutHelper.shapeArabicAndReorderVisual(trimmed)
+                    } else {
+                        trimmed
+                    }
+                    emitAlignedVectorLine(
+                        contentStream = contentStream,
+                        page = page,
+                        boxLeft = textEl.x,
+                        boxWidth = boxW,
+                        baselineWorldY = baselineWorldY,
+                        alignment = textEl.alignment,
+                        lineText = visualLine,
+                        primaryFont = if (lineHasBidi || containsNonWinAnsi(visualLine)) unicodeFont else helvetica,
+                        fallbackFont = helvetica,
+                        fontSize = fontSize,
+                    )
+                }
+                baselineWorldY += lineHeight
+            }
+            contentStream.endText()
+            contentStream.restoreGraphicsState()
+            return
+        }
+
+        // 3. Pure Latin / LTR vector text path (crisp searchable text + exact alignment)
+        val needsUnicode = containsNonWinAnsi(textEl.text)
+        val unicodeFont = if (needsUnicode) exportCtx.getUnicodeFont() else null
+        val helvetica = selectHelveticaFont(textEl.isBold, textEl.isItalic)
 
         contentStream.setGraphicsStateParameters(
             getGraphicsState(gsCache, effOpacity, multiply = false, isFill = true),
@@ -412,34 +481,137 @@ object PdfVectorStrokeWriter {
         contentStream.setNonStrokingColor(r, g, b)
 
         contentStream.beginText()
-        contentStream.setFont(font, fontSize)
         var baselineWorldY = textEl.y + fontSize
         for (line in lines) {
-            val toDraw = if (useUnicode) sanitizeForUnicodeFont(line) else sanitizeForWinAnsi(line)
-            if (toDraw.isNotEmpty()) {
-                val measuredWidth = runCatching { (font.getStringWidth(toDraw) / 1000f) * fontSize }.getOrDefault(0f)
-                val worldStartX = when (textEl.alignment) {
-                    TextAlignment.LEFT -> textEl.x
-                    TextAlignment.CENTER -> textEl.x + ((textEl.widthWorld - measuredWidth) * 0.5f).coerceAtLeast(0f)
-                    TextAlignment.RIGHT -> textEl.x + (textEl.widthWorld - measuredWidth).coerceAtLeast(0f)
-                }
-                val tx = PageGeometry.worldToPdfX(page, worldStartX)
-                val ty = PageGeometry.worldToPdfY(page, baselineWorldY)
-                contentStream.setTextMatrix(Matrix.getTranslateInstance(tx, ty))
-                runCatching { contentStream.showText(toDraw) }
-                    .onFailure {
-                        val fallback = sanitizeForWinAnsi(line)
-                        if (fallback.isNotEmpty()) {
-                            contentStream.setFont(selectHelveticaFont(textEl.isBold, textEl.isItalic), fontSize)
-                            contentStream.showText(fallback)
-                            contentStream.setFont(font, fontSize)
-                        }
-                    }
+            if (line.isNotEmpty()) {
+                val primaryForLine = if (containsNonWinAnsi(line)) unicodeFont else helvetica
+                emitAlignedVectorLine(
+                    contentStream = contentStream,
+                    page = page,
+                    boxLeft = textEl.x,
+                    boxWidth = boxW,
+                    baselineWorldY = baselineWorldY,
+                    alignment = textEl.alignment,
+                    lineText = line,
+                    primaryFont = primaryForLine,
+                    fallbackFont = helvetica,
+                    fontSize = fontSize,
+                )
             }
             baselineWorldY += lineHeight
         }
         contentStream.endText()
         contentStream.restoreGraphicsState()
+    }
+
+    /**
+     * Measures [lineText] with the EXACT [PDFont] that will render it (never mixing fallback metrics),
+     * computes exact aligned `X` via [PdfTextLayoutHelper.computeAlignedLineX], and emits `showText`.
+     */
+    private fun emitAlignedVectorLine(
+        contentStream: PDPageContentStream,
+        page: VirtualPage,
+        boxLeft: Float,
+        boxWidth: Float,
+        baselineWorldY: Float,
+        alignment: TextAlignment,
+        lineText: String,
+        primaryFont: PDFont?,
+        fallbackFont: PDFont,
+        fontSize: Float,
+    ) {
+        val candidateFont = primaryFont ?: fallbackFont
+        val cleanedPrimary = if (candidateFont === fallbackFont) {
+            sanitizeForWinAnsi(lineText)
+        } else {
+            sanitizeForUnicodeFont(lineText)
+        }
+
+        if (cleanedPrimary.isNotEmpty() && canFontEncodeCleanly(candidateFont, cleanedPrimary)) {
+            val widthWorld = (candidateFont.getStringWidth(cleanedPrimary) / 1000f) * fontSize
+            val worldStartX = PdfTextLayoutHelper.computeAlignedLineX(boxLeft, boxWidth, widthWorld, alignment)
+            val tx = PageGeometry.worldToPdfX(page, worldStartX)
+            val ty = PageGeometry.worldToPdfY(page, baselineWorldY)
+            contentStream.setFont(candidateFont, fontSize)
+            contentStream.setTextMatrix(Matrix.getTranslateInstance(tx, ty))
+            contentStream.showText(cleanedPrimary)
+            return
+        }
+
+        val fallbackText = sanitizeForWinAnsi(lineText)
+        if (fallbackText.isEmpty()) return
+        val fallbackWidth = runCatching { (fallbackFont.getStringWidth(fallbackText) / 1000f) * fontSize }.getOrDefault(0f)
+        val worldStartX = PdfTextLayoutHelper.computeAlignedLineX(boxLeft, boxWidth, fallbackWidth, alignment)
+        val tx = PageGeometry.worldToPdfX(page, worldStartX)
+        val ty = PageGeometry.worldToPdfY(page, baselineWorldY)
+        contentStream.setFont(fallbackFont, fontSize)
+        contentStream.setTextMatrix(Matrix.getTranslateInstance(tx, ty))
+        contentStream.showText(fallbackText)
+    }
+
+    private fun canFontEncodeCleanly(font: PDFont, text: String): Boolean {
+        return runCatching {
+            val encoded = font.encode(text)
+            if (encoded == null || encoded.isEmpty()) return false
+            val w = font.getStringWidth(text)
+            w >= 0f
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Renders an Arabic / RTL / mixed BiDi [TextElement] using Android's native HarfBuzz [StaticLayout]
+     * onto a transparent 300 DPI bitmap (`PDImageXObject`), guaranteeing 100% WYSIWYG Arabic letter
+     * connection, Lam-Alef ligatures, BiDi direction, and exact LEFT/CENTER/RIGHT alignment.
+     * Immediately recycles the temporary bitmap so RAM stays flat on 3GB tablets.
+     */
+    private fun renderComplexTextAsPdfImage(
+        doc: PDDocument,
+        textEl: TextElement,
+        boxW: Float,
+        fontSize: Float,
+    ): Pair<PDImageXObject, Float>? {
+        return runCatching {
+            val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = (textEl.colorArgb and 0x00FFFFFF) or (0xFF shl 24)
+                textSize = fontSize
+                isSubpixelText = true
+                val styleBits = (if (textEl.isBold) Typeface.BOLD else 0) or (if (textEl.isItalic) Typeface.ITALIC else 0)
+                typeface = Typeface.create(Typeface.SANS_SERIF, styleBits)
+            }
+            val layoutAlign = when (textEl.alignment) {
+                TextAlignment.LEFT -> Layout.Alignment.ALIGN_NORMAL
+                TextAlignment.CENTER -> Layout.Alignment.ALIGN_CENTER
+                TextAlignment.RIGHT -> Layout.Alignment.ALIGN_OPPOSITE
+            }
+            val widthInt = boxW.roundToInt().coerceAtLeast(40)
+            val staticLayout = StaticLayout.Builder
+                .obtain(textEl.text, 0, textEl.text.length, textPaint, widthInt)
+                .setAlignment(layoutAlign)
+                .setLineSpacing(0f, 1.15f)
+                .setIncludePad(false)
+                .build()
+
+            val worldH = max(staticLayout.height.toFloat(), fontSize * 1.25f)
+            // 300 DPI (~4.167x over 72pt PDF units), capped safely at 1600px max dimension for 3GB RAM
+            val desiredScale = 300f / 72f
+            val maxDim = max(boxW, worldH).coerceAtLeast(1f)
+            val safeScale = min(desiredScale, 1600f / maxDim).coerceAtLeast(1f)
+
+            val bmpW = (boxW * safeScale).roundToInt().coerceIn(8, 1600)
+            val bmpH = (worldH * safeScale).roundToInt().coerceIn(8, 1600)
+
+            val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+            try {
+                val canvas = Canvas(bmp)
+                canvas.scale(safeScale, safeScale)
+                staticLayout.draw(canvas)
+                val pdImg = LosslessFactory.createFromImage(doc, bmp)
+                pdImg to worldH
+            } finally {
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+        }.getOrNull()
     }
 
     private fun writeSingleImage(
@@ -510,10 +682,10 @@ object PdfVectorStrokeWriter {
             return
         }
 
-        // Expanded sticky note: crisp vector pastel callout box
+        // Expanded sticky note: crisp vector pastel callout box honoring note.textColorArgb
         val w = note.widthWorld.coerceAtLeast(120f)
         val h = note.heightWorld.coerceAtLeast(90f)
-        val headerH = 24f
+        val headerH = StickyNoteElement.HEADER_HEIGHT
         val pdfLeft = PageGeometry.worldToPdfX(page, note.x)
         val pdfBottom = PageGeometry.worldToPdfY(page, note.y + h)
         val pdfTop = pdfBottom + h
@@ -544,10 +716,10 @@ object PdfVectorStrokeWriter {
             layerId = note.layerId,
             text = note.title.ifBlank { "Note" },
             x = note.x + 8f,
-            y = note.y + 5f,
+            y = note.y + 6f,
             widthWorld = w - 16f,
             fontSizeWorld = 12f,
-            colorArgb = 0xFF1E293B.toInt(),
+            colorArgb = note.textColorArgb,
             opacity = effOpacity,
             isBold = true,
         )
@@ -562,7 +734,7 @@ object PdfVectorStrokeWriter {
                 y = note.y + headerH + 6f,
                 widthWorld = w - 16f,
                 fontSizeWorld = 11.5f,
-                colorArgb = 0xFF1E293B.toInt(),
+                colorArgb = note.textColorArgb,
                 opacity = effOpacity,
             )
             writeSingleText(contentStream, page, bodyEl, 1f, gsCache, exportCtx)

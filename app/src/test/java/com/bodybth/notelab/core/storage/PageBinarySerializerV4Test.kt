@@ -95,7 +95,7 @@ class PageBinarySerializerV4Test {
             PageBinarySerializer.writeSnapshot(
                 snapshot = PageSnapshot(pageId, layers, listOf(image, styledText, collapsedSticky, expandedSticky)),
                 outputStream = out,
-                formatVersion = PageBinarySerializer.FORMAT_VERSION,
+                formatVersion = PageBinarySerializer.FORMAT_VERSION_V4,
             )
             out.toByteArray()
         }

@@ -44,7 +44,8 @@ object PageBinarySerializer {
     const val FORMAT_VERSION_V1: Short = 1
     const val FORMAT_VERSION_V2: Short = 2
     const val FORMAT_VERSION_V3: Short = 3
-    const val FORMAT_VERSION: Short = 4
+    const val FORMAT_VERSION_V4: Short = 4
+    const val FORMAT_VERSION: Short = 5
     private const val COMPRESSION_DEFLATE: Byte = 1
 
     fun writeSnapshot(
@@ -71,13 +72,15 @@ object PageBinarySerializer {
 
             dataOut.writeInt(snapshot.elements.size)
             val includeGroupId = formatVersion >= FORMAT_VERSION_V3
-            val includeV4Fields = formatVersion >= FORMAT_VERSION
+            val includeV4Fields = formatVersion >= FORMAT_VERSION_V4
+            val includeV5Fields = formatVersion >= FORMAT_VERSION
             for (element in snapshot.elements) {
                 writeElement(
                     out = dataOut,
                     element = element,
                     includeGroupId = includeGroupId,
                     includeV4Fields = includeV4Fields,
+                    includeV5Fields = includeV5Fields,
                 )
             }
             dataOut.flush()
@@ -101,6 +104,7 @@ object PageBinarySerializer {
             version != FORMAT_VERSION_V1 &&
             version != FORMAT_VERSION_V2 &&
             version != FORMAT_VERSION_V3 &&
+            version != FORMAT_VERSION_V4 &&
             version != FORMAT_VERSION
         ) {
             throw IOException("Unsupported NoteLab page format version: $version")
@@ -130,7 +134,8 @@ object PageBinarySerializer {
             throw IOException("Corrupt element count: $elementCount")
         }
         val includeGroupId = version >= FORMAT_VERSION_V3
-        val includeV4Fields = version >= FORMAT_VERSION
+        val includeV4Fields = version >= FORMAT_VERSION_V4
+        val includeV5Fields = version >= FORMAT_VERSION
         val elements = ArrayList<Element>(elementCount.coerceAtMost(4096))
         for (i in 0 until elementCount) {
             elements.add(
@@ -138,6 +143,7 @@ object PageBinarySerializer {
                     input = dataIn,
                     includeGroupId = includeGroupId,
                     includeV4Fields = includeV4Fields,
+                    includeV5Fields = includeV5Fields,
                 ),
             )
         }
@@ -181,6 +187,7 @@ object PageBinarySerializer {
         element: Element,
         includeGroupId: Boolean = true,
         includeV4Fields: Boolean = true,
+        includeV5Fields: Boolean = true,
     ) {
         when (element) {
             is StrokeElement -> {
@@ -201,7 +208,12 @@ object PageBinarySerializer {
             }
             is StickyNoteElement -> {
                 out.writeByte(Element.TYPE_STICKY_NOTE.toInt())
-                writeStickyNoteBody(out, element, includeGroupId = includeGroupId)
+                writeStickyNoteBody(
+                    out = out,
+                    note = element,
+                    includeGroupId = includeGroupId,
+                    includeV5Fields = includeV5Fields,
+                )
             }
         }
     }
@@ -210,6 +222,7 @@ object PageBinarySerializer {
         input: DataInputStream,
         includeGroupId: Boolean = true,
         includeV4Fields: Boolean = true,
+        includeV5Fields: Boolean = true,
     ): Element {
         val typeTag = input.readByte()
         return when (typeTag) {
@@ -217,7 +230,11 @@ object PageBinarySerializer {
             Element.TYPE_SHAPE -> readShapeBody(input, includeGroupId = includeGroupId)
             Element.TYPE_TEXT -> readTextBody(input, includeGroupId = includeGroupId, includeV4Fields = includeV4Fields)
             Element.TYPE_IMAGE -> readImageBody(input, includeGroupId = includeGroupId)
-            Element.TYPE_STICKY_NOTE -> readStickyNoteBody(input, includeGroupId = includeGroupId)
+            Element.TYPE_STICKY_NOTE -> readStickyNoteBody(
+                input = input,
+                includeGroupId = includeGroupId,
+                includeV5Fields = includeV5Fields,
+            )
             else -> throw IOException("Unsupported element type tag: $typeTag")
         }
     }
@@ -532,6 +549,7 @@ object PageBinarySerializer {
         out: DataOutputStream,
         note: StickyNoteElement,
         includeGroupId: Boolean = true,
+        includeV5Fields: Boolean = true,
     ) {
         out.writeUTF(note.id)
         out.writeUTF(note.layerId)
@@ -552,11 +570,15 @@ object PageBinarySerializer {
         if (includeGroupId) {
             writeOptionalUtf(out, note.groupId)
         }
+        if (includeV5Fields) {
+            out.writeInt(note.textColorArgb)
+        }
     }
 
     internal fun readStickyNoteBody(
         input: DataInputStream,
         includeGroupId: Boolean = true,
+        includeV5Fields: Boolean = true,
     ): StickyNoteElement {
         val id = input.readUTF()
         val layerId = input.readUTF()
@@ -574,6 +596,7 @@ object PageBinarySerializer {
         val right = input.readFloat()
         val bottom = input.readFloat()
         val groupId = if (includeGroupId) readOptionalUtf(input) else null
+        val textColorArgb = if (includeV5Fields) input.readInt() else StickyNoteElement.DEFAULT_TEXT_COLOR
 
         return StickyNoteElement(
             id = id,
@@ -585,6 +608,7 @@ object PageBinarySerializer {
             title = title,
             body = body,
             noteColorArgb = noteColorArgb,
+            textColorArgb = textColorArgb,
             isCollapsed = isCollapsed,
             opacity = opacity,
             boundingBox = WorldBounds(left, top, right, bottom),

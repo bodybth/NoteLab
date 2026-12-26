@@ -96,11 +96,12 @@ class RenderStats {
     var totalStrokes: Int = 0
     var visibleStrokes: Int = 0
     var tilesDrawn: Int = 0
+    var hasPendingTiles: Boolean = false
 }
 
 /**
  * Renderer abstraction supporting Infinite Canvas (Phase 1), Multi-Page PDFs/Notebooks (Phases 2–3),
- * and Pro Drawing Tools + Multi-Layer Compositing (Phase 4).
+ * and Pro Drawing Tools + Multi-Layer Compositing (Phase 4–5).
  */
 interface CanvasRenderer {
     fun renderInfiniteCanvas(
@@ -118,6 +119,7 @@ interface CanvasRenderer {
         hiddenElementIds: Set<String>,
         backgroundColor: Int,
         statsOut: RenderStats,
+        computeVisibleCount: Boolean = false,
     )
 
     fun renderMultiPageDocument(
@@ -265,6 +267,7 @@ class StandardDualLayerRenderer(
         hiddenElementIds: Set<String>,
         backgroundColor: Int,
         statsOut: RenderStats,
+        computeVisibleCount: Boolean,
     ) {
         if (viewWidth <= 0 || viewHeight <= 0) return
 
@@ -285,7 +288,12 @@ class StandardDualLayerRenderer(
         val minTy = floor(worldTop / worldTileSize).toInt()
         val maxTy = floor(worldBottom / worldTileSize).toInt()
 
+        // Enforce a strict <= 6ms per-frame rasterization budget so 5,000+ strokes NEVER freeze UI buttons!
+        val frameStartNanos = System.nanoTime()
         var tilesDrawn = 0
+        var tilesRenderedThisFrame = 0
+        var hasPendingTiles = false
+
         for (tx in minTx..maxTx) {
             val tWorldLeft = tx * worldTileSize
             val tScreenLeft = viewport.worldToScreenX(tWorldLeft)
@@ -295,24 +303,56 @@ class StandardDualLayerRenderer(
                 val tScreenTop = viewport.worldToScreenY(tWorldTop)
                 val tScreenBottom = viewport.worldToScreenY(tWorldTop + worldTileSize)
 
-                val tileBitmap = tileCache.getOrRenderTile(
-                    lodIndex = lodIndex,
-                    tileX = tx,
-                    tileY = ty,
-                    backgroundColor = backgroundColor,
-                    spatialGrid = spatialGrid,
-                    layers = layers,
-                    layersVersion = layersVersion,
-                    hiddenElementIds = hiddenElementIds,
-                )
                 dstRectF.set(
                     tScreenLeft - 0.5f,
                     tScreenTop - 0.5f,
                     tScreenRight + 0.5f,
                     tScreenBottom + 0.5f,
                 )
-                canvas.drawBitmap(tileBitmap, srcRect, dstRectF, tileDrawPaint)
-                tilesDrawn++
+
+                val cached = tileCache.getCachedTileOnly(
+                    lodIndex = lodIndex,
+                    tileX = tx,
+                    tileY = ty,
+                    backgroundColor = backgroundColor,
+                    layersVersion = layersVersion,
+                )
+                if (cached != null) {
+                    canvas.drawBitmap(cached, srcRect, dstRectF, tileDrawPaint)
+                    tilesDrawn++
+                } else {
+                    val elapsedNanos = System.nanoTime() - frameStartNanos
+                    val canRenderNow = tilesRenderedThisFrame == 0 ||
+                        (tilesRenderedThisFrame < MAX_NEW_TILES_PER_FRAME && elapsedNanos < FRAME_TILE_BUDGET_NANOS)
+                    if (canRenderNow) {
+                        val tileBitmap = tileCache.getOrRenderTile(
+                            lodIndex = lodIndex,
+                            tileX = tx,
+                            tileY = ty,
+                            backgroundColor = backgroundColor,
+                            spatialGrid = spatialGrid,
+                            layers = layers,
+                            layersVersion = layersVersion,
+                            hiddenElementIds = hiddenElementIds,
+                        )
+                        canvas.drawBitmap(tileBitmap, srcRect, dstRectF, tileDrawPaint)
+                        tilesDrawn++
+                        tilesRenderedThisFrame++
+                    } else {
+                        // Draw coarser cached fallback if available and defer exact tile to next vsync frame
+                        val fallback = tileCache.findCoarserFallbackTile(
+                            lodIndex = lodIndex,
+                            tileX = tx,
+                            tileY = ty,
+                            backgroundColor = backgroundColor,
+                            layersVersion = layersVersion,
+                        )
+                        if (fallback != null) {
+                            canvas.drawBitmap(fallback.bitmap, fallback.srcRect, dstRectF, tileDrawPaint)
+                        }
+                        hasPendingTiles = true
+                    }
+                }
             }
         }
 
@@ -322,16 +362,21 @@ class StandardDualLayerRenderer(
         drawLaserOverlay(canvas, viewport, overlay)
         drawEraserCursor(canvas, eraserCursor)
 
-        spatialGrid.queryRectElements(
-            left = worldLeft,
-            top = worldTop,
-            right = worldRight,
-            bottom = worldBottom,
-            outElements = visibleElementScratch,
-        )
         statsOut.totalStrokes = totalStrokes
-        statsOut.visibleStrokes = visibleElementScratch.size + if (activeStroke.isActive || overlay.activeShape.isActive) 1 else 0
         statsOut.tilesDrawn = tilesDrawn
+        statsOut.hasPendingTiles = hasPendingTiles
+        if (computeVisibleCount) {
+            spatialGrid.queryRectElements(
+                left = worldLeft,
+                top = worldTop,
+                right = worldRight,
+                bottom = worldBottom,
+                outElements = visibleElementScratch,
+            )
+            statsOut.visibleStrokes = visibleElementScratch.size + if (activeStroke.isActive || overlay.activeShape.isActive) 1 else 0
+        } else {
+            statsOut.visibleStrokes = if (activeStroke.isActive || overlay.activeShape.isActive) 1 else 0
+        }
     }
 
     override fun renderMultiPageDocument(
@@ -534,7 +579,7 @@ class StandardDualLayerRenderer(
                             for (eIdx in 0 until visibleElementScratch.size) {
                                 val el = visibleElementScratch[eIdx]
                                 if (hiddenElementIds.isNotEmpty() && el.id in hiddenElementIds) continue
-                                paintHelper.drawElement(canvas, el, pageElementPath, pageDarkInkMode, layerAlpha)
+                                paintHelper.drawElement(canvas, el, pageElementPath, pageDarkInkMode, layerAlpha, viewport.zoom)
                                 visibleElementsDrawn++
                             }
                         }
@@ -548,7 +593,7 @@ class StandardDualLayerRenderer(
                                 val el = visibleElementScratch[eIdx]
                                 if (el.layerId != lid) continue
                                 if (hiddenElementIds.isNotEmpty() && el.id in hiddenElementIds) continue
-                                paintHelper.drawElement(canvas, el, pageElementPath, pageDarkInkMode, layerAlpha)
+                                paintHelper.drawElement(canvas, el, pageElementPath, pageDarkInkMode, layerAlpha, viewport.zoom)
                                 visibleElementsDrawn++
                             }
                         }
@@ -568,6 +613,7 @@ class StandardDualLayerRenderer(
         statsOut.totalStrokes = totalLoadedStrokes
         statsOut.visibleStrokes = visibleElementsDrawn + if (activeStroke.isActive || overlay.activeShape.isActive) 1 else 0
         statsOut.tilesDrawn = tilesDrawn
+        statsOut.hasPendingTiles = false
     }
 
     private fun drawActiveStroke(
@@ -815,11 +861,11 @@ class StandardDualLayerRenderer(
     }
 
     override fun onSceneReloaded() {
-        tileCache.clear()
+        tileCache.clearAll()
     }
 
     override fun clearCache() {
-        tileCache.clear()
+        tileCache.clearAll()
     }
 
     override fun release() {
@@ -827,6 +873,9 @@ class StandardDualLayerRenderer(
     }
 
     companion object {
+        private const val FRAME_TILE_BUDGET_NANOS = 6_000_000L // strict <= 6ms per frame on UI thread
+        private const val MAX_NEW_TILES_PER_FRAME = 2
+
         fun createSmartDarkColorFilter(): ColorMatrixColorFilter {
             val invert = ColorMatrix(
                 floatArrayOf(

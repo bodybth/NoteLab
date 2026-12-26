@@ -338,13 +338,17 @@ fun TextBoxEditorDialog(
 }
 
 /**
- * Floating colored sticky-note card opened when tapping a collapsed sticky-note badge or editing
- * an existing [StickyNoteElement]. Supports editing title/body, switching pastel colors, collapsing
- * back into a compact pin on the slide, or deleting.
+ * Floating colored sticky-note card opened via the on-canvas Edit (`✎`) button or double-tap.
+ * Supports editing title/body, switching pastel note color, picking custom **Text Color**
+ * (quick high-contrast swatches + full [ColorPalettePopover]), collapsing to pin, or deleting.
  */
 @Composable
 fun StickyNoteEditorDialog(
     note: StickyNoteElement,
+    recentColors: List<Int> = emptyList(),
+    favoriteColors: List<Int> = emptyList(),
+    onToggleFavoriteColor: (Int) -> Unit = {},
+    onRecordRecentColor: (Int) -> Unit = {},
     onSave: (StickyNoteElement) -> Unit,
     onDelete: () -> Unit,
     onDismiss: () -> Unit,
@@ -352,7 +356,12 @@ fun StickyNoteEditorDialog(
     var title by remember(note.id) { mutableStateOf(note.title) }
     var body by remember(note.id) { mutableStateOf(note.body) }
     var colorArgb by remember(note.id) { mutableIntStateOf(note.noteColorArgb) }
+    var textColorArgb by remember(note.id) { mutableIntStateOf(note.textColorArgb) }
     var isCollapsed by remember(note.id) { mutableStateOf(note.isCollapsed) }
+    var showTextColorPicker by remember { mutableStateOf(false) }
+
+    val activeTextColor = Color(textColorArgb)
+    val labelMutedColor = Color(0xFF334155)
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -362,7 +371,9 @@ fun StickyNoteEditorDialog(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(
-                modifier = Modifier.padding(16.dp),
+                modifier = Modifier
+                    .padding(16.dp)
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Row(
@@ -373,7 +384,7 @@ fun StickyNoteEditorDialog(
                     Text(
                         text = "Sticky Note",
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = Color(0xFF1E293B),
+                        color = activeTextColor,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         IconButton(
@@ -383,7 +394,7 @@ fun StickyNoteEditorDialog(
                             Icon(
                                 imageVector = if (isCollapsed) Icons.Filled.UnfoldMore else Icons.Filled.UnfoldLess,
                                 contentDescription = if (isCollapsed) "Expand on Canvas" else "Collapse to Pin",
-                                tint = Color(0xFF1E293B),
+                                tint = labelMutedColor,
                                 modifier = Modifier.size(20.dp),
                             )
                         }
@@ -391,14 +402,15 @@ fun StickyNoteEditorDialog(
                             Icon(
                                 Icons.Filled.Close,
                                 contentDescription = "Close",
-                                tint = Color(0xFF1E293B),
+                                tint = labelMutedColor,
                                 modifier = Modifier.size(18.dp),
                             )
                         }
                     }
                 }
 
-                // Pastel color swatches
+                // Pastel Note Background swatches
+                Text("Note Color", style = MaterialTheme.typography.labelSmall, color = labelMutedColor)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -413,7 +425,7 @@ fun StickyNoteEditorDialog(
                                 .background(Color(swatch))
                                 .border(
                                     width = if (selected) 2.5.dp else 1.dp,
-                                    color = if (selected) Color(0xFF1E293B) else Color(0x661E293B),
+                                    color = if (selected) Color(0xFF1F2328) else Color(0x661F2328),
                                     shape = CircleShape,
                                 )
                                 .clickable { colorArgb = swatch },
@@ -421,20 +433,78 @@ fun StickyNoteEditorDialog(
                     }
                 }
 
+                // High-contrast Text Color swatches + full ColorPalettePopover button
+                Text("Text Color", style = MaterialTheme.typography.labelSmall, color = labelMutedColor)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    StickyNoteElement.QUICK_TEXT_COLORS.forEach { (_, swatch) ->
+                        val selected = (textColorArgb and 0x00FFFFFF) == (swatch and 0x00FFFFFF)
+                        Box(
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clip(CircleShape)
+                                .background(Color(swatch))
+                                .border(
+                                    width = if (selected) 2.5.dp else 1.dp,
+                                    color = if (selected) MaterialTheme.colorScheme.primary else Color(0x881F2328),
+                                    shape = CircleShape,
+                                )
+                                .clickable { textColorArgb = swatch },
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { showTextColorPicker = true },
+                        color = Color(0x22000000),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(14.dp)
+                                    .clip(CircleShape)
+                                    .background(activeTextColor)
+                                    .border(1.dp, Color(0x881F2328), CircleShape),
+                            )
+                            Icon(
+                                Icons.Filled.Palette,
+                                contentDescription = "More Text Colors",
+                                tint = Color(0xFF1F2328),
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Text("Colors", style = MaterialTheme.typography.labelSmall, color = Color(0xFF1F2328))
+                        }
+                    }
+                }
+
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
-                    label = { Text("Title") },
+                    label = { Text("Title", color = labelMutedColor) },
                     singleLine = true,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(
+                        color = activeTextColor,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
                     modifier = Modifier.fillMaxWidth(),
                 )
 
                 OutlinedTextField(
                     value = body,
                     onValueChange = { body = it },
-                    label = { Text("Notes (English / العربية)") },
+                    label = { Text("Notes (English / العربية)", color = labelMutedColor) },
                     minLines = 4,
                     maxLines = 8,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = activeTextColor),
                     modifier = Modifier.fillMaxWidth(),
                 )
 
@@ -460,12 +530,13 @@ fun StickyNoteEditorDialog(
                                         title = title.trim().ifBlank { "Note" },
                                         body = body,
                                         noteColorArgb = colorArgb,
+                                        textColorArgb = textColorArgb,
                                         isCollapsed = true,
                                     ),
                                 )
                             },
                         ) {
-                            Text("Collapse Pin", color = Color(0xFF1E293B))
+                            Text("Collapse Pin", color = Color(0xFF1F2328))
                         }
                         Button(
                             onClick = {
@@ -474,6 +545,7 @@ fun StickyNoteEditorDialog(
                                         title = title.trim().ifBlank { "Note" },
                                         body = body,
                                         noteColorArgb = colorArgb,
+                                        textColorArgb = textColorArgb,
                                         isCollapsed = isCollapsed,
                                     ),
                                 )
@@ -484,6 +556,25 @@ fun StickyNoteEditorDialog(
                     }
                 }
             }
+        }
+    }
+
+    if (showTextColorPicker) {
+        Dialog(onDismissRequest = { showTextColorPicker = false }) {
+            ColorPalettePopover(
+                currentColorArgb = textColorArgb,
+                currentOpacity = 1f,
+                recentColors = recentColors,
+                favoriteColors = favoriteColors,
+                onSelectColor = { picked ->
+                    textColorArgb = picked or (0xFF shl 24)
+                    onRecordRecentColor(textColorArgb)
+                    showTextColorPicker = false
+                },
+                onOpacityChange = {},
+                onToggleFavorite = onToggleFavoriteColor,
+                onDismiss = { showTextColorPicker = false },
+            )
         }
     }
 }

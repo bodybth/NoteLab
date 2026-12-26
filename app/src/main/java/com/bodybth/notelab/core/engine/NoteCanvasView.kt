@@ -1226,7 +1226,8 @@ class NoteCanvasView @JvmOverloads constructor(
             title = "Study Note",
             body = "",
             noteColorArgb = colorArgb,
-            isCollapsed = true,
+            textColorArgb = com.bodybth.notelab.core.model.StickyNoteElement.DEFAULT_TEXT_COLOR,
+            isCollapsed = false,
         )
         applyElementReplacement(target.pageId, removed = emptyList(), added = listOf(note))
         invalidate()
@@ -1401,31 +1402,115 @@ class NoteCanvasView @JvmOverloads constructor(
         applyMultiPageDelta(item.pageId, delta)
     }
 
-    fun clearCurrentPage() {
+    data class ClearPageResult(
+        val pageId: String,
+        val removedIds: List<String>,
+        val skippedLockedCount: Int,
+    )
+
+    /**
+     * Authoritative Erase All / Clear Page:
+     * - Removes ALL elements of ALL types (`Stroke`, `Shape`, `Text`, `Image`, `StickyNote`)
+     *   across all unlocked visible layers of the current page (never relying on viewport queries).
+     * - Immediately clears [SpatialGrid] and evicts EVERY cached tile across ALL LOD zoom buckets.
+     * - Records one single atomic Undo/Redo action + WAL delta so Undo restores everything cleanly.
+     */
+    fun clearCurrentPage(): ClearPageResult? {
         clearLassoSelection()
         val pageId = getCurrentPageId()
-        if (pageId.isEmpty()) return
+        if (pageId.isEmpty()) return null
         val map = getElementsMapForPage(pageId)
-        if (map.isEmpty()) return
-        val previous = map.values.toList()
-        map.clear()
-        getSpatialGridForPage(pageId).clear()
+        if (map.isEmpty()) return null
 
-        val action = if (previous.all { it is StrokeElement }) {
+        val layers = getLayersForPage(pageId)
+        val editableLayerIds = layers.filter { it.isEditable }.map { it.id }.toSet()
+        val allElements = map.values.toList()
+        val toRemove = ArrayList<Element>(allElements.size)
+        val toKeep = ArrayList<Element>()
+        for (el in allElements) {
+            if (editableLayerIds.isEmpty() || el.layerId in editableLayerIds) {
+                toRemove.add(el)
+            } else {
+                toKeep.add(el)
+            }
+        }
+        if (toRemove.isEmpty()) {
+            engineListener?.onBlockedByLayerState("All elements are on locked or hidden layers")
+            return ClearPageResult(pageId = pageId, removedIds = emptyList(), skippedLockedCount = toKeep.size)
+        }
+
+        val grid = getSpatialGridForPage(pageId)
+        map.clear()
+        grid.clear()
+        for (kept in toKeep) {
+            map[kept.id] = kept
+            grid.insertElement(kept)
+        }
+
+        val removedIds = toRemove.map { it.id }
+        val clearedEntirePage = toKeep.isEmpty()
+        val action: CanvasAction = if (clearedEntirePage && toRemove.all { it is StrokeElement }) {
             @Suppress("UNCHECKED_CAST")
-            CanvasAction.ClearPage(previous as List<StrokeElement>)
+            CanvasAction.ClearPage(toRemove as List<StrokeElement>)
         } else {
-            CanvasAction.ReplaceElements(removed = previous, added = emptyList())
+            CanvasAction.ReplaceElements(removed = toRemove, added = emptyList())
         }
         if (!isMultiPageMode) {
-            renderer?.onSceneReloaded()
             infiniteUndoRedo.record(action)
         } else {
             recordMultiPageAction(pageId, action)
         }
+
+        // Evict ALL cached tiles across ALL LOD zoom buckets immediately
+        renderer?.clearCache()
         notifyHistoryChanged()
-        engineListener?.onWalEvent(pageId, WalRecord.ClearPage)
+        val walRecord = if (clearedEntirePage) {
+            WalRecord.ClearPage
+        } else {
+            WalRecord.ReplaceElements(removeIds = removedIds, addElements = emptyList())
+        }
+        engineListener?.onWalEvent(pageId, walRecord)
         invalidate()
+        return ClearPageResult(
+            pageId = pageId,
+            removedIds = removedIds,
+            skippedLockedCount = toKeep.size,
+        )
+    }
+
+    /**
+     * Synchronizes an `Erase All` performed on another Split Screen pane showing the exact same
+     * document & page, immediately clearing matching elements, [SpatialGrid], and ALL LOD tiles.
+     */
+    fun applyExternalPageClear(pageId: String, removedIds: List<String>) {
+        if (pageId.isEmpty() || removedIds.isEmpty()) return
+        clearLassoSelection()
+        if (!isMultiPageMode) {
+            if (infinitePageId != pageId) return
+            val idSet = removedIds.toHashSet()
+            for (id in idSet) {
+                if (infiniteElementsById.remove(id) != null) {
+                    infiniteSpatialGrid.remove(id)
+                }
+            }
+            if (infiniteElementsById.isEmpty()) {
+                infiniteSpatialGrid.clear()
+            }
+            renderer?.clearCache()
+            invalidate()
+        } else {
+            val entry = pageInkCache[pageId] ?: return
+            for (id in removedIds) {
+                if (entry.elementsById.remove(id) != null) {
+                    entry.spatialGrid.remove(id)
+                }
+            }
+            if (entry.elementsById.isEmpty()) {
+                entry.spatialGrid.clear()
+            }
+            renderer?.clearCache()
+            invalidate()
+        }
     }
 
     fun clearTileCache() {
@@ -1434,18 +1519,52 @@ class NoteCanvasView @JvmOverloads constructor(
         invalidate()
     }
 
-    fun generateStressTestStrokes(count: Int = 5_000): Int {
-        val rng = Random(System.currentTimeMillis())
-        val palette = intArrayOf(
-            0xFF1A1C1E.toInt(),
-            0xFF1565C0.toInt(),
-            0xFFC62828.toInt(),
-            0xFF2E7D32.toInt(),
-            0xFF6A1B9A.toInt(),
-            0xFFEF6C00.toInt(),
-            0xFFFFEE58.toInt(),
-        )
+    /**
+     * Generates [count] stress-test strokes off the Main thread ([Dispatchers.Default]) and applies
+     * them cleanly without stalling UI buttons or input.
+     */
+    fun generateStressTestStrokesAsync(count: Int = 5_000, onComplete: (Int) -> Unit) {
+        val targetPageId: String
+        val centerX: Float
+        val centerY: Float
+        val spread: Float
+        val layerId: String
 
+        if (isMultiPageMode) {
+            val lp = layoutEngine.getPage(currentActivePageIndex)
+            if (lp == null) {
+                onComplete(0)
+                return
+            }
+            targetPageId = lp.page.id
+            centerX = lp.contentWidth * 0.5f
+            centerY = lp.contentHeight * 0.5f
+            spread = minOf(lp.contentWidth, lp.contentHeight) * 0.9f
+            layerId = ensureActiveLayerId(targetPageId, getLayersForPage(targetPageId))
+        } else {
+            targetPageId = infinitePageId
+            centerX = viewport.screenToWorldX(width * 0.5f)
+            centerY = viewport.screenToWorldY(height * 0.5f)
+            spread = 3_600f
+            layerId = ensureActiveLayerId(infinitePageId, infiniteLayers)
+        }
+
+        val scope = viewScope
+        if (scope == null) {
+            onComplete(generateStressTestStrokes(count))
+            return
+        }
+
+        scope.launch {
+            val generated = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                buildStressTestStrokeList(count, centerX, centerY, spread, layerId)
+            }
+            val total = applyGeneratedStressStrokes(targetPageId, generated)
+            onComplete(total)
+        }
+    }
+
+    fun generateStressTestStrokes(count: Int = 5_000): Int {
         val targetPageId: String
         val centerX: Float
         val centerY: Float
@@ -1466,10 +1585,48 @@ class NoteCanvasView @JvmOverloads constructor(
             spread = 3_600f
             layerId = ensureActiveLayerId(infinitePageId, infiniteLayers)
         }
+        val generated = buildStressTestStrokeList(count, centerX, centerY, spread, layerId)
+        return applyGeneratedStressStrokes(targetPageId, generated)
+    }
 
-        val added = ArrayList<StrokeElement>(count)
+    private fun applyGeneratedStressStrokes(targetPageId: String, added: List<StrokeElement>): Int {
         val entry = if (isMultiPageMode) getOrCreateInkEntry(targetPageId) else null
+        for (i in added.indices) {
+            val stroke = added[i]
+            if (entry != null) {
+                entry.elementsById[stroke.id] = stroke
+                entry.spatialGrid.insertElement(stroke)
+            } else {
+                infiniteElementsById[stroke.id] = stroke
+                infiniteSpatialGrid.insertElement(stroke)
+            }
+        }
+        renderer?.clearCache()
+        if (targetPageId.isNotEmpty()) {
+            engineListener?.onWalEvent(targetPageId, WalRecord.RestoreStrokes(added))
+        }
+        invalidate()
+        return entry?.elementsById?.size ?: infiniteElementsById.size
+    }
 
+    private fun buildStressTestStrokeList(
+        count: Int,
+        centerX: Float,
+        centerY: Float,
+        spread: Float,
+        layerId: String,
+    ): List<StrokeElement> {
+        val rng = Random(System.currentTimeMillis())
+        val palette = intArrayOf(
+            0xFF1A1C1E.toInt(),
+            0xFF1565C0.toInt(),
+            0xFFC62828.toInt(),
+            0xFF2E7D32.toInt(),
+            0xFF6A1B9A.toInt(),
+            0xFFEF6C00.toInt(),
+            0xFFFFEE58.toInt(),
+        )
+        val added = ArrayList<StrokeElement>(count)
         for (i in 0 until count) {
             val tool = when (i % 10) {
                 0 -> ToolType.HIGHLIGHTER
@@ -1504,35 +1661,211 @@ class NoteCanvasView @JvmOverloads constructor(
             val softness = if (tool == ToolType.PENCIL) 0.65f else 0f
             val color = if (tool == ToolType.HIGHLIGHTER) 0xFFFFEE58.toInt() else palette[i % (palette.size - 1)]
             val pad = StrokePaintHelper.computeBoundsPadding(tool, strokeWidth, softness)
-
-            val stroke = StrokeElement(
-                id = UUID.randomUUID().toString(),
-                layerId = layerId,
-                toolType = tool,
-                colorArgb = color,
-                widthWorld = strokeWidth,
-                opacity = opacity,
-                softness = softness,
-                adaptiveWidth = false,
-                points = pts,
-                boundingBox = StrokeElement.computeBounds(pts, pointCount, pad),
+            added.add(
+                StrokeElement(
+                    id = UUID.randomUUID().toString(),
+                    layerId = layerId,
+                    toolType = tool,
+                    colorArgb = color,
+                    widthWorld = strokeWidth,
+                    opacity = opacity,
+                    softness = softness,
+                    adaptiveWidth = false,
+                    points = pts,
+                    boundingBox = StrokeElement.computeBounds(pts, pointCount, pad),
+                ),
             )
-            if (entry != null) {
-                entry.elementsById[stroke.id] = stroke
-                entry.spatialGrid.insertElement(stroke)
-            } else {
-                infiniteElementsById[stroke.id] = stroke
-                infiniteSpatialGrid.insertElement(stroke)
-            }
-            added.add(stroke)
         }
+        return added
+    }
 
-        renderer?.onSceneReloaded()
-        if (targetPageId.isNotEmpty()) {
-            engineListener?.onWalEvent(targetPageId, WalRecord.RestoreStrokes(added))
+    // ---- Direct On-Canvas Sticky Note In-Place Toggle / Edit Tap Handling ----
+
+    private enum class StickyDirectAction {
+        TOGGLE_COLLAPSE,
+        OPEN_EDIT,
+    }
+
+    private data class PendingStickyTap(
+        val pointerId: Int,
+        val downScreenX: Float,
+        val downScreenY: Float,
+        val pageId: String,
+        val noteId: String,
+        val action: StickyDirectAction,
+        var exceededSlop: Boolean = false,
+    )
+
+    private var pendingStickyTap: PendingStickyTap? = null
+    private var lastExpandedStickyTapMs: Long = 0L
+    private var lastExpandedStickyTapId: String? = null
+    private var lastExpandedStickyTapPageId: String? = null
+
+    /**
+     * Toggles a Sticky Note's collapsed state **directly in-place at its exact `(x, y)` origin**,
+     * invalidating both old and new world bounds so tiles update immediately with full Undo/Redo + WAL.
+     */
+    fun toggleStickyNoteCollapsed(pageId: String, noteId: String): Boolean {
+        val existing = getElementsMapForPage(pageId)[noteId] as? com.bodybth.notelab.core.model.StickyNoteElement
+            ?: return false
+        val toggled = existing.toggleCollapsed()
+        applyElementReplacement(pageId, removed = listOf(existing), added = listOf(toggled))
+        if (overlay.lasso.selectedPageId == pageId && noteId in overlay.lasso.selectedIds) {
+            overlay.lasso.setSelection(pageId, listOf(toggled))
+            notifyLassoSelectionScreenBounds()
         }
         invalidate()
-        return entry?.elementsById?.size ?: infiniteElementsById.size
+        return true
+    }
+
+    private fun tryHandleStickyNoteDirectTap(event: MotionEvent): Boolean {
+        if (activeTool == ToolType.ERASER || activeTool == ToolType.LASER) {
+            pendingStickyTap = null
+            return false
+        }
+
+        val activeTap = pendingStickyTap
+        if (activeTap != null) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    val idx = event.findPointerIndex(activeTap.pointerId)
+                    if (idx >= 0) {
+                        val slop = 14f * density
+                        val dx = event.getX(idx) - activeTap.downScreenX
+                        val dy = event.getY(idx) - activeTap.downScreenY
+                        if (dx * dx + dy * dy > slop * slop) {
+                            activeTap.exceededSlop = true
+                        }
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    activeTap.exceededSlop = true
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                    val upIdx = event.actionIndex
+                    if (event.getPointerId(upIdx) == activeTap.pointerId) {
+                        pendingStickyTap = null
+                        if (!activeTap.exceededSlop) {
+                            when (activeTap.action) {
+                                StickyDirectAction.TOGGLE_COLLAPSE -> {
+                                    toggleStickyNoteCollapsed(activeTap.pageId, activeTap.noteId)
+                                }
+                                StickyDirectAction.OPEN_EDIT -> {
+                                    val note = getElementsMapForPage(activeTap.pageId)[activeTap.noteId]
+                                        as? com.bodybth.notelab.core.model.StickyNoteElement
+                                    if (note != null) {
+                                        engineListener?.onOpenStickyNote(activeTap.pageId, note)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    pendingStickyTap = null
+                    return true
+                }
+                else -> return true
+            }
+        }
+
+        if (event.actionMasked != MotionEvent.ACTION_DOWN || event.pointerCount != 1) {
+            return false
+        }
+        val sx = event.getX(0)
+        val sy = event.getY(0)
+        if (touchController.wristGuardRect?.contains(sx, sy) == true) {
+            return false
+        }
+
+        val docX = viewport.screenToWorldX(sx)
+        val docY = viewport.screenToWorldY(sy)
+        val target = resolveTargetPage(docX, docY) ?: return false
+        val localX = docX - target.originDocX
+        val localY = docY - target.originDocY
+
+        val visibleEditableLayerIds = getLayersForPage(target.pageId)
+            .filter { it.isEditable }
+            .map { it.id }
+            .toSet()
+        val elements = getElementsMapForPage(target.pageId).values.toList()
+        val padWorld = (6f * density) / viewport.zoom.coerceAtLeast(0.25f)
+
+        // Check topmost sticky notes first (reverse insertion order)
+        for (i in elements.size - 1 downTo 0) {
+            val note = elements[i] as? com.bodybth.notelab.core.model.StickyNoteElement ?: continue
+            if (visibleEditableLayerIds.isNotEmpty() && note.layerId !in visibleEditableLayerIds) continue
+
+            if (note.isCollapsed) {
+                val badge = note.collapsedBadgeBounds().expandedBy(padWorld)
+                if (localX in badge.left..badge.right && localY in badge.top..badge.bottom) {
+                    pendingStickyTap = PendingStickyTap(
+                        pointerId = event.getPointerId(0),
+                        downScreenX = sx,
+                        downScreenY = sy,
+                        pageId = target.pageId,
+                        noteId = note.id,
+                        action = StickyDirectAction.TOGGLE_COLLAPSE,
+                    )
+                    return true
+                }
+            } else {
+                val colBtn = note.collapseButtonBounds().expandedBy(padWorld)
+                if (localX in colBtn.left..colBtn.right && localY in colBtn.top..colBtn.bottom) {
+                    pendingStickyTap = PendingStickyTap(
+                        pointerId = event.getPointerId(0),
+                        downScreenX = sx,
+                        downScreenY = sy,
+                        pageId = target.pageId,
+                        noteId = note.id,
+                        action = StickyDirectAction.TOGGLE_COLLAPSE,
+                    )
+                    return true
+                }
+                val editBtn = note.editButtonBounds().expandedBy(padWorld)
+                if (localX in editBtn.left..editBtn.right && localY in editBtn.top..editBtn.bottom) {
+                    pendingStickyTap = PendingStickyTap(
+                        pointerId = event.getPointerId(0),
+                        downScreenX = sx,
+                        downScreenY = sy,
+                        pageId = target.pageId,
+                        noteId = note.id,
+                        action = StickyDirectAction.OPEN_EDIT,
+                    )
+                    return true
+                }
+                // Double-tap on expanded sticky note body -> open editor cleanly
+                val bodyBounds = note.boundingBox
+                if (localX in bodyBounds.left..bodyBounds.right && localY in bodyBounds.top..bodyBounds.bottom) {
+                    val now = SystemClock.uptimeMillis()
+                    if (
+                        lastExpandedStickyTapId == note.id &&
+                        lastExpandedStickyTapPageId == target.pageId &&
+                        now - lastExpandedStickyTapMs <= 380L
+                    ) {
+                        lastExpandedStickyTapId = null
+                        lastExpandedStickyTapMs = 0L
+                        pendingStickyTap = PendingStickyTap(
+                            pointerId = event.getPointerId(0),
+                            downScreenX = sx,
+                            downScreenY = sy,
+                            pageId = target.pageId,
+                            noteId = note.id,
+                            action = StickyDirectAction.OPEN_EDIT,
+                        )
+                        return true
+                    } else {
+                        lastExpandedStickyTapId = note.id
+                        lastExpandedStickyTapPageId = target.pageId
+                        lastExpandedStickyTapMs = now
+                    }
+                }
+            }
+        }
+        return false
     }
 
     // ---- Android View Lifecycle & Draw ----
@@ -1574,6 +1907,9 @@ class NoteCanvasView @JvmOverloads constructor(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             engineListener?.onPaneFocused()
+        }
+        if (tryHandleStickyNoteDirectTap(event)) {
+            return true
         }
         return touchController.onTouchEvent(event) || super.onTouchEvent(event)
     }
@@ -1644,10 +1980,11 @@ class NoteCanvasView @JvmOverloads constructor(
                 hiddenElementIds = hiddenElementIds,
                 backgroundColor = canvasBackgroundColor,
                 statsOut = renderStats,
+                computeVisibleCount = performanceMonitor?.isEnabled == true,
             )
         }
 
-        if (laserNeedsNextFrame) {
+        if (laserNeedsNextFrame || renderStats.hasPendingTiles) {
             postInvalidateOnAnimation()
         }
 
@@ -2006,11 +2343,6 @@ class NoteCanvasView @JvmOverloads constructor(
             val tapExtentWorld = (18f * density) / viewport.zoom.coerceAtLeast(0.1f)
             val selected = lasso.finishLoopAndSelect(pageId, candidates, editableIds, tapMaxWorldExtent = tapExtentWorld)
             notifyLassoSelectionScreenBounds()
-            // 1-Tap on a collapsed Sticky Note pin pops open its note card immediately!
-            val singleSticky = selected.singleOrNull() as? com.bodybth.notelab.core.model.StickyNoteElement
-            if (singleSticky != null && singleSticky.isCollapsed) {
-                engineListener?.onOpenStickyNote(pageId, singleSticky)
-            }
             invalidate()
         }
     }

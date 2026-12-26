@@ -25,7 +25,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
@@ -34,17 +33,16 @@ import com.bodybth.notelab.core.engine.ScreenRect
 import com.bodybth.notelab.core.model.WristGuardEdge
 
 /**
- * Two-Layer Bulletproof Capacitive Wrist Guard shield docked flush at the Bottom, Left, or Right edge:
+ * Capacitive Wrist Guard visual shield docked flush at the Bottom, Left, or Right edge.
  *
- * Layer 1 (Compose Overlay at `zIndex(3f)` — above [NoteCanvasView], below toolbars/popovers/FloatingPenDock):
- * - Separates the slim `24.dp` resize drag handle from the shield body.
- * - Intercepts and consumes ALL pointer events inside the shield body at [PointerEventPass.Initial]
- *   so no touch leaks through to the canvas.
- *
- * Layer 2 (Engine-Level Coordinate Rejection):
- * - Reports the exact live [ScreenRect] (in `NoteCanvasView` local pixel coordinates) via [onBoundsChanged]
- *   immediately on mount, during resize dragging, and clears to `null` on dispose so [TouchInputController]
- *   also strictly rejects any primary or secondary palm touches landing inside the guard.
+ * CRITICAL MULTI-TOUCH ARCHITECTURE:
+ * - The translucent shield body is strictly touch pass-through (NO `pointerInput` consumption)
+ *   so that when a palm rests on the guard FIRST (`ACTION_DOWN`), Android dispatches the entire
+ *   multi-touch pointer stream to [NoteCanvasView], where [TouchInputController] isolates the
+ *   guard pointer(s) in `ignoredGuardPointerIds` while promoting any simultaneous stylus/finger
+ *   touches above the guard into uninterrupted drawing or 2-finger Pan/Zoom!
+ * - Only the slim `24.dp` resize drag handle intercepts touch gestures so the user can freely
+ *   adjust the guard's height/width.
  */
 @Composable
 fun BoxScope.WristGuardOverlay(
@@ -59,16 +57,11 @@ fun BoxScope.WristGuardOverlay(
     val density = LocalDensity.current
     var liveSizeDp by remember(sizeDp) { mutableFloatStateOf(sizeDp.coerceIn(64f, 420f)) }
 
-    // Push live protected rectangle (shield body + resize handle area) to NoteCanvasView
     val liveSizePx = with(density) { liveSizeDp.dp.toPx() }
-    val handleSizePx = with(density) { HANDLE_THICKNESS_DP.dp.toPx() }
-    val protectedRect = remember(edge, liveSizePx, handleSizePx, containerWidthPx, containerHeightPx) {
+    val protectedRect = remember(edge, liveSizePx, containerWidthPx, containerHeightPx) {
         if (containerWidthPx <= 0f || containerHeightPx <= 0f) {
             null
         } else {
-            // Protect the entire shield body (excluding only the slim outer resize handle from engine rejection
-            // isn't even needed because Compose handles the drag handle above AndroidView — protecting the
-            // full guard rect guarantees zero canvas ink leaks even near the handle edge!)
             when (edge) {
                 WristGuardEdge.BOTTOM -> ScreenRect(
                     left = 0f,
@@ -160,19 +153,10 @@ fun BoxScope.WristGuardOverlay(
         }
     }
 
+    // Touch pass-through translucent shield body (engine isolates pointers inside protectedRect)
     val shieldBody: @Composable (Modifier) -> Unit = { bodyModifier ->
         Box(
-            modifier = bodyModifier
-                .background(shieldBg)
-                // Layer 1: Consume ALL pointer events at PointerEventPass.Initial so nothing leaks through
-                .pointerInput(Unit) {
-                    awaitPointerEventScope {
-                        while (true) {
-                            val event = awaitPointerEvent(pass = PointerEventPass.Initial)
-                            event.changes.forEach { it.consume() }
-                        }
-                    }
-                },
+            modifier = bodyModifier.background(shieldBg),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -184,7 +168,6 @@ fun BoxScope.WristGuardOverlay(
         }
     }
 
-    // Docked flush at zIndex(3f): strictly above NoteCanvasView (0f), below FloatingPenDock (5f) & popovers (8f)
     Box(
         modifier = Modifier
             .align(alignment)

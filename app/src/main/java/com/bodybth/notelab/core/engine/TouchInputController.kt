@@ -80,8 +80,8 @@ class TouchInputController(
     private var secondaryPointerId: Int = INVALID_POINTER_ID
 
     // Pre-allocated primitive array tracking pointers rejected by wristGuardRect (zero GC allocations)
-    private val blockedPointerIds = IntArray(MAX_BLOCKED_POINTERS)
-    private var blockedPointerCount: Int = 0
+    private val ignoredGuardPointerIds = IntArray(MAX_IGNORED_GUARD_POINTERS)
+    private var ignoredGuardPointerCount: Int = 0
 
     private var downTimeMs: Long = 0L
     private var downX: Float = 0f
@@ -97,6 +97,13 @@ class TouchInputController(
 
     fun isInsideWristGuard(x: Float, y: Float): Boolean =
         wristGuardRect?.contains(x, y) == true
+
+    fun isIgnoredGuardPointer(pointerId: Int): Boolean {
+        for (i in 0 until ignoredGuardPointerCount) {
+            if (ignoredGuardPointerIds[i] == pointerId) return true
+        }
+        return false
+    }
 
     fun onTouchEvent(event: MotionEvent): Boolean {
         val actionMasked = event.actionMasked
@@ -188,7 +195,7 @@ class TouchInputController(
                         )
                     }
 
-                    Mode.IDLE -> blockedPointerCount > 0
+                    Mode.IDLE -> ignoredGuardPointerCount > 0
                 }
             }
 
@@ -232,9 +239,9 @@ class TouchInputController(
         eventTime: Long,
         rawEvent: MotionEvent? = null,
     ): Boolean {
-        clearBlockedPointers()
+        clearIgnoredGuardPointers()
         if (isInsideWristGuard(x, y)) {
-            addBlockedPointer(pointerId)
+            addIgnoredGuardPointer(pointerId)
             mode = Mode.IDLE
             primaryPointerId = INVALID_POINTER_ID
             secondaryPointerId = INVALID_POINTER_ID
@@ -254,8 +261,8 @@ class TouchInputController(
         rawEvent: MotionEvent? = null,
     ): Boolean {
         // Strictly reject any secondary palm/wrist touch landing inside the Wrist Guard!
-        if (isInsideWristGuard(newX, newY)) {
-            addBlockedPointer(newPointerId)
+        if (isIgnoredGuardPointer(newPointerId) || isInsideWristGuard(newX, newY)) {
+            addIgnoredGuardPointer(newPointerId)
             return true
         }
 
@@ -349,7 +356,7 @@ class TouchInputController(
             }
 
             Mode.TWO_FINGER_NAV -> true
-            Mode.IDLE -> blockedPointerCount > 0
+            Mode.IDLE -> ignoredGuardPointerCount > 0
         }
     }
 
@@ -361,7 +368,7 @@ class TouchInputController(
         eventTime: Long,
         rawEvent: MotionEvent? = null,
     ): Boolean {
-        if (mode != Mode.TWO_FINGER_NAV) return blockedPointerCount > 0
+        if (mode != Mode.TWO_FINGER_NAV) return ignoredGuardPointerCount > 0
         if (zoomLocked && zoomLockBlocksPan) return true
         if (rawEvent != null) velocityTracker?.addMovement(rawEvent)
 
@@ -401,7 +408,7 @@ class TouchInputController(
         remainingY: Float?,
         eventTime: Long,
     ): Boolean {
-        if (removeBlockedPointer(upPointerId)) {
+        if (removeIgnoredGuardPointer(upPointerId)) {
             return true
         }
 
@@ -433,7 +440,7 @@ class TouchInputController(
     }
 
     fun onFinalUp(upPointerId: Int, eventTime: Long): Boolean {
-        val wasBlocked = removeBlockedPointer(upPointerId)
+        val wasBlocked = removeIgnoredGuardPointer(upPointerId)
         if (!wasBlocked && mode != Mode.IDLE) {
             finishActiveAction(eventTime, allowFling = true)
         }
@@ -555,35 +562,35 @@ class TouchInputController(
 
     private fun resetAllState() {
         resetActiveGestureOnly()
-        clearBlockedPointers()
+        clearIgnoredGuardPointers()
     }
 
-    private fun addBlockedPointer(pointerId: Int) {
-        for (i in 0 until blockedPointerCount) {
-            if (blockedPointerIds[i] == pointerId) return
+    private fun addIgnoredGuardPointer(pointerId: Int) {
+        for (i in 0 until ignoredGuardPointerCount) {
+            if (ignoredGuardPointerIds[i] == pointerId) return
         }
-        if (blockedPointerCount < MAX_BLOCKED_POINTERS) {
-            blockedPointerIds[blockedPointerCount++] = pointerId
+        if (ignoredGuardPointerCount < MAX_IGNORED_GUARD_POINTERS) {
+            ignoredGuardPointerIds[ignoredGuardPointerCount++] = pointerId
         }
     }
 
-    private fun removeBlockedPointer(pointerId: Int): Boolean {
-        for (i in 0 until blockedPointerCount) {
-            if (blockedPointerIds[i] == pointerId) {
-                blockedPointerIds[i] = blockedPointerIds[blockedPointerCount - 1]
-                blockedPointerCount--
+    private fun removeIgnoredGuardPointer(pointerId: Int): Boolean {
+        for (i in 0 until ignoredGuardPointerCount) {
+            if (ignoredGuardPointerIds[i] == pointerId) {
+                ignoredGuardPointerIds[i] = ignoredGuardPointerIds[ignoredGuardPointerCount - 1]
+                ignoredGuardPointerCount--
                 return true
             }
         }
         return false
     }
 
-    private fun clearBlockedPointers() {
-        blockedPointerCount = 0
+    private fun clearIgnoredGuardPointers() {
+        ignoredGuardPointerCount = 0
     }
 
     companion object {
         const val INVALID_POINTER_ID = MotionEvent.INVALID_POINTER_ID
-        private const val MAX_BLOCKED_POINTERS = 8
+        private const val MAX_IGNORED_GUARD_POINTERS = 8
     }
 }

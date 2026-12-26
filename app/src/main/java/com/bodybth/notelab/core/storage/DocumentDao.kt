@@ -11,14 +11,55 @@ interface DocumentDao {
     @Query("SELECT * FROM documents ORDER BY updatedAt DESC")
     fun observeAllDocuments(): Flow<List<DocumentEntity>>
 
+    @Query("SELECT * FROM documents ORDER BY updatedAt DESC")
+    suspend fun getAllOnce(): List<DocumentEntity>
+
+    @Query(
+        """
+        SELECT DISTINCT d.* FROM documents d
+        LEFT JOIN folders f ON d.folderId = f.id
+        LEFT JOIN document_tag_cross_ref ref ON d.id = ref.documentId
+        LEFT JOIN tags t ON ref.tagId = t.id
+        WHERE d.title LIKE '%' || :query || '%'
+           OR f.name LIKE '%' || :query || '%'
+           OR t.name LIKE '%' || :query || '%'
+        ORDER BY d.updatedAt DESC
+        """,
+    )
+    suspend fun searchDocuments(query: String): List<DocumentEntity>
+
     @Query("SELECT * FROM documents WHERE id = :documentId LIMIT 1")
     suspend fun getById(documentId: String): DocumentEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(document: DocumentEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(documents: List<DocumentEntity>)
+
     @Query("UPDATE documents SET title = :title, updatedAt = :updatedAt WHERE id = :documentId")
     suspend fun rename(documentId: String, title: String, updatedAt: Long)
+
+    @Query("UPDATE documents SET isFavorite = :isFavorite, updatedAt = :updatedAt WHERE id = :documentId")
+    suspend fun updateFavorite(documentId: String, isFavorite: Boolean, updatedAt: Long)
+
+    @Query("UPDATE documents SET folderId = :folderId, updatedAt = :updatedAt WHERE id = :documentId")
+    suspend fun moveToFolder(documentId: String, folderId: String?, updatedAt: Long)
+
+    @Query("UPDATE documents SET folderId = :targetFolderId, updatedAt = :updatedAt WHERE folderId = :sourceFolderId")
+    suspend fun moveAllFromFolder(sourceFolderId: String, targetFolderId: String?, updatedAt: Long)
+
+    @Query(
+        "UPDATE documents SET defaultTemplateType = :templateType, defaultPaperTint = :paperTint, " +
+            "defaultTemplateSpacing = :templateSpacing, updatedAt = :updatedAt WHERE id = :documentId",
+    )
+    suspend fun updateDefaultTemplate(
+        documentId: String,
+        templateType: Int,
+        paperTint: Int,
+        templateSpacing: Int,
+        updatedAt: Long,
+    )
 
     @Query(
         "UPDATE documents SET lastPageIndex = :pageIndex, lastViewportX = :viewportX, " +
@@ -58,4 +99,7 @@ interface DocumentDao {
 
     @Query("DELETE FROM documents WHERE id = :documentId")
     suspend fun deleteById(documentId: String)
+
+    @Query("DELETE FROM documents")
+    suspend fun deleteAll()
 }

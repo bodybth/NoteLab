@@ -27,8 +27,8 @@ import com.bodybth.notelab.core.pdf.PendingPdfImport
 import com.bodybth.notelab.feature.editor.EditorScreen
 import com.bodybth.notelab.feature.editor.EditorViewModel
 import com.bodybth.notelab.feature.editor.PdfImportDialog
-import com.bodybth.notelab.feature.home.HomeScreen
-import com.bodybth.notelab.feature.home.HomeViewModel
+import com.bodybth.notelab.feature.library.LibraryScreen
+import com.bodybth.notelab.feature.library.LibraryViewModel
 import com.bodybth.notelab.feature.settings.SettingsScreen
 import com.bodybth.notelab.ui.theme.NoteLabTheme
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -47,10 +47,11 @@ class MainActivity : ComponentActivity() {
             NoteLabTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     var activeDocumentId by rememberSaveable { mutableStateOf<String?>(null) }
-                    var showHomeSettings by rememberSaveable { mutableStateOf(false) }
+                    var showLibrarySettings by rememberSaveable { mutableStateOf(false) }
 
                     val pendingImportFromIntent by incomingPdfIntentFlow.collectAsStateWithLifecycle()
                     var pendingImportFromPicker by remember { mutableStateOf<PendingPdfImport?>(null) }
+                    var pendingImportTargetFolderId by remember { mutableStateOf<String?>(null) }
                     var isImportingPdf by remember { mutableStateOf(false) }
                     var importError by remember { mutableStateOf<String?>(null) }
                     val scope = rememberCoroutineScope()
@@ -69,9 +70,10 @@ class MainActivity : ComponentActivity() {
 
                     val docId = activeDocumentId
                     if (docId == null) {
-                        val homeViewModel: HomeViewModel = viewModel(
-                            factory = HomeViewModel.Factory(
+                        val libraryViewModel: LibraryViewModel = viewModel(
+                            factory = LibraryViewModel.Factory(
                                 noteRepository = container.noteRepository,
+                                preferencesRepository = container.preferencesRepository,
                                 pdfExportManager = container.pdfExportManager,
                             ),
                         )
@@ -79,21 +81,22 @@ class MainActivity : ComponentActivity() {
                             .collectAsStateWithLifecycle(initialValue = UserSettings())
 
                         Box(modifier = Modifier.fillMaxSize()) {
-                            HomeScreen(
-                                viewModel = homeViewModel,
+                            LibraryScreen(
+                                viewModel = libraryViewModel,
                                 onOpenDocument = { id ->
-                                    showHomeSettings = false
+                                    showLibrarySettings = false
                                     activeDocumentId = id
                                 },
-                                onRequestImportPdf = {
+                                onRequestImportPdf = { targetFolderId ->
+                                    pendingImportTargetFolderId = targetFolderId
                                     pdfPickerLauncher.launch(arrayOf("application/pdf"))
                                 },
-                                onOpenSettings = { showHomeSettings = true },
+                                onOpenSettings = { showLibrarySettings = true },
                             )
 
-                            if (showHomeSettings) {
+                            if (showLibrarySettings) {
                                 BackHandler {
-                                    showHomeSettings = false
+                                    showLibrarySettings = false
                                 }
                                 SettingsScreen(
                                     settings = settings,
@@ -103,9 +106,13 @@ class MainActivity : ComponentActivity() {
                                             container.preferencesRepository.updateSettings(transform)
                                         }
                                     },
+                                    localBackupManager = container.localBackupManager,
+                                    onBackupRestored = {
+                                        // Library observes Room reactively, so restored data appears immediately
+                                    },
                                     onRunStressTest = null,
                                     onClearTileCache = null,
-                                    onClose = { showHomeSettings = false },
+                                    onClose = { showLibrarySettings = false },
                                 )
                             }
                         }
@@ -133,7 +140,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    // Global PDF Import Dialog (works for both Home Import button AND PdfLab Open With / Share)
+                    // Global PDF Import Dialog (works for both Library Import AND PdfLab Open With / Share)
                     val activePendingImport = pendingImportFromIntent ?: pendingImportFromPicker
                     if (activePendingImport != null) {
                         PdfImportDialog(
@@ -143,17 +150,20 @@ class MainActivity : ComponentActivity() {
                             onConfirm = { title, mode ->
                                 isImportingPdf = true
                                 importError = null
+                                val folderForImport = if (pendingImportFromIntent != null) null else pendingImportTargetFolderId
                                 scope.launch {
                                     val result = container.pdfImportManager.importNewPdfDocument(
                                         uri = activePendingImport.uri,
                                         title = title,
                                         requestedMode = mode,
+                                        folderId = folderForImport,
                                     )
                                     isImportingPdf = false
                                     result.onSuccess { doc ->
                                         incomingPdfIntentFlow.value = null
                                         pendingImportFromPicker = null
-                                        showHomeSettings = false
+                                        pendingImportTargetFolderId = null
+                                        showLibrarySettings = false
                                         activeDocumentId = doc.id
                                     }.onFailure { err ->
                                         importError = err.message ?: "Failed to import PDF"
@@ -163,6 +173,7 @@ class MainActivity : ComponentActivity() {
                             onDismiss = {
                                 incomingPdfIntentFlow.value = null
                                 pendingImportFromPicker = null
+                                pendingImportTargetFolderId = null
                                 importError = null
                             },
                         )

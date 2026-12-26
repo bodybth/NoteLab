@@ -10,6 +10,7 @@ import com.bodybth.notelab.core.storage.NoteLabDatabase
 import com.bodybth.notelab.core.storage.NoteRepository
 import com.bodybth.notelab.core.storage.PageStorageManager
 import com.bodybth.notelab.core.storage.PreferencesRepository
+import com.bodybth.notelab.core.storage.backup.LocalBackupManager
 import java.io.File
 
 /**
@@ -35,6 +36,8 @@ class AppContainer(context: Context) {
         NoteRepository(
             documentDao = database.documentDao(),
             pageMetaDao = database.pageMetaDao(),
+            folderDao = database.folderDao(),
+            tagDao = database.tagDao(),
             pageStorage = pageStorageManager,
             internalPdfsDir = internalPdfsDir,
         )
@@ -70,6 +73,16 @@ class AppContainer(context: Context) {
             context = appContext,
             pageStorage = pageStorageManager,
             pdfController = pdfDocumentController,
+        )
+    }
+
+    val localBackupManager: LocalBackupManager by lazy {
+        LocalBackupManager(
+            context = appContext,
+            database = database,
+            pageStorage = pageStorageManager,
+            preferencesRepository = preferencesRepository,
+            internalPdfsDir = internalPdfsDir,
         )
     }
 }

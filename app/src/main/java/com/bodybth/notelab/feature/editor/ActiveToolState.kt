@@ -40,6 +40,9 @@ enum class ActivePopover {
     ADD_PAGE,
     DOCUMENT_OVERVIEW,
     JUMP_TO_PAGE,
+    CHANGE_TEMPLATE,
+    CHANGE_DEFAULT_TEMPLATE,
+    DELETED_PAGES,
     EXPORT,
 }
 
@@ -47,6 +50,7 @@ data class EditorUiState(
     val isLoading: Boolean = true,
     val document: Document? = null,
     val pages: List<VirtualPage> = emptyList(),
+    val deletedPages: List<VirtualPage> = emptyList(),
     val currentPageIndex: Int = 0,
     val loadedInfiniteSnapshot: PageSnapshot? = null,
     val loadVersion: Int = 0,

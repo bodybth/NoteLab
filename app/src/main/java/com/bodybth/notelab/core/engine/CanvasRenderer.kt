@@ -45,6 +45,7 @@ class ActiveStrokeState {
     var widthWorld: Float = 3.5f
     var opacity: Float = 1.0f
     var softness: Float = 0f
+    var isDarkPaper: Boolean = false
     val pointBuffer: FloatPointBuffer = FloatPointBuffer(512)
 }
 
@@ -113,6 +114,7 @@ class StandardDualLayerRenderer(
     memoryGovernor: MemoryGovernor,
 ) : CanvasRenderer {
     private val paintHelper = StrokePaintHelper()
+    private val templateRenderer = TemplateRenderer()
     private val tileCache = TileCache(memoryGovernor, paintHelper)
 
     private val srcRect = Rect(0, 0, TileCache.TILE_SIZE_PX, TileCache.TILE_SIZE_PX)
@@ -278,18 +280,33 @@ class StandardDualLayerRenderer(
             val lp = visiblePagesScratch[pIdx]
             val page = lp.page
 
-            // 1. Draw full page sheet (including expanded margins) in screen coordinates
             val sheetLeft = viewport.worldToScreenX(lp.docBounds.left)
             val sheetTop = viewport.worldToScreenY(lp.docBounds.top)
             val sheetRight = viewport.worldToScreenX(lp.docBounds.right)
             val sheetBottom = viewport.worldToScreenY(lp.docBounds.bottom)
-            canvas.drawRect(sheetLeft, sheetTop, sheetRight, sheetBottom, paperPaint)
-            canvas.drawRect(sheetLeft, sheetTop, sheetRight, sheetBottom, pageShadowBorderPaint)
 
-            // 2. Render visible viewport-only PDF tiles clipped to original PDF content area [0..cw, 0..ch]
             val pdfSource = page.pdfSourcePath ?: primaryPdfSource
             val pdfPageIdx = page.pdfSourcePageIndex
-            if (pdfSource != null && pdfPageIdx != null && pdfTileCache != null) {
+            val isPdfBacked = pdfSource != null && pdfPageIdx != null && pdfTileCache != null
+            val pageDarkInkMode = if (isPdfBacked) smartDarkMode else page.paperTint.isDark
+
+            // 1. Draw full page sheet (including expanded margins) in screen coordinates
+            if (isPdfBacked) {
+                canvas.drawRect(sheetLeft, sheetTop, sheetRight, sheetBottom, paperPaint)
+            } else {
+                templateRenderer.drawPaperFill(
+                    canvas = canvas,
+                    left = sheetLeft,
+                    top = sheetTop,
+                    right = sheetRight,
+                    bottom = sheetBottom,
+                    paperTint = page.paperTint,
+                )
+            }
+            canvas.drawRect(sheetLeft, sheetTop, sheetRight, sheetBottom, pageShadowBorderPaint)
+
+            // 2. Render page content: PDF tiles for PDF pages, or procedural vector template for Notebook/inserted pages
+            if (isPdfBacked) {
                 val clipLeft = max(lp.contentDocBounds.left, viewDocLeft)
                 val clipTop = max(lp.contentDocBounds.top, viewDocTop)
                 val clipRight = min(lp.contentDocBounds.right, viewDocRight)
@@ -324,10 +341,10 @@ class StandardDualLayerRenderer(
                             val tScreenTop = viewport.worldToScreenY(lp.localToDocY(tLocalTop))
                             val tScreenBottom = viewport.worldToScreenY(lp.localToDocY(tLocalBottom))
 
-                            val tileBmp = pdfTileCache.getOrRequestTile(
-                                sourceUriOrPath = pdfSource,
+                            val tileBmp = pdfTileCache!!.getOrRequestTile(
+                                sourceUriOrPath = pdfSource!!,
                                 pageId = page.id,
-                                pdfPageIndex = pdfPageIdx,
+                                pdfPageIndex = pdfPageIdx!!,
                                 rotationDegrees = page.rotation,
                                 lodIndex = lodIndex,
                                 tileX = tx,
@@ -351,9 +368,30 @@ class StandardDualLayerRenderer(
                     }
                     canvas.restore()
                 }
+            } else {
+                // Procedural vector template drawn directly on hardware canvas (zero bitmap RAM)
+                canvas.save()
+                canvas.clipRect(
+                    viewport.worldToScreenX(lp.contentDocBounds.left),
+                    viewport.worldToScreenY(lp.contentDocBounds.top),
+                    viewport.worldToScreenX(lp.contentDocBounds.right),
+                    viewport.worldToScreenY(lp.contentDocBounds.bottom),
+                )
+                canvas.scale(viewport.zoom, viewport.zoom)
+                canvas.translate(lp.originDocX - viewport.viewportX, lp.originDocY - viewport.viewportY)
+                templateRenderer.drawTemplateLinesWorld(
+                    canvas = canvas,
+                    contentWidth = lp.contentWidth,
+                    contentHeight = lp.contentHeight,
+                    templateType = page.templateType,
+                    paperTint = page.paperTint,
+                    spacing = page.templateSpacing,
+                    zoom = viewport.zoom,
+                )
+                canvas.restore()
             }
 
-            // 3. Draw subtle dashed boundary around original PDF edge if expanded margins exist
+            // 3. Draw subtle dashed boundary around original page edge if expanded margins exist
             if (page.margins.hasAnyMargin) {
                 canvas.drawRect(
                     viewport.worldToScreenX(lp.contentDocBounds.left),
@@ -391,7 +429,7 @@ class StandardDualLayerRenderer(
                             canvas = canvas,
                             path = pageStrokePath,
                             stroke = stroke,
-                            darkPdfMode = smartDarkMode,
+                            darkPdfMode = pageDarkInkMode,
                         )
                     }
                     canvas.restore()
@@ -401,7 +439,7 @@ class StandardDualLayerRenderer(
         }
 
         // 5. Active Layer: live in-progress stroke directly on HW View Canvas
-        drawActiveStroke(canvas, viewport, activeStroke, darkPdfMode = smartDarkMode)
+        drawActiveStroke(canvas, viewport, activeStroke, darkPdfMode = activeStroke.isDarkPaper)
         drawEraserCursor(canvas, eraserCursor)
 
         statsOut.totalStrokes = totalLoadedStrokes

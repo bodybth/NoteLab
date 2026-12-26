@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.BorderColor
 import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Dock
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.IosShare
@@ -83,9 +84,12 @@ import com.bodybth.notelab.core.model.ToolType
 @Composable
 fun MainToolbar(
     title: String,
+    isMultiPageDocument: Boolean,
     isPdfDocument: Boolean,
+    isCurrentPagePdfBacked: Boolean,
     currentPageNumber: Int,
     totalPageCount: Int,
+    deletedPagesCount: Int,
     isCurrentPageBookmarked: Boolean,
     browsingMode: BrowsingMode,
     smartDarkMode: Boolean,
@@ -108,6 +112,9 @@ fun MainToolbar(
     onOpenOverview: () -> Unit,
     onOpenPageMargins: () -> Unit,
     onOpenAddPage: () -> Unit,
+    onOpenChangeTemplate: () -> Unit,
+    onOpenChangeDefaultTemplate: () -> Unit,
+    onOpenDeletedPages: () -> Unit,
     onToggleBookmark: () -> Unit,
     onSelectBrowsingMode: (BrowsingMode) -> Unit,
     onToggleSmartDarkMode: () -> Unit,
@@ -137,7 +144,7 @@ fun MainToolbar(
                 expanded = moreMenuExpanded,
                 onDismissRequest = { moreMenuExpanded = false },
             ) {
-                if (isPdfDocument) {
+                if (isMultiPageDocument) {
                     DropdownMenuItem(
                         text = { Text("Document Overview (Grid)") },
                         leadingIcon = { Icon(Icons.Filled.GridView, contentDescription = null) },
@@ -169,6 +176,32 @@ fun MainToolbar(
                     )
                     HorizontalDivider()
                     DropdownMenuItem(
+                        text = { Text("Add Page") },
+                        leadingIcon = { Icon(Icons.Filled.AddBox, contentDescription = null) },
+                        onClick = {
+                            moreMenuExpanded = false
+                            onOpenAddPage()
+                        },
+                    )
+                    if (!isCurrentPagePdfBacked) {
+                        DropdownMenuItem(
+                            text = { Text("Change Template (This Page)") },
+                            leadingIcon = { Icon(Icons.Filled.GridView, contentDescription = null) },
+                            onClick = {
+                                moreMenuExpanded = false
+                                onOpenChangeTemplate()
+                            },
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text("Change New Page Template") },
+                        leadingIcon = { Icon(Icons.Filled.AddBox, contentDescription = null) },
+                        onClick = {
+                            moreMenuExpanded = false
+                            onOpenChangeDefaultTemplate()
+                        },
+                    )
+                    DropdownMenuItem(
                         text = { Text("Page Margins") },
                         leadingIcon = { Icon(Icons.Filled.Margin, contentDescription = null) },
                         onClick = {
@@ -177,11 +210,15 @@ fun MainToolbar(
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text("Add Page") },
-                        leadingIcon = { Icon(Icons.Filled.AddBox, contentDescription = null) },
+                        text = {
+                            Text(
+                                if (deletedPagesCount > 0) "Deleted Pages ($deletedPagesCount)" else "Deleted Pages",
+                            )
+                        },
+                        leadingIcon = { Icon(Icons.Filled.DeleteOutline, contentDescription = null) },
                         onClick = {
                             moreMenuExpanded = false
-                            onOpenAddPage()
+                            onOpenDeletedPages()
                         },
                     )
                     HorizontalDivider()
@@ -224,15 +261,17 @@ fun MainToolbar(
                             onSelectBrowsingMode(BrowsingMode.TWO_PAGE_SPREAD)
                         },
                     )
-                    HorizontalDivider()
-                    DropdownMenuItem(
-                        text = { Text("Smart Dark Mode (PDF)" + if (smartDarkMode) " ✓" else "") },
-                        leadingIcon = { Icon(Icons.Filled.DarkMode, contentDescription = null) },
-                        onClick = {
-                            moreMenuExpanded = false
-                            onToggleSmartDarkMode()
-                        },
-                    )
+                    if (isPdfDocument) {
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            text = { Text("Smart Dark Mode (PDF)" + if (smartDarkMode) " ✓" else "") },
+                            leadingIcon = { Icon(Icons.Filled.DarkMode, contentDescription = null) },
+                            onClick = {
+                                moreMenuExpanded = false
+                                onToggleSmartDarkMode()
+                            },
+                        )
+                    }
                     HorizontalDivider()
                 }
                 DropdownMenuItem(
@@ -292,7 +331,7 @@ fun MainToolbar(
                             .clickable(onClick = onTitleClick)
                             .padding(horizontal = 6.dp, vertical = 6.dp),
                     )
-                    if (isPdfDocument) {
+                    if (isMultiPageDocument) {
                         Surface(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(10.dp))
@@ -365,7 +404,7 @@ fun MainToolbar(
                         contentDescription = "Back",
                         onClick = onBack,
                     )
-                    if (isPdfDocument) {
+                    if (isMultiPageDocument) {
                         Surface(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))

@@ -124,11 +124,72 @@ class PageStorageManager(
         }
     }
 
+    val rootDir: File get() = pagesDir
+
     suspend fun deletePageFiles(pageId: String) = withContext(ioDispatcher) {
         pendingCompactions.remove(pageId)?.cancel()
         snapshotFile(pageId).delete()
         tempSnapshotFile(pageId).delete()
         walFile(pageId).delete()
+    }
+
+    /**
+     * Forces compaction of every pending `.wal` journal in [pagesDir] so all `.nl` snapshots
+     * on disk are 100% up-to-date before creating a backup archive.
+     */
+    suspend fun flushAllPendingWals(): Int = withContext(ioDispatcher) {
+        val pendingJobs = pendingCompactions.values.toList()
+        pendingCompactions.clear()
+        for (job in pendingJobs) {
+            job.cancel()
+        }
+        val walFiles = pagesDir.listFiles { _, name ->
+            name.startsWith("page_") && name.endsWith(".wal")
+        } ?: return@withContext 0
+
+        var compacted = 0
+        for (wal in walFiles) {
+            if (!wal.exists() || wal.length() == 0L) {
+                wal.delete()
+                continue
+            }
+            val pageId = wal.name.removePrefix("page_").removeSuffix(".wal")
+            if (pageId.isBlank()) continue
+            val snap = loadPageDirect(pageId)
+            compactPageInternal(snap)
+            compacted++
+        }
+        compacted
+    }
+
+    private fun loadPageDirect(pageId: String): PageSnapshot {
+        val snapFile = snapshotFile(pageId)
+        val wal = walFile(pageId)
+        var layers: List<Layer> = listOf(Layer.createDefault(pageId))
+        val orderedElements = LinkedHashMap<String, Element>()
+
+        if (snapFile.exists() && snapFile.length() > 0L) {
+            try {
+                FileInputStream(snapFile).use { fis ->
+                    val loaded = PageBinarySerializer.readSnapshot(fis)
+                    if (loaded.layers.isNotEmpty()) {
+                        layers = loaded.layers
+                    }
+                    for (element in loaded.elements) {
+                        orderedElements[element.id] = element
+                    }
+                }
+            } catch (_: IOException) {
+            }
+        }
+        if (wal.exists() && wal.length() > 0L) {
+            WalJournal.replayInto(wal, orderedElements)
+        }
+        return PageSnapshot(
+            pageId = pageId,
+            layers = layers,
+            elements = orderedElements.values.toList(),
+        )
     }
 
     fun close() {

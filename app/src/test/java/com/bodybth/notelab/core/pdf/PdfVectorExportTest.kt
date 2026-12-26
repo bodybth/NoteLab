@@ -91,4 +91,60 @@ class PdfVectorExportTest {
             assertEquals(totalH, box.height, 0.5f)
         }
     }
+
+    @Test
+    fun vectorNotebookTemplateExportProducesValidMultiPagePdfWithGridAndIsometricTemplates() {
+        val gridPage = VirtualPage(
+            id = "nb_grid",
+            documentId = "doc_nb",
+            orderIndex = 0,
+            width = 595f,
+            height = 842f,
+            isInfinite = false,
+            templateType = com.bodybth.notelab.core.model.PageTemplateType.GRID,
+            paperTint = com.bodybth.notelab.core.model.PaperTint.WARM_CREAM,
+            templateSpacing = com.bodybth.notelab.core.model.TemplateSpacing.MEDIUM,
+        )
+        val isoPage = VirtualPage(
+            id = "nb_iso",
+            documentId = "doc_nb",
+            orderIndex = 1,
+            width = 842f,
+            height = 595f,
+            isInfinite = false,
+            templateType = com.bodybth.notelab.core.model.PageTemplateType.ISOMETRIC,
+            paperTint = com.bodybth.notelab.core.model.PaperTint.SOFT_DARK,
+            templateSpacing = com.bodybth.notelab.core.model.TemplateSpacing.NARROW,
+        )
+        val stroke = StrokeElement(
+            id = "nb_s1",
+            layerId = "l1",
+            toolType = ToolType.PEN,
+            colorArgb = 0xFF1565C0.toInt(),
+            widthWorld = 3.5f,
+            opacity = 1f,
+            points = floatArrayOf(40f, 40f, 180f, 160f, 320f, 240f),
+        )
+
+        val outFile = File(tempFolder.root, "notebook_templates_export.pdf")
+        PDDocument(MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+            for (page in listOf(gridPage, isoPage)) {
+                val pdPage = PDPage(PDRectangle(PageGeometry.totalWidth(page), PageGeometry.totalHeight(page)))
+                doc.addPage(pdPage)
+                PDPageContentStream(doc, pdPage).use { cs ->
+                    PdfVectorTemplateWriter.fillPaperBackground(cs, page)
+                    PdfVectorTemplateWriter.writeTemplate(cs, page)
+                    PdfVectorStrokeWriter.writeStrokes(cs, page, listOf(stroke))
+                }
+            }
+            doc.save(outFile)
+        }
+
+        assertTrue("Notebook PDF must be non-empty", outFile.exists() && outFile.length() > 1_000L)
+        PDDocument.load(outFile, MemoryUsageSetting.setupTempFileOnly()).use { reloaded ->
+            assertEquals(2, reloaded.numberOfPages)
+            assertEquals(595f, reloaded.getPage(0).mediaBox.width, 0.5f)
+            assertEquals(842f, reloaded.getPage(1).mediaBox.width, 0.5f)
+        }
+    }
 }

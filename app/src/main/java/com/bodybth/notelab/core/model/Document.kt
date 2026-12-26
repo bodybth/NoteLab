@@ -11,15 +11,91 @@ enum class DocumentMode(val code: Int) {
     }
 }
 
-enum class PageTemplateType(val code: Int) {
-    BLANK(0),
-    RULED(1),
-    GRID(2),
-    DOT_GRID(3);
+enum class PageTemplateType(val code: Int, val displayName: String) {
+    BLANK(0, "Blank"),
+    LINED(1, "Lined"),
+    GRID(2, "Grid"),
+    CORNELL(3, "Cornell"),
+    ISOMETRIC(4, "Isometric");
 
     companion object {
         fun fromCode(code: Int): PageTemplateType =
             entries.firstOrNull { it.code == code } ?: BLANK
+    }
+}
+
+enum class PaperSize(
+    val code: Int,
+    val displayName: String,
+    val widthPt: Float,
+    val heightPt: Float,
+) {
+    A4_PORTRAIT(0, "A4 Portrait", 595f, 842f),
+    A4_LANDSCAPE(1, "A4 Landscape", 842f, 595f),
+    WIDE_16_9(2, "16:9 Wide", 960f, 540f),
+    LETTER(3, "Letter", 612f, 792f);
+
+    companion object {
+        fun fromCode(code: Int): PaperSize =
+            entries.firstOrNull { it.code == code } ?: A4_PORTRAIT
+    }
+}
+
+enum class PaperTint(
+    val code: Int,
+    val displayName: String,
+    val backgroundArgb: Int,
+    val minorLineArgb: Int,
+    val majorLineArgb: Int,
+    val marginLineArgb: Int,
+    val isDark: Boolean,
+) {
+    PURE_WHITE(
+        code = 0,
+        displayName = "Pure White",
+        backgroundArgb = 0xFFFFFFFF.toInt(),
+        minorLineArgb = 0xFFDCE4EE.toInt(),
+        majorLineArgb = 0xFFB5C4D8.toInt(),
+        marginLineArgb = 0xFFE5989B.toInt(),
+        isDark = false,
+    ),
+    WARM_CREAM(
+        code = 1,
+        displayName = "Warm Cream",
+        backgroundArgb = 0xFFFAF5E8.toInt(),
+        minorLineArgb = 0xFFE4DBC6.toInt(),
+        majorLineArgb = 0xFFCBC0A4.toInt(),
+        marginLineArgb = 0xFFDF9A92.toInt(),
+        isDark = false,
+    ),
+    SOFT_DARK(
+        code = 2,
+        displayName = "Soft Dark",
+        backgroundArgb = 0xFF1C1F26.toInt(),
+        minorLineArgb = 0xFF2D3340.toInt(),
+        majorLineArgb = 0xFF424B5E.toInt(),
+        marginLineArgb = 0xFF7D454B.toInt(),
+        isDark = true,
+    );
+
+    companion object {
+        fun fromCode(code: Int): PaperTint =
+            entries.firstOrNull { it.code == code } ?: PURE_WHITE
+    }
+}
+
+enum class TemplateSpacing(
+    val code: Int,
+    val displayName: String,
+    val spacingPt: Float,
+) {
+    NARROW(0, "Narrow", 20f),
+    MEDIUM(1, "Medium", 28f),
+    WIDE(2, "Wide", 36f);
+
+    companion object {
+        fun fromCode(code: Int): TemplateSpacing =
+            entries.firstOrNull { it.code == code } ?: MEDIUM
     }
 }
 
@@ -60,4 +136,10 @@ data class Document(
     val pageCount: Int = 1,
     val browsingMode: BrowsingMode = BrowsingMode.VERTICAL_CONTINUOUS,
     val smartDarkMode: Boolean = false,
+    val isFavorite: Boolean = false,
+    val defaultTemplateType: PageTemplateType = PageTemplateType.BLANK,
+    val defaultPaperTint: PaperTint = PaperTint.PURE_WHITE,
+    val defaultTemplateSpacing: TemplateSpacing = TemplateSpacing.MEDIUM,
+    val defaultPageWidth: Float = PaperSize.A4_PORTRAIT.widthPt,
+    val defaultPageHeight: Float = PaperSize.A4_PORTRAIT.heightPt,
 )

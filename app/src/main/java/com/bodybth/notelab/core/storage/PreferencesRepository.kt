@@ -13,12 +13,19 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.bodybth.notelab.core.model.BrushConfig
 import com.bodybth.notelab.core.model.DockEdge
 import com.bodybth.notelab.core.model.DockOrientation
+import com.bodybth.notelab.core.model.LibrarySortOrder
+import com.bodybth.notelab.core.model.LibraryViewMode
+import com.bodybth.notelab.core.model.PageTemplateType
+import com.bodybth.notelab.core.model.PaperSize
+import com.bodybth.notelab.core.model.PaperTint
 import com.bodybth.notelab.core.model.PdfRenderQuality
 import com.bodybth.notelab.core.model.PenPreset
+import com.bodybth.notelab.core.model.TemplateSpacing
 import com.bodybth.notelab.core.model.ToolType
 import com.bodybth.notelab.core.model.UserSettings
 import com.bodybth.notelab.core.model.WristGuardEdge
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
@@ -36,6 +43,26 @@ class PreferencesRepository(context: Context) {
             PenPreset.defaults()
         } else {
             decodePresets(raw).ifEmpty { PenPreset.defaults() }
+        }
+    }
+
+    suspend fun getCurrentSettingsOnce(): UserSettings = settingsFlow.first()
+
+    suspend fun getCurrentPresetsOnce(): List<PenPreset> = penPresetsFlow.first()
+
+    suspend fun recordRecentTemplate(template: PageTemplateType) {
+        updateSettings { s ->
+            val updated = (listOf(template) + s.recentTemplates.filterNot { it == template }).take(5)
+            s.copy(recentTemplates = updated)
+        }
+    }
+
+    suspend fun restoreBackupPreferences(settings: UserSettings?, presets: List<PenPreset>?) {
+        if (settings != null) {
+            updateSettings { settings }
+        }
+        if (!presets.isNullOrEmpty()) {
+            savePresets(presets)
         }
     }
 
@@ -62,6 +89,16 @@ class PreferencesRepository(context: Context) {
             prefs[KEY_MAX_ZOOM] = next.maxZoom
             prefs[KEY_SHOW_PERF_OVERLAY] = next.showPerformanceOverlay
             prefs[KEY_PDF_RENDER_QUALITY] = next.pdfRenderQuality.name
+
+            prefs[KEY_QUICK_NOTE_SIZE] = next.quickNotePaperSize.code
+            prefs[KEY_QUICK_NOTE_TEMPLATE] = next.quickNoteTemplate.code
+            prefs[KEY_QUICK_NOTE_TINT] = next.quickNotePaperTint.code
+            prefs[KEY_QUICK_NOTE_SPACING] = next.quickNoteSpacing.code
+            prefs[KEY_SLIDE_TO_ADD_PAGE] = next.slideToAddNewPage
+            prefs[KEY_AUTO_ADD_PAGE] = next.autoAddPageAtBottom
+            prefs[KEY_RECENT_TEMPLATES] = next.recentTemplates.joinToString(",") { it.code.toString() }
+            prefs[KEY_LIBRARY_SORT_ORDER] = next.librarySortOrder.name
+            prefs[KEY_LIBRARY_VIEW_MODE] = next.libraryViewMode.name
 
             prefs[KEY_PEN_COLOR] = next.penConfig.colorArgb
             prefs[KEY_PEN_WIDTH] = next.penConfig.widthPx
@@ -119,6 +156,23 @@ class PreferencesRepository(context: Context) {
             pdfRenderQuality = prefs[KEY_PDF_RENDER_QUALITY]
                 ?.let { runCatching { PdfRenderQuality.valueOf(it) }.getOrNull() }
                 ?: defaults.pdfRenderQuality,
+            quickNotePaperSize = prefs[KEY_QUICK_NOTE_SIZE]?.let { PaperSize.fromCode(it) }
+                ?: defaults.quickNotePaperSize,
+            quickNoteTemplate = prefs[KEY_QUICK_NOTE_TEMPLATE]?.let { PageTemplateType.fromCode(it) }
+                ?: defaults.quickNoteTemplate,
+            quickNotePaperTint = prefs[KEY_QUICK_NOTE_TINT]?.let { PaperTint.fromCode(it) }
+                ?: defaults.quickNotePaperTint,
+            quickNoteSpacing = prefs[KEY_QUICK_NOTE_SPACING]?.let { TemplateSpacing.fromCode(it) }
+                ?: defaults.quickNoteSpacing,
+            slideToAddNewPage = prefs[KEY_SLIDE_TO_ADD_PAGE] ?: defaults.slideToAddNewPage,
+            autoAddPageAtBottom = prefs[KEY_AUTO_ADD_PAGE] ?: defaults.autoAddPageAtBottom,
+            recentTemplates = decodeRecentTemplates(prefs[KEY_RECENT_TEMPLATES]) ?: defaults.recentTemplates,
+            librarySortOrder = prefs[KEY_LIBRARY_SORT_ORDER]
+                ?.let { runCatching { LibrarySortOrder.valueOf(it) }.getOrNull() }
+                ?: defaults.librarySortOrder,
+            libraryViewMode = prefs[KEY_LIBRARY_VIEW_MODE]
+                ?.let { runCatching { LibraryViewMode.valueOf(it) }.getOrNull() }
+                ?: defaults.libraryViewMode,
             penConfig = BrushConfig(
                 toolType = ToolType.PEN,
                 colorArgb = prefs[KEY_PEN_COLOR] ?: defaults.penConfig.colorArgb,
@@ -147,6 +201,12 @@ class PreferencesRepository(context: Context) {
             recentColors = decodeColorList(prefs[KEY_RECENT_COLORS]) ?: defaults.recentColors,
             favoriteColors = decodeColorList(prefs[KEY_FAVORITE_COLORS]) ?: defaults.favoriteColors,
         )
+    }
+
+    private fun decodeRecentTemplates(raw: String?): List<PageTemplateType>? {
+        if (raw == null) return null
+        if (raw.isBlank()) return emptyList()
+        return raw.split(",").mapNotNull { it.toIntOrNull()?.let { c -> PageTemplateType.fromCode(c) } }
     }
 
     private fun encodeColorList(colors: List<Int>): String =
@@ -220,6 +280,16 @@ class PreferencesRepository(context: Context) {
         private val KEY_MAX_ZOOM = floatPreferencesKey("max_zoom")
         private val KEY_SHOW_PERF_OVERLAY = booleanPreferencesKey("show_perf_overlay")
         private val KEY_PDF_RENDER_QUALITY = stringPreferencesKey("pdf_render_quality")
+
+        private val KEY_QUICK_NOTE_SIZE = intPreferencesKey("quick_note_size")
+        private val KEY_QUICK_NOTE_TEMPLATE = intPreferencesKey("quick_note_template")
+        private val KEY_QUICK_NOTE_TINT = intPreferencesKey("quick_note_tint")
+        private val KEY_QUICK_NOTE_SPACING = intPreferencesKey("quick_note_spacing")
+        private val KEY_SLIDE_TO_ADD_PAGE = booleanPreferencesKey("slide_to_add_page")
+        private val KEY_AUTO_ADD_PAGE = booleanPreferencesKey("auto_add_page")
+        private val KEY_RECENT_TEMPLATES = stringPreferencesKey("recent_templates")
+        private val KEY_LIBRARY_SORT_ORDER = stringPreferencesKey("library_sort_order")
+        private val KEY_LIBRARY_VIEW_MODE = stringPreferencesKey("library_view_mode")
 
         private val KEY_PEN_COLOR = intPreferencesKey("pen_color")
         private val KEY_PEN_WIDTH = floatPreferencesKey("pen_width")

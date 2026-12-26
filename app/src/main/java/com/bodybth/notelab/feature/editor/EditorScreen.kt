@@ -226,6 +226,7 @@ fun EditorScreen(
                 initialViewportX = doc.lastViewportX,
                 initialViewportY = doc.lastViewportY,
                 initialZoom = doc.lastZoom,
+                isNotebookMode = doc.mode == DocumentMode.NOTEBOOK,
             )
         }
         viewModel.registerSnapshotProviders(
@@ -253,14 +254,18 @@ fun EditorScreen(
     }
 
     val isPdfDoc = uiState.document?.mode == DocumentMode.PDF
+    val isMultiPageDoc = uiState.document?.mode != DocumentMode.INFINITE_CANVAS
     val toolbarEdge = uiState.settings.toolbarEdge
 
     val toolbarContent: @Composable () -> Unit = {
         MainToolbar(
             title = uiState.document?.title ?: "Untitled Canvas",
+            isMultiPageDocument = isMultiPageDoc,
             isPdfDocument = isPdfDoc,
+            isCurrentPagePdfBacked = uiState.currentPage?.isPdfPage == true,
             currentPageNumber = (uiState.currentPageIndex + 1).coerceIn(1, uiState.pages.size.coerceAtLeast(1)),
             totalPageCount = uiState.pages.size.coerceAtLeast(1),
+            deletedPagesCount = uiState.deletedPages.size,
             isCurrentPageBookmarked = uiState.currentPage?.isBookmarked == true,
             browsingMode = uiState.document?.browsingMode ?: BrowsingMode.VERTICAL_CONTINUOUS,
             smartDarkMode = uiState.document?.smartDarkMode == true,
@@ -294,6 +299,9 @@ fun EditorScreen(
                 externalAddPdfCount = 0
                 viewModel.openPopover(ActivePopover.ADD_PAGE)
             },
+            onOpenChangeTemplate = { viewModel.openPopover(ActivePopover.CHANGE_TEMPLATE) },
+            onOpenChangeDefaultTemplate = { viewModel.openPopover(ActivePopover.CHANGE_DEFAULT_TEMPLATE) },
+            onOpenDeletedPages = { viewModel.openPopover(ActivePopover.DELETED_PAGES) },
             onToggleBookmark = {
                 uiState.currentPage?.let { viewModel.toggleBookmark(it.id) }
             },
@@ -350,6 +358,10 @@ fun EditorScreen(
 
                                 override fun onPdfSourceMissing(sourceUriOrPath: String) {
                                     viewModel.onPdfSourceMissing()
+                                }
+
+                                override fun onAutoAppendNewPage() {
+                                    viewModel.autoAppendNewPage()
                                 }
                             },
                         )
@@ -503,10 +515,11 @@ fun EditorScreen(
             }
         }
 
-        // Document Overview Grid Overlay
-        if (uiState.activePopover == ActivePopover.DOCUMENT_OVERVIEW && isPdfDoc) {
+        // Document Overview Grid Overlay (PDF & Traditional Notebook)
+        if (uiState.activePopover == ActivePopover.DOCUMENT_OVERVIEW && isMultiPageDoc) {
             DocumentOverviewScreen(
                 pages = uiState.pages,
+                deletedPagesCount = uiState.deletedPages.size,
                 currentPageIndex = uiState.currentPageIndex,
                 primaryPdfSource = uiState.document?.pdfSourceUri,
                 pdfController = viewModel.pdfController,
@@ -524,6 +537,20 @@ fun EditorScreen(
                     externalAddPdfCount = 0
                     viewModel.openPopover(ActivePopover.ADD_PAGE)
                 },
+                onOpenDeletedPages = { viewModel.openPopover(ActivePopover.DELETED_PAGES) },
+                onClose = viewModel::dismissPopovers,
+            )
+        }
+
+        // Deleted Pages Trash Bin Overlay
+        if (uiState.activePopover == ActivePopover.DELETED_PAGES && isMultiPageDoc) {
+            DeletedPagesScreen(
+                deletedPages = uiState.deletedPages,
+                primaryPdfSource = uiState.document?.pdfSourceUri,
+                pdfController = viewModel.pdfController,
+                onRestorePage = viewModel::restoreDeletedPage,
+                onPermanentDeletePage = viewModel::permanentlyDeleteTrashedPage,
+                onEmptyTrash = viewModel::emptyDeletedPagesTrash,
                 onClose = viewModel::dismissPopovers,
             )
         }
@@ -585,21 +612,56 @@ fun EditorScreen(
         }
     }
 
-    // Add Page Dialog
+    // Add Page Dialog (5 Vector Templates + Recently Used + Import External PDF)
     if (uiState.activePopover == ActivePopover.ADD_PAGE) {
+        val doc = uiState.document
         AddPageDialog(
+            defaultTemplate = doc?.defaultTemplateType ?: uiState.settings.quickNoteTemplate,
+            defaultPaperTint = doc?.defaultPaperTint ?: uiState.settings.quickNotePaperTint,
+            defaultSpacing = doc?.defaultTemplateSpacing ?: uiState.settings.quickNoteSpacing,
+            recentTemplates = uiState.settings.recentTemplates,
             selectedExternalPdfUri = externalAddPdfUri,
             selectedExternalPdfName = externalAddPdfName,
             selectedExternalPdfPageCount = externalAddPdfCount,
             onPickExternalPdf = { pickExternalPdfForInsertLauncher.launch(arrayOf("application/pdf")) },
-            onAddBlankPage = viewModel::addBlankPage,
+            onAddTemplatePage = viewModel::addTemplatePage,
             onImportExternalPdfPages = viewModel::importPagesFromAnotherPdf,
             onDismiss = viewModel::dismissPopovers,
         )
     }
 
+    // Change Template (Current Page Only)
+    if (uiState.activePopover == ActivePopover.CHANGE_TEMPLATE) {
+        uiState.currentPage?.let { activePage ->
+            ChangeTemplateDialog(
+                title = "Change Template (This Page)",
+                subtitle = "Updates only page ${uiState.currentPageIndex + 1}. Your strokes remain untouched.",
+                initialTemplate = activePage.templateType,
+                initialTint = activePage.paperTint,
+                initialSpacing = activePage.templateSpacing,
+                onApply = viewModel::changeCurrentPageTemplate,
+                onDismiss = viewModel::dismissPopovers,
+            )
+        }
+    }
+
+    // Change New Page Template (Document Default)
+    if (uiState.activePopover == ActivePopover.CHANGE_DEFAULT_TEMPLATE) {
+        uiState.document?.let { doc ->
+            ChangeTemplateDialog(
+                title = "Change New Page Template",
+                subtitle = "Sets the default vector template and paper tint for newly appended pages in this document.",
+                initialTemplate = doc.defaultTemplateType,
+                initialTint = doc.defaultPaperTint,
+                initialSpacing = doc.defaultTemplateSpacing,
+                onApply = viewModel::changeDefaultNewPageTemplate,
+                onDismiss = viewModel::dismissPopovers,
+            )
+        }
+    }
+
     // Jump to Page Dialog
-    if (uiState.activePopover == ActivePopover.JUMP_TO_PAGE && isPdfDoc) {
+    if (uiState.activePopover == ActivePopover.JUMP_TO_PAGE && isMultiPageDoc) {
         JumpToPageDialog(
             currentPageNumber = (uiState.currentPageIndex + 1).coerceIn(1, uiState.pages.size.coerceAtLeast(1)),
             totalPages = uiState.pages.size.coerceAtLeast(1),
@@ -612,7 +674,7 @@ fun EditorScreen(
     // Export Dialog (Vector PDF + Page Image + Save to Storage + Share to PdfLab)
     if (uiState.activePopover == ActivePopover.EXPORT) {
         ExportDialog(
-            isPdfDocument = isPdfDoc,
+            isPdfDocument = isMultiPageDoc,
             currentPageNumber = (uiState.currentPageIndex + 1).coerceIn(1, uiState.pages.size.coerceAtLeast(1)),
             totalPages = uiState.pages.size.coerceAtLeast(1),
             isExporting = uiState.isExporting,

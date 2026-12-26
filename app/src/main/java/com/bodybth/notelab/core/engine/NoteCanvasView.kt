@@ -53,6 +53,7 @@ class NoteCanvasView @JvmOverloads constructor(
         fun onViewportCommitted(pageIndex: Int, viewportX: Float, viewportY: Float, zoom: Float)
         fun onActivePageChanged(pageIndex: Int, pageId: String)
         fun onPdfSourceMissing(sourceUriOrPath: String)
+        fun onAutoAppendNewPage() {}
     }
 
     private class PageInkEntry(
@@ -82,9 +83,24 @@ class NoteCanvasView @JvmOverloads constructor(
     private var viewScope: CoroutineScope? = null
 
     private var isMultiPageMode: Boolean = false
+    private var isNotebookMode: Boolean = false
     private var primaryPdfSource: String? = null
     private var smartDarkMode: Boolean = false
     private var freeMovementOfPaper: Boolean = false
+    private var slideToAddNewPage: Boolean = true
+    private var autoAddPageAtBottom: Boolean = true
+    private var autoAddedFromPageId: String? = null
+    private var pullToAddOverscrollPx: Float = 0f
+
+    private val pullPillBgPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        style = android.graphics.Paint.Style.FILL
+    }
+    private val pullPillTextPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFFFFFFF.toInt()
+        textAlign = android.graphics.Paint.Align.CENTER
+        isFakeBoldText = true
+    }
+    private val pullPillRect = android.graphics.RectF()
 
     // Infinite Canvas (Phase 1 single-page fast path)
     private var infinitePageId: String = ""
@@ -148,18 +164,21 @@ class NoteCanvasView @JvmOverloads constructor(
                 val targetPageId: String
                 val originX: Float
                 val originY: Float
+                val isDarkPaper: Boolean
 
                 if (isMultiPageMode) {
                     val lp = layoutEngine.findTargetPageForPoint(docX, docY) ?: return
                     targetPageId = lp.page.id
                     originX = lp.originDocX
                     originY = lp.originDocY
+                    isDarkPaper = if (lp.page.isPdfPage) smartDarkMode else lp.page.paperTint.isDark
                     ensurePageInkLoaded(targetPageId)
                     updateCurrentPageIndexIfChanged(lp.index)
                 } else {
                     targetPageId = infinitePageId
                     originX = 0f
                     originY = 0f
+                    isDarkPaper = false
                 }
 
                 val worldWidth = StrokePaintHelper.computeWorldWidth(
@@ -176,6 +195,7 @@ class NoteCanvasView @JvmOverloads constructor(
                 activeStroke.widthWorld = worldWidth
                 activeStroke.opacity = currentBrush.opacity
                 activeStroke.softness = currentBrush.softness
+                activeStroke.isDarkPaper = isDarkPaper
                 activeStroke.pointBuffer.reset()
                 activeStroke.pointBuffer.append(docX - originX, docY - originY)
                 invalidate()
@@ -247,6 +267,7 @@ class NoteCanvasView @JvmOverloads constructor(
                 if (targetPageId.isNotEmpty()) {
                     engineListener?.onWalEvent(targetPageId, WalRecord.AddStroke(stroke))
                 }
+                maybeTriggerAutoAddPage(targetPageId, stroke.boundingBox.bottom)
                 invalidate()
             }
 
@@ -315,8 +336,10 @@ class NoteCanvasView @JvmOverloads constructor(
                     deltaScreenX to deltaScreenY
                 }
                 viewport.viewportX -= effDx / viewport.zoom
-                viewport.viewportY -= effDy / viewport.zoom
+                val requestedViewportY = viewport.viewportY - effDy / viewport.zoom
+                viewport.viewportY = requestedViewportY
                 clampMultiPageViewport()
+                updatePullToAddOverscroll(requestedViewportY, effDy)
                 trackCurrentVisiblePage()
                 invalidate()
             }
@@ -350,8 +373,14 @@ class NoteCanvasView @JvmOverloads constructor(
                 val newZoom = (viewport.zoom * scaleFactor).coerceIn(minZoom, maxZoom)
                 viewport.zoom = newZoom
                 viewport.viewportX = focusWorldX - focusScreenX / newZoom
-                viewport.viewportY = focusWorldY - focusScreenY / newZoom
+                val requestedViewportY = focusWorldY - focusScreenY / newZoom
+                viewport.viewportY = requestedViewportY
                 clampMultiPageViewport()
+                if (isPureScroll) {
+                    updatePullToAddOverscroll(requestedViewportY, effPanDy)
+                } else {
+                    pullToAddOverscrollPx = 0f
+                }
                 trackCurrentVisiblePage()
                 invalidate()
             }
@@ -381,6 +410,15 @@ class NoteCanvasView @JvmOverloads constructor(
             }
 
             override fun onViewportGestureEnd() {
+                val threshold = PULL_TO_ADD_THRESHOLD_DP * density
+                if (isNotebookMode && slideToAddNewPage && pullToAddOverscrollPx >= threshold) {
+                    pullToAddOverscrollPx = 0f
+                    invalidate()
+                    engineListener?.onAutoAppendNewPage()
+                } else if (pullToAddOverscrollPx > 0f) {
+                    pullToAddOverscrollPx = 0f
+                    invalidate()
+                }
                 commitViewportState()
             }
         },
@@ -428,7 +466,10 @@ class NoteCanvasView @JvmOverloads constructor(
         initialZoom: Float,
     ) {
         isMultiPageMode = false
+        isNotebookMode = false
         primaryPdfSource = null
+        pullToAddOverscrollPx = 0f
+        autoAddedFromPageId = null
         infinitePageId = snapshot.pageId
         infiniteLayers = snapshot.layers.ifEmpty { listOf(Layer.createDefault(snapshot.pageId)) }
 
@@ -456,7 +497,8 @@ class NoteCanvasView @JvmOverloads constructor(
     }
 
     /**
-     * Phase 2 Multi-Page PDF load/update path. Preserves viewport if [restoreViewport] is false.
+     * Phase 2/3 Multi-Page PDF & Traditional Notebook load/update path.
+     * Preserves viewport if [restoreViewport] is false.
      */
     fun loadMultiPageDocument(
         pages: List<VirtualPage>,
@@ -468,11 +510,17 @@ class NoteCanvasView @JvmOverloads constructor(
         initialViewportX: Float,
         initialViewportY: Float,
         initialZoom: Float,
+        isNotebookMode: Boolean = false,
     ) {
         isMultiPageMode = true
+        this.isNotebookMode = isNotebookMode
         primaryPdfSource = pdfSourceUri
         this.smartDarkMode = smartDarkMode
         hasReportedMissingSource = false
+        pullToAddOverscrollPx = 0f
+        if (pages.lastOrNull()?.id != autoAddedFromPageId) {
+            autoAddedFromPageId = null
+        }
 
         layoutEngine.layout(pages, browsingMode)
 
@@ -591,6 +639,8 @@ class NoteCanvasView @JvmOverloads constructor(
 
         val freeChanged = freeMovementOfPaper != settings.freeMovementOfPaper
         freeMovementOfPaper = settings.freeMovementOfPaper
+        slideToAddNewPage = settings.slideToAddNewPage
+        autoAddPageAtBottom = settings.autoAddPageAtBottom
         if (freeChanged && isMultiPageMode) {
             clampMultiPageViewport()
             invalidate()
@@ -846,6 +896,10 @@ class NoteCanvasView @JvmOverloads constructor(
             if (src != null && !hasReportedMissingSource && pdfController?.isSourceMissing(src) == true) {
                 hasReportedMissingSource = true
                 engineListener?.onPdfSourceMissing(src)
+            }
+
+            if (isNotebookMode && slideToAddNewPage && pullToAddOverscrollPx > 8f) {
+                drawPullToAddIndicator(canvas)
             }
         } else {
             activeRenderer.renderInfiniteCanvas(
@@ -1114,6 +1168,54 @@ class NoteCanvasView @JvmOverloads constructor(
         )
     }
 
+    private fun maybeTriggerAutoAddPage(pageId: String, strokeBottomLocalY: Float) {
+        if (!isNotebookMode || !autoAddPageAtBottom || layoutEngine.pageCount == 0) return
+        val lastPage = layoutEngine.getPage(layoutEngine.pageCount - 1) ?: return
+        if (lastPage.page.id != pageId) return
+        if (autoAddedFromPageId == pageId) return
+        if (strokeBottomLocalY >= lastPage.contentHeight * AUTO_ADD_PAGE_BOTTOM_FRACTION) {
+            autoAddedFromPageId = pageId
+            engineListener?.onAutoAppendNewPage()
+        }
+    }
+
+    private fun updatePullToAddOverscroll(requestedViewportY: Float, deltaScreenY: Float) {
+        if (!isNotebookMode || !slideToAddNewPage || layoutEngine.pageCount == 0) {
+            pullToAddOverscrollPx = 0f
+            return
+        }
+        if (requestedViewportY > viewport.viewportY + 0.25f && deltaScreenY < 0f) {
+            val maxPull = PULL_TO_ADD_MAX_DP * density
+            pullToAddOverscrollPx = (pullToAddOverscrollPx + (-deltaScreenY) * 0.55f).coerceIn(0f, maxPull)
+        } else if (deltaScreenY > 0f && pullToAddOverscrollPx > 0f) {
+            pullToAddOverscrollPx = (pullToAddOverscrollPx - deltaScreenY).coerceAtLeast(0f)
+        } else if (requestedViewportY <= viewport.viewportY) {
+            pullToAddOverscrollPx = 0f
+        }
+    }
+
+    private fun drawPullToAddIndicator(canvas: Canvas) {
+        val threshold = PULL_TO_ADD_THRESHOLD_DP * density
+        val ready = pullToAddOverscrollPx >= threshold
+        val progress = (pullToAddOverscrollPx / threshold).coerceIn(0f, 1f)
+        val label = if (ready) "Release to add new page +" else "Slide up to add new page"
+
+        pullPillTextPaint.textSize = 13f * density
+        val textWidth = pullPillTextPaint.measureText(label)
+        val padH = 18f * density
+        val pillW = textWidth + padH * 2f
+        val pillH = 36f * density
+        val cx = width * 0.5f
+        val bottomY = height - 20f * density - (progress * 18f * density)
+        pullPillRect.set(cx - pillW * 0.5f, bottomY - pillH, cx + pillW * 0.5f, bottomY)
+
+        pullPillBgPaint.color = if (ready) 0xE62563EB.toInt() else 0xCC1E293B.toInt()
+        canvas.drawRoundRect(pullPillRect, pillH * 0.5f, pillH * 0.5f, pullPillBgPaint)
+
+        val textY = pullPillRect.centerY() - (pullPillTextPaint.descent() + pullPillTextPaint.ascent()) * 0.5f
+        canvas.drawText(label, cx, textY, pullPillTextPaint)
+    }
+
     private fun notifyHistoryChanged() {
         val canUndo = if (isMultiPageMode) multiPageUndoStack.isNotEmpty() else infiniteUndoRedo.canUndo
         val canRedo = if (isMultiPageMode) multiPageRedoStack.isNotEmpty() else infiniteUndoRedo.canRedo
@@ -1126,5 +1228,8 @@ class NoteCanvasView @JvmOverloads constructor(
         private const val PDF_SURROUND_LIGHT = 0xFFE5E7EB.toInt()
         private const val PDF_SURROUND_DARK = 0xFF0F1115.toInt()
         private const val MAX_LOADED_INK_PAGES = 16
+        private const val AUTO_ADD_PAGE_BOTTOM_FRACTION = 0.86f
+        private const val PULL_TO_ADD_THRESHOLD_DP = 72f
+        private const val PULL_TO_ADD_MAX_DP = 110f
     }
 }

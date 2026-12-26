@@ -5,7 +5,11 @@ import androidx.room.PrimaryKey
 import com.bodybth.notelab.core.model.BrowsingMode
 import com.bodybth.notelab.core.model.Document
 import com.bodybth.notelab.core.model.DocumentMode
+import com.bodybth.notelab.core.model.PageTemplateType
+import com.bodybth.notelab.core.model.PaperSize
+import com.bodybth.notelab.core.model.PaperTint
 import com.bodybth.notelab.core.model.PdfImportMode
+import com.bodybth.notelab.core.model.TemplateSpacing
 
 /**
  * Room metadata table for documents. Stroke arrays are NEVER stored in SQLite.
@@ -27,6 +31,12 @@ data class DocumentEntity(
     val pageCount: Int = 1,
     val browsingMode: Int = BrowsingMode.VERTICAL_CONTINUOUS.code,
     val smartDarkMode: Boolean = false,
+    val isFavorite: Boolean = false,
+    val defaultTemplateType: Int = PageTemplateType.BLANK.code,
+    val defaultPaperTint: Int = PaperTint.PURE_WHITE.code,
+    val defaultTemplateSpacing: Int = TemplateSpacing.MEDIUM.code,
+    val defaultPageWidth: Float = PaperSize.A4_PORTRAIT.widthPt,
+    val defaultPageHeight: Float = PaperSize.A4_PORTRAIT.heightPt,
 ) {
     fun toModel(): Document = Document(
         id = id,
@@ -44,6 +54,12 @@ data class DocumentEntity(
         pageCount = pageCount,
         browsingMode = BrowsingMode.fromCode(browsingMode),
         smartDarkMode = smartDarkMode,
+        isFavorite = isFavorite,
+        defaultTemplateType = PageTemplateType.fromCode(defaultTemplateType),
+        defaultPaperTint = PaperTint.fromCode(defaultPaperTint),
+        defaultTemplateSpacing = TemplateSpacing.fromCode(defaultTemplateSpacing),
+        defaultPageWidth = defaultPageWidth,
+        defaultPageHeight = defaultPageHeight,
     )
 
     companion object {
@@ -63,6 +79,12 @@ data class DocumentEntity(
             pageCount = doc.pageCount,
             browsingMode = doc.browsingMode.code,
             smartDarkMode = doc.smartDarkMode,
+            isFavorite = doc.isFavorite,
+            defaultTemplateType = doc.defaultTemplateType.code,
+            defaultPaperTint = doc.defaultPaperTint.code,
+            defaultTemplateSpacing = doc.defaultTemplateSpacing.code,
+            defaultPageWidth = doc.defaultPageWidth,
+            defaultPageHeight = doc.defaultPageHeight,
         )
     }
 }

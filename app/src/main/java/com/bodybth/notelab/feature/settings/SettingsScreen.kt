@@ -1,11 +1,17 @@
 package com.bodybth.notelab.feature.settings
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -17,36 +23,46 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DashboardCustomize
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Restore
+import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Whatshot
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,9 +74,24 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.bodybth.notelab.core.engine.MemorySnapshot
 import com.bodybth.notelab.core.model.DockEdge
+import com.bodybth.notelab.core.model.PageTemplateType
+import com.bodybth.notelab.core.model.PaperSize
+import com.bodybth.notelab.core.model.PaperTint
 import com.bodybth.notelab.core.model.PdfRenderQuality
+import com.bodybth.notelab.core.model.TemplateSpacing
 import com.bodybth.notelab.core.model.UserSettings
 import com.bodybth.notelab.core.model.WristGuardEdge
+import com.bodybth.notelab.core.storage.backup.BackupInspection
+import com.bodybth.notelab.core.storage.backup.BackupProgress
+import com.bodybth.notelab.core.storage.backup.LocalBackupEngine
+import com.bodybth.notelab.core.storage.backup.LocalBackupManager
+import com.bodybth.notelab.core.storage.backup.RestoreMode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 
 private enum class SettingsSection(
@@ -70,6 +101,7 @@ private enum class SettingsSection(
     TOUCH_STYLUS("Touch & Stylus", Icons.Filled.TouchApp),
     TOOLBAR_LAYOUT("Toolbar & Layout", Icons.Filled.DashboardCustomize),
     DOCUMENT("Document", Icons.Filled.Description),
+    LOCAL_BACKUP("Local Backup", Icons.Filled.Backup),
     PERFORMANCE_DEBUG("Performance & Debug", Icons.Filled.Speed),
 }
 
@@ -82,12 +114,84 @@ fun SettingsScreen(
     settings: UserSettings,
     memorySnapshot: MemorySnapshot,
     onUpdateSettings: ((UserSettings) -> UserSettings) -> Unit,
+    localBackupManager: LocalBackupManager? = null,
+    onBackupRestored: (() -> Unit)? = null,
     onRunStressTest: (() -> Unit)? = null,
     onClearTileCache: (() -> Unit)? = null,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var activeSection by remember { mutableStateOf(SettingsSection.TOUCH_STYLUS) }
+    val scope = rememberCoroutineScope()
+
+    // Local Backup & Restore state
+    var includeCopiedPdfs by remember { mutableStateOf(true) }
+    var activeBackupJob by remember { mutableStateOf<Job?>(null) }
+    var backupProgress by remember { mutableStateOf<BackupProgress?>(null) }
+    var backupStatusMessage by remember { mutableStateOf<String?>(null) }
+    var backupErrorMessage by remember { mutableStateOf<String?>(null) }
+
+    var pendingRestoreUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingRestoreInspection by remember { mutableStateOf<BackupInspection?>(null) }
+    var selectedRestoreMode by remember { mutableStateOf(RestoreMode.MERGE) }
+
+    val createBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip"),
+    ) { destUri ->
+        val mgr = localBackupManager ?: return@rememberLauncherForActivityResult
+        if (destUri == null) return@rememberLauncherForActivityResult
+        backupStatusMessage = null
+        backupErrorMessage = null
+        activeBackupJob?.cancel()
+        activeBackupJob = scope.launch {
+            try {
+                val res = mgr.createBackupToUri(
+                    destUri = destUri,
+                    includeCopiedPdfs = includeCopiedPdfs,
+                    onProgress = { p -> backupProgress = p },
+                )
+                res.onSuccess { summary ->
+                    backupStatusMessage = "Backup saved: ${summary.documentCount} notes, ${summary.pageCount} pages, " +
+                        "${summary.folderCount} folders, ${summary.pdfFileCount} PDFs."
+                }.onFailure { err ->
+                    if (err is CancellationException) {
+                        backupStatusMessage = "Backup cancelled"
+                    } else {
+                        backupErrorMessage = err.message ?: "Backup failed"
+                    }
+                }
+            } finally {
+                backupProgress = null
+                activeBackupJob = null
+            }
+        }
+    }
+
+    val openRestoreLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { sourceUri ->
+        val mgr = localBackupManager ?: return@rememberLauncherForActivityResult
+        if (sourceUri == null) return@rememberLauncherForActivityResult
+        backupStatusMessage = null
+        backupErrorMessage = null
+        activeBackupJob?.cancel()
+        activeBackupJob = scope.launch {
+            backupProgress = BackupProgress("Inspecting backup archive…", 0, 1)
+            try {
+                val res = mgr.inspectBackupUri(sourceUri)
+                res.onSuccess { inspection ->
+                    pendingRestoreUri = sourceUri
+                    pendingRestoreInspection = inspection
+                    selectedRestoreMode = RestoreMode.MERGE
+                }.onFailure { err ->
+                    backupErrorMessage = err.message ?: "Invalid backup archive"
+                }
+            } finally {
+                backupProgress = null
+                activeBackupJob = null
+            }
+        }
+    }
 
     Surface(
         modifier = modifier
@@ -121,9 +225,37 @@ fun SettingsScreen(
             BoxWithConstraints(modifier = Modifier.weight(1f)) {
                 val isWide = maxWidth >= 600.dp
 
+                val detailContent: @Composable () -> Unit = {
+                    SettingsDetailPane(
+                        section = activeSection,
+                        settings = settings,
+                        memorySnapshot = memorySnapshot,
+                        onUpdateSettings = onUpdateSettings,
+                        includeCopiedPdfs = includeCopiedPdfs,
+                        onToggleIncludeCopiedPdfs = { includeCopiedPdfs = it },
+                        backupSupported = localBackupManager != null,
+                        backupProgress = backupProgress,
+                        backupStatusMessage = backupStatusMessage,
+                        backupErrorMessage = backupErrorMessage,
+                        onCreateBackup = {
+                            createBackupLauncher.launch(LocalBackupEngine.defaultBackupFileName())
+                        },
+                        onRestoreBackup = {
+                            openRestoreLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+                        },
+                        onCancelBackupJob = {
+                            activeBackupJob?.cancel()
+                            activeBackupJob = null
+                            backupProgress = null
+                            backupStatusMessage = "Operation cancelled"
+                        },
+                        onRunStressTest = onRunStressTest,
+                        onClearTileCache = onClearTileCache,
+                    )
+                }
+
                 if (isWide) {
                     Row(modifier = Modifier.fillMaxSize()) {
-                        // Left Navigation Rail
                         Column(
                             modifier = Modifier
                                 .width(220.dp)
@@ -174,7 +306,6 @@ fun SettingsScreen(
 
                         VerticalDivider()
 
-                        // Right Detail Pane
                         Box(
                             modifier = Modifier
                                 .weight(1f)
@@ -182,14 +313,7 @@ fun SettingsScreen(
                                 .verticalScroll(rememberScrollState())
                                 .padding(20.dp),
                         ) {
-                            SettingsDetailPane(
-                                section = activeSection,
-                                settings = settings,
-                                memorySnapshot = memorySnapshot,
-                                onUpdateSettings = onUpdateSettings,
-                                onRunStressTest = onRunStressTest,
-                                onClearTileCache = onClearTileCache,
-                            )
+                            detailContent()
                         }
                     }
                 } else {
@@ -213,28 +337,187 @@ fun SettingsScreen(
                                 .verticalScroll(rememberScrollState())
                                 .padding(16.dp),
                         ) {
-                            SettingsDetailPane(
-                                section = activeSection,
-                                settings = settings,
-                                memorySnapshot = memorySnapshot,
-                                onUpdateSettings = onUpdateSettings,
-                                onRunStressTest = onRunStressTest,
-                                onClearTileCache = onClearTileCache,
-                            )
+                            detailContent()
                         }
                     }
                 }
             }
         }
     }
+
+    // Restore Confirmation & Mode Selection Dialog (Merge vs Replace All)
+    val restoreUri = pendingRestoreUri
+    val inspection = pendingRestoreInspection
+    if (restoreUri != null && inspection != null && localBackupManager != null) {
+        val dateFmt = remember { SimpleDateFormat("MMM d, yyyy HH:mm", Locale.getDefault()) }
+        AlertDialog(
+            onDismissRequest = {
+                pendingRestoreUri = null
+                pendingRestoreInspection = null
+            },
+            title = { Text("Restore Local Backup") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "Archive verified (schema v${inspection.schemaVersion}, created ${dateFmt.format(Date(inspection.createdAt))})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = "${inspection.documentCount} notes • ${inspection.pageCount} pages • " +
+                            "${inspection.folderCount} folders • ${inspection.tagCount} tags • " +
+                            "${inspection.bundledPdfCount} bundled PDFs",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    HorizontalDivider()
+
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { selectedRestoreMode = RestoreMode.MERGE },
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (selectedRestoreMode == RestoreMode.MERGE) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                            },
+                        ),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(
+                                selected = selectedRestoreMode == RestoreMode.MERGE,
+                                onClick = { selectedRestoreMode = RestoreMode.MERGE },
+                            )
+                            Column(modifier = Modifier.padding(start = 6.dp)) {
+                                Text(
+                                    "Merge (Recommended & Safest)",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                )
+                                Text(
+                                    "Adds backed-up folders, tags, and notes without deleting any of your existing local notes.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { selectedRestoreMode = RestoreMode.REPLACE_ALL },
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (selectedRestoreMode == RestoreMode.REPLACE_ALL) {
+                                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                            },
+                        ),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(
+                                selected = selectedRestoreMode == RestoreMode.REPLACE_ALL,
+                                onClick = { selectedRestoreMode = RestoreMode.REPLACE_ALL },
+                            )
+                            Column(modifier = Modifier.padding(start = 6.dp)) {
+                                Text(
+                                    "Replace All",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                )
+                                Text(
+                                    "Atomically replaces your local library and preferences with this backup. External PDFs on your device are never deleted.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val chosenUri = restoreUri
+                        val chosenMode = selectedRestoreMode
+                        pendingRestoreUri = null
+                        pendingRestoreInspection = null
+                        backupStatusMessage = null
+                        backupErrorMessage = null
+                        activeBackupJob?.cancel()
+                        activeBackupJob = scope.launch {
+                            try {
+                                val res = localBackupManager.restoreBackupFromUri(
+                                    sourceUri = chosenUri,
+                                    mode = chosenMode,
+                                    onProgress = { p -> backupProgress = p },
+                                )
+                                res.onSuccess { summary ->
+                                    backupStatusMessage = "Restored ${summary.documentCount} notes, " +
+                                        "${summary.pageCount} pages, ${summary.folderCount} folders."
+                                    onBackupRestored?.invoke()
+                                }.onFailure { err ->
+                                    if (err is CancellationException) {
+                                        backupStatusMessage = "Restore cancelled"
+                                    } else {
+                                        backupErrorMessage = err.message ?: "Restore failed"
+                                    }
+                                }
+                            } finally {
+                                backupProgress = null
+                                activeBackupJob = null
+                            }
+                        }
+                    },
+                    colors = if (selectedRestoreMode == RestoreMode.REPLACE_ALL) {
+                        ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                    } else {
+                        ButtonDefaults.buttonColors()
+                    },
+                ) {
+                    Text(if (selectedRestoreMode == RestoreMode.MERGE) "Merge Backup" else "Replace All")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        pendingRestoreUri = null
+                        pendingRestoreInspection = null
+                    },
+                ) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SettingsDetailPane(
     section: SettingsSection,
     settings: UserSettings,
     memorySnapshot: MemorySnapshot,
     onUpdateSettings: ((UserSettings) -> UserSettings) -> Unit,
+    includeCopiedPdfs: Boolean,
+    onToggleIncludeCopiedPdfs: (Boolean) -> Unit,
+    backupSupported: Boolean,
+    backupProgress: BackupProgress?,
+    backupStatusMessage: String?,
+    backupErrorMessage: String?,
+    onCreateBackup: () -> Unit,
+    onRestoreBackup: () -> Unit,
+    onCancelBackupJob: () -> Unit,
     onRunStressTest: (() -> Unit)?,
     onClearTileCache: (() -> Unit)?,
 ) {
@@ -336,10 +619,97 @@ private fun SettingsDetailPane(
             SettingsSection.DOCUMENT -> {
                 SettingToggleRow(
                     title = "Free movement of paper",
-                    subtitle = "When OFF (default), PDF pages fit tightly with straight vertical scrolling and zero sideways drift. Turn ON for free overscroll space around pages.",
+                    subtitle = "When OFF (default), Notebook and PDF pages fit tightly with straight vertical scrolling and zero sideways drift.",
                     checked = settings.freeMovementOfPaper,
                     onCheckedChange = { c -> onUpdateSettings { it.copy(freeMovementOfPaper = c) } },
                 )
+
+                SettingToggleRow(
+                    title = "Slide to add a new page",
+                    subtitle = "Pulling past the bottom of the last page in a Notebook automatically appends a fresh page.",
+                    checked = settings.slideToAddNewPage,
+                    onCheckedChange = { c -> onUpdateSettings { it.copy(slideToAddNewPage = c) } },
+                )
+
+                SettingToggleRow(
+                    title = "Auto Add Page",
+                    subtitle = "Automatically append a new page when writing near the bottom of the last page in a Notebook.",
+                    checked = settings.autoAddPageAtBottom,
+                    onCheckedChange = { c -> onUpdateSettings { it.copy(autoAddPageAtBottom = c) } },
+                )
+
+                HorizontalDivider()
+
+                Text(
+                    text = "Quick Note Default Template",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                )
+                Text(
+                    text = "Pre-selected size, paper tint, and vector template when creating a new Notebook.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                Text("Page Size", style = MaterialTheme.typography.labelLarge)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    PaperSize.entries.forEach { sz ->
+                        FilterChip(
+                            selected = settings.quickNotePaperSize == sz,
+                            onClick = { onUpdateSettings { it.copy(quickNotePaperSize = sz) } },
+                            label = { Text(sz.displayName) },
+                        )
+                    }
+                }
+
+                Text("Template", style = MaterialTheme.typography.labelLarge)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    PageTemplateType.entries.forEach { tpl ->
+                        FilterChip(
+                            selected = settings.quickNoteTemplate == tpl,
+                            onClick = { onUpdateSettings { it.copy(quickNoteTemplate = tpl) } },
+                            label = { Text(tpl.displayName) },
+                        )
+                    }
+                }
+
+                Text("Paper Tint", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PaperTint.entries.forEach { tint ->
+                        FilterChip(
+                            selected = settings.quickNotePaperTint == tint,
+                            onClick = { onUpdateSettings { it.copy(quickNotePaperTint = tint) } },
+                            leadingIcon = {
+                                Box(
+                                    modifier = Modifier
+                                        .size(14.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(tint.backgroundArgb))
+                                        .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape),
+                                )
+                            },
+                            label = { Text(tint.displayName) },
+                        )
+                    }
+                }
+
+                Text("Line / Grid Spacing", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TemplateSpacing.entries.forEach { sp ->
+                        FilterChip(
+                            selected = settings.quickNoteSpacing == sp,
+                            onClick = { onUpdateSettings { it.copy(quickNoteSpacing = sp) } },
+                            label = { Text(sp.displayName) },
+                        )
+                    }
+                }
+
+                HorizontalDivider()
 
                 SettingToggleRow(
                     title = "Dark Canvas Background",
@@ -365,6 +735,110 @@ private fun SettingsDetailPane(
                     range = 3.0f..12.0f,
                     onValueChange = { v -> onUpdateSettings { it.copy(maxZoom = v) } },
                 )
+            }
+
+            SettingsSection.LOCAL_BACKUP -> {
+                Text(
+                    text = "Create an offline ZIP backup containing your folders, tags, notebooks, annotations, bookmarks, and pen presets. Streaming 32 KB I/O keeps RAM flat even on large libraries.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                SettingToggleRow(
+                    title = "Include copied PDF files",
+                    subtitle = "Default ON. Turn OFF for a compact notes & annotations-only backup archive.",
+                    checked = includeCopiedPdfs,
+                    onCheckedChange = onToggleIncludeCopiedPdfs,
+                )
+
+                if (backupProgress != null) {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                        ),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = backupProgress.message,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            )
+                            LinearProgressIndicator(
+                                progress = { backupProgress.fraction },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedButton(onClick = onCancelBackupJob) {
+                                Text("Cancel")
+                            }
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Button(
+                            onClick = onCreateBackup,
+                            enabled = backupSupported,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Filled.SaveAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Create Local Backup")
+                        }
+                        OutlinedButton(
+                            onClick = onRestoreBackup,
+                            enabled = backupSupported,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Filled.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Restore Backup")
+                        }
+                    }
+                }
+
+                if (!backupSupported) {
+                    Text(
+                        text = "Open Settings from the Library screen to run Local Backup & Restore.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                backupStatusMessage?.let { msg ->
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                        ),
+                    ) {
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                }
+
+                backupErrorMessage?.let { err ->
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                        ),
+                    ) {
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                }
             }
 
             SettingsSection.PERFORMANCE_DEBUG -> {

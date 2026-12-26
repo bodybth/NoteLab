@@ -14,9 +14,12 @@ import com.bodybth.notelab.core.model.PageInsertPosition
 import com.bodybth.notelab.core.model.PageMargins
 import com.bodybth.notelab.core.model.PageOperations
 import com.bodybth.notelab.core.model.PageSnapshot
+import com.bodybth.notelab.core.model.PageTemplateType
+import com.bodybth.notelab.core.model.PaperTint
 import com.bodybth.notelab.core.model.PdfImportMode
 import com.bodybth.notelab.core.model.PenPreset
 import com.bodybth.notelab.core.model.StrokeThickness
+import com.bodybth.notelab.core.model.TemplateSpacing
 import com.bodybth.notelab.core.model.ToolType
 import com.bodybth.notelab.core.model.UserSettings
 import com.bodybth.notelab.core.model.VirtualPage
@@ -127,12 +130,18 @@ class EditorViewModel(
                 val pages = noteRepository.getActivePages(doc.id).ifEmpty {
                     listOf(noteRepository.getOrCreatePrimaryPage(doc.id))
                 }
-                val sourceMissing = doc.pdfSourceUri?.let { !pdfController.verifySourceAccessible(it) } ?: false
+                val deletedPages = noteRepository.getDeletedPages(doc.id)
+                val sourceMissing = if (doc.mode == DocumentMode.PDF) {
+                    doc.pdfSourceUri?.let { !pdfController.verifySourceAccessible(it) } ?: false
+                } else {
+                    false
+                }
                 _uiState.update {
                     it.copy(
                         isLoading = false,
                         document = doc,
                         pages = pages,
+                        deletedPages = deletedPages,
                         currentPageIndex = doc.lastPageIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0)),
                         loadedInfiniteSnapshot = null,
                         loadVersion = it.loadVersion + 1,
@@ -467,14 +476,19 @@ class EditorViewModel(
         viewModelScope.launch { noteRepository.savePagesState(doc.id, updated) }
     }
 
-    fun addBlankPage(position: PageInsertPosition) {
+    fun addTemplatePage(
+        position: PageInsertPosition,
+        templateType: PageTemplateType,
+        paperTint: PaperTint,
+        spacing: TemplateSpacing,
+    ) {
         val state = _uiState.value
         val doc = state.document ?: return
         val refPage = state.currentPage
-        val w = refPage?.width?.takeIf { it > 50f } ?: 595f // A4 pt fallback
-        val h = refPage?.height?.takeIf { it > 50f } ?: 842f
+        val w = refPage?.width?.takeIf { it > 50f } ?: doc.defaultPageWidth
+        val h = refPage?.height?.takeIf { it > 50f } ?: doc.defaultPageHeight
 
-        val blank = VirtualPage(
+        val newPage = VirtualPage(
             id = UUID.randomUUID().toString(),
             documentId = doc.id,
             orderIndex = 0,
@@ -482,16 +496,19 @@ class EditorViewModel(
             height = h,
             isInfinite = false,
             rotation = 0,
+            templateType = templateType,
+            paperTint = paperTint,
+            templateSpacing = spacing,
             pdfSourcePageIndex = null,
             pdfSourcePath = null,
         )
         val updated = PageOperations.insertPages(
             activePages = state.pages,
-            newPages = listOf(blank),
+            newPages = listOf(newPage),
             position = position,
             anchorPageId = refPage?.id,
         )
-        val newIndex = updated.indexOfFirst { it.id == blank.id }.coerceAtLeast(0)
+        val newIndex = updated.indexOfFirst { it.id == newPage.id }.coerceAtLeast(0)
         _uiState.update {
             it.copy(
                 pages = updated,
@@ -500,10 +517,114 @@ class EditorViewModel(
                 layoutVersion = it.layoutVersion + 1,
                 jumpToPageEvent = (++jumpCounter) to newIndex,
                 activePopover = ActivePopover.NONE,
-                statusMessage = "Blank page added",
+                statusMessage = "${templateType.displayName} page added",
+            )
+        }
+        viewModelScope.launch {
+            noteRepository.savePagesState(doc.id, updated)
+            preferencesRepository.recordRecentTemplate(templateType)
+        }
+    }
+
+    /**
+     * Triggered by Notebook "Slide to add a new page" or "Auto Add Page" near the bottom of the last page.
+     */
+    fun autoAppendNewPage() {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        if (doc.mode != DocumentMode.NOTEBOOK) return
+        val lastPage = state.pages.lastOrNull()
+        val w = lastPage?.width?.takeIf { it > 50f } ?: doc.defaultPageWidth
+        val h = lastPage?.height?.takeIf { it > 50f } ?: doc.defaultPageHeight
+
+        val newPage = VirtualPage(
+            id = UUID.randomUUID().toString(),
+            documentId = doc.id,
+            orderIndex = state.pages.size,
+            width = w,
+            height = h,
+            isInfinite = false,
+            rotation = 0,
+            templateType = doc.defaultTemplateType,
+            paperTint = doc.defaultPaperTint,
+            templateSpacing = doc.defaultTemplateSpacing,
+        )
+        val updated = PageOperations.insertPages(
+            activePages = state.pages,
+            newPages = listOf(newPage),
+            position = PageInsertPosition.LAST,
+            anchorPageId = lastPage?.id,
+        )
+        _uiState.update {
+            it.copy(
+                pages = updated,
+                document = doc.copy(pageCount = updated.size),
+                layoutVersion = it.layoutVersion + 1,
+                statusMessage = "Added page ${updated.size}",
             )
         }
         viewModelScope.launch { noteRepository.savePagesState(doc.id, updated) }
+    }
+
+    fun changeCurrentPageTemplate(
+        templateType: PageTemplateType,
+        paperTint: PaperTint,
+        spacing: TemplateSpacing,
+    ) {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        val page = state.currentPage ?: return
+        if (page.isPdfPage) {
+            _uiState.update {
+                it.copy(
+                    activePopover = ActivePopover.NONE,
+                    statusMessage = "Template can only be changed on non-PDF pages",
+                )
+            }
+            return
+        }
+        val updated = PageOperations.updatePageTemplate(
+            activePages = state.pages,
+            pageId = page.id,
+            templateType = templateType,
+            paperTint = paperTint,
+            spacing = spacing,
+        )
+        _uiState.update {
+            it.copy(
+                pages = updated,
+                layoutVersion = it.layoutVersion + 1,
+                activePopover = ActivePopover.NONE,
+                statusMessage = "Page template changed to ${templateType.displayName}",
+            )
+        }
+        viewModelScope.launch {
+            noteRepository.savePagesState(doc.id, updated)
+            preferencesRepository.recordRecentTemplate(templateType)
+        }
+    }
+
+    fun changeDefaultNewPageTemplate(
+        templateType: PageTemplateType,
+        paperTint: PaperTint,
+        spacing: TemplateSpacing,
+    ) {
+        val doc = _uiState.value.document ?: return
+        _uiState.update {
+            it.copy(
+                document = doc.copy(
+                    defaultTemplateType = templateType,
+                    defaultPaperTint = paperTint,
+                    defaultTemplateSpacing = spacing,
+                ),
+                activePopover = ActivePopover.NONE,
+                statusMessage = "New page template set to ${templateType.displayName}",
+            )
+        }
+        viewModelScope.launch {
+            noteRepository.updateDocumentDefaultTemplate(doc.id, templateType, paperTint, spacing)
+            preferencesRepository.recordRecentTemplate(templateType)
+        }
     }
 
     fun importPagesFromAnotherPdf(uri: Uri, position: PageInsertPosition, pageRangeInput: String?) {
@@ -604,35 +725,71 @@ class EditorViewModel(
             }
             noteRepository.savePagesState(doc.id, updatedAll)
             val active = PageOperations.activeSorted(updatedAll)
+            val trashed = PageOperations.deletedSorted(updatedAll)
             _uiState.update {
                 it.copy(
                     pages = active,
+                    deletedPages = trashed,
                     document = it.document?.copy(pageCount = active.size),
                     currentPageIndex = it.currentPageIndex.coerceIn(0, (active.size - 1).coerceAtLeast(0)),
                     layoutVersion = it.layoutVersion + 1,
                     lastSoftDeletedPageId = pageId,
-                    statusMessage = "Page removed",
+                    statusMessage = "Page moved to Deleted Pages",
                 )
             }
         }
     }
 
     fun undoSoftDeletePage() {
-        val state = _uiState.value
-        val doc = state.document ?: return
-        val deletedId = state.lastSoftDeletedPageId ?: return
+        val deletedId = _uiState.value.lastSoftDeletedPageId ?: return
+        restoreDeletedPage(deletedId)
+    }
+
+    fun restoreDeletedPage(pageId: String) {
+        val doc = _uiState.value.document ?: return
         viewModelScope.launch {
             val allPages = noteRepository.getAllPages(doc.id)
-            val restoredAll = PageOperations.restoreSoftDeletedPage(allPages, deletedId)
+            val restoredAll = PageOperations.restoreSoftDeletedPage(allPages, pageId)
             noteRepository.savePagesState(doc.id, restoredAll)
             val active = PageOperations.activeSorted(restoredAll)
+            val trashed = PageOperations.deletedSorted(restoredAll)
             _uiState.update {
                 it.copy(
                     pages = active,
+                    deletedPages = trashed,
                     document = it.document?.copy(pageCount = active.size),
                     layoutVersion = it.layoutVersion + 1,
-                    lastSoftDeletedPageId = null,
+                    lastSoftDeletedPageId = if (it.lastSoftDeletedPageId == pageId) null else it.lastSoftDeletedPageId,
                     statusMessage = "Page restored",
+                )
+            }
+        }
+    }
+
+    fun permanentlyDeleteTrashedPage(pageId: String) {
+        val doc = _uiState.value.document ?: return
+        viewModelScope.launch {
+            noteRepository.permanentlyDeletePage(doc.id, pageId)
+            val trashed = noteRepository.getDeletedPages(doc.id)
+            _uiState.update {
+                it.copy(
+                    deletedPages = trashed,
+                    lastSoftDeletedPageId = if (it.lastSoftDeletedPageId == pageId) null else it.lastSoftDeletedPageId,
+                    statusMessage = "Page deleted permanently",
+                )
+            }
+        }
+    }
+
+    fun emptyDeletedPagesTrash() {
+        val doc = _uiState.value.document ?: return
+        viewModelScope.launch {
+            val count = noteRepository.emptyDeletedPagesTrash(doc.id)
+            _uiState.update {
+                it.copy(
+                    deletedPages = emptyList(),
+                    lastSoftDeletedPageId = null,
+                    statusMessage = if (count > 0) "Deleted $count trashed page(s) permanently" else null,
                 )
             }
         }

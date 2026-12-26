@@ -14,7 +14,7 @@ data class PageMargins(
  * Pure-Kotlin anchored coordinate geometry for a [VirtualPage].
  *
  * Coordinate Rule (CRITICAL):
- * - World `(0, 0)` is permanently anchored to the top-left corner of the original PDF content area.
+ * - World `(0, 0)` is permanently anchored to the top-left corner of the original PDF/page content area.
  * - Expanding Left / Top margins extends the valid page world area into negative coordinates
  *   `[-margins.left, -margins.top]`; expanding Right / Bottom extends past `(contentWidth, contentHeight)`.
  * - Therefore, changing margins NEVER shifts any existing stroke coordinates.
@@ -38,10 +38,6 @@ object PageGeometry {
     fun totalHeight(page: VirtualPage): Float =
         page.margins.top + effectiveContentHeight(page) + page.margins.bottom
 
-    /**
-     * Full page bounds (including expanded margins) in page-local world coordinates.
-     * Original PDF content always occupies `[0, 0, contentWidth, contentHeight]`.
-     */
     fun totalLocalBounds(page: VirtualPage): WorldBounds = WorldBounds(
         left = -page.margins.left,
         top = -page.margins.top,
@@ -56,15 +52,9 @@ object PageGeometry {
         bottom = effectiveContentHeight(page),
     )
 
-    /**
-     * Maps page-local world X (anchored at original PDF top-left) to PDF export X (bottom-left origin).
-     */
     fun worldToPdfX(page: VirtualPage, worldX: Float): Float =
         worldX + page.margins.left
 
-    /**
-     * Maps page-local world Y (top-down, anchored at original PDF top-left) to PDF export Y (bottom-up).
-     */
     fun worldToPdfY(page: VirtualPage, worldY: Float): Float =
         totalHeight(page) - (worldY + page.margins.top)
 
@@ -76,9 +66,6 @@ object PageGeometry {
 
 /**
  * Unified page representation across Infinite Canvas, Notebook, and PDF modes.
- *
- * Non-destructive rule: page reordering, rotation, soft-deletion, margin expansion,
- * bookmarking, and multi-source imported pages are tracked strictly in metadata.
  */
 data class VirtualPage(
     val id: String,
@@ -92,10 +79,13 @@ data class VirtualPage(
     val margins: PageMargins = PageMargins(),
     val rotation: Int = 0,
     val templateType: PageTemplateType = PageTemplateType.BLANK,
+    val paperTint: PaperTint = PaperTint.PURE_WHITE,
+    val templateSpacing: TemplateSpacing = TemplateSpacing.MEDIUM,
     val pdfSourcePageIndex: Int? = null,
     val pdfSourcePath: String? = null,
     val isBookmarked: Boolean = false,
     val isDeleted: Boolean = false,
+    val deletedAt: Long? = null,
 ) {
     val isPdfPage: Boolean get() = pdfSourcePageIndex != null
 }

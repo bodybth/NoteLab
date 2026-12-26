@@ -15,6 +15,9 @@ object PageOperations {
     fun activeSorted(pages: List<VirtualPage>): List<VirtualPage> =
         pages.filterNot { it.isDeleted }.sortedBy { it.orderIndex }
 
+    fun deletedSorted(pages: List<VirtualPage>): List<VirtualPage> =
+        pages.filter { it.isDeleted }.sortedByDescending { it.deletedAt ?: 0L }
+
     fun insertPages(
         activePages: List<VirtualPage>,
         newPages: List<VirtualPage>,
@@ -75,6 +78,7 @@ object PageOperations {
             id = newPageId,
             isBookmarked = false,
             isDeleted = false,
+            deletedAt = null,
         )
         sorted.add(idx + 1, clone)
         val reindexed = reindex(sorted)
@@ -83,33 +87,53 @@ object PageOperations {
     }
 
     /**
-     * Soft-deletes [pageId]. Refuses to delete the last remaining active page in a document.
+     * Soft-deletes [pageId], recording [deletedAtMs] and preserving its original `orderIndex`
+     * so restoring from Trash returns it cleanly to its original/nearest valid index.
+     * Refuses to delete the last remaining active page in a document.
      */
     fun softDeletePage(
         allPages: List<VirtualPage>,
         pageId: String,
+        deletedAtMs: Long = System.currentTimeMillis(),
     ): Pair<List<VirtualPage>, Boolean> {
         val active = activeSorted(allPages)
         if (active.size <= 1) return allPages to false
         if (active.none { it.id == pageId }) return allPages to false
 
         val updated = allPages.map { p ->
-            if (p.id == pageId) p.copy(isDeleted = true) else p
+            if (p.id == pageId) p.copy(isDeleted = true, deletedAt = deletedAtMs) else p
         }
-        val reindexedActive = reindex(updated.filterNot { it.isDeleted })
+        val reindexedActive = reindex(updated.filterNot { it.isDeleted }.sortedBy { it.orderIndex })
         val deleted = updated.filter { it.isDeleted }
         return (reindexedActive + deleted) to true
     }
 
+    /**
+     * Restores a soft-deleted page cleanly to its original (or nearest valid) index.
+     */
     fun restoreSoftDeletedPage(
         allPages: List<VirtualPage>,
         pageId: String,
     ): List<VirtualPage> {
-        val restored = allPages.map { p ->
-            if (p.id == pageId) p.copy(isDeleted = false) else p
-        }
-        val active = reindex(restored.filterNot { it.isDeleted }.sortedBy { it.orderIndex })
-        val deleted = restored.filter { it.isDeleted }
+        val target = allPages.firstOrNull { it.id == pageId } ?: return allPages
+        if (!target.isDeleted) return allPages
+
+        val currentActive = activeSorted(allPages).toMutableList()
+        val insertIdx = target.orderIndex.coerceIn(0, currentActive.size)
+        currentActive.add(insertIdx, target.copy(isDeleted = false, deletedAt = null))
+
+        val reindexedActive = reindex(currentActive)
+        val remainingDeleted = allPages.filter { it.isDeleted && it.id != pageId }
+        return reindexedActive + remainingDeleted
+    }
+
+    fun permanentlyRemovePage(
+        allPages: List<VirtualPage>,
+        pageId: String,
+    ): List<VirtualPage> {
+        val remaining = allPages.filterNot { it.id == pageId }
+        val active = reindex(remaining.filterNot { it.isDeleted }.sortedBy { it.orderIndex })
+        val deleted = remaining.filter { it.isDeleted }
         return active + deleted
     }
 
@@ -128,6 +152,24 @@ object PageOperations {
     ): List<VirtualPage> = activeSorted(activePages).map { page ->
         if (applyToAll || page.id == pageId) {
             page.copy(margins = margins)
+        } else {
+            page
+        }
+    }
+
+    fun updatePageTemplate(
+        activePages: List<VirtualPage>,
+        pageId: String,
+        templateType: PageTemplateType,
+        paperTint: PaperTint,
+        spacing: TemplateSpacing,
+    ): List<VirtualPage> = activeSorted(activePages).map { page ->
+        if (page.id == pageId && !page.isPdfPage) {
+            page.copy(
+                templateType = templateType,
+                paperTint = paperTint,
+                templateSpacing = spacing,
+            )
         } else {
             page
         }

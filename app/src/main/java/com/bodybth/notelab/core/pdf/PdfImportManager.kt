@@ -61,6 +61,7 @@ class PdfImportManager(
         uri: Uri,
         title: String,
         requestedMode: PdfImportMode,
+        folderId: String? = null,
     ): Result<Document> = withContext(Dispatchers.IO) {
         runCatching {
             val docId = UUID.randomUUID().toString()
@@ -98,6 +99,7 @@ class PdfImportManager(
                 pdfSourceUri = sourcePathOrUri,
                 importMode = actualMode,
                 pages = virtualPages,
+                folderId = folderId,
             )
         }
     }

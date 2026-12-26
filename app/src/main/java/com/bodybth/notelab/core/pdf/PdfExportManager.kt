@@ -136,12 +136,12 @@ class PdfExportManager(
                         true,
                         true,
                     ).use { cs ->
-                        // Fill clean white background across full expanded margin sheet
-                        cs.setNonStrokingColor(1f, 1f, 1f)
-                        cs.addRect(0f, 0f, totalW, totalH)
-                        cs.fill()
-
                         if (importedForm != null) {
+                            // Fill clean white background across full expanded margin sheet
+                            cs.setNonStrokingColor(1f, 1f, 1f)
+                            cs.addRect(0f, 0f, totalW, totalH)
+                            cs.fill()
+
                             cs.saveGraphicsState()
                             val rawW = page.width.coerceAtLeast(1f)
                             val rawH = page.height.coerceAtLeast(1f)
@@ -155,6 +155,14 @@ class PdfExportManager(
                             cs.transform(m)
                             cs.drawForm(importedForm)
                             cs.restoreGraphicsState()
+                        } else if (!rawPage.isInfinite) {
+                            // Traditional Notebook page or inserted template page: pure vector paper + lines
+                            PdfVectorTemplateWriter.fillPaperBackground(cs, page)
+                            PdfVectorTemplateWriter.writeTemplate(cs, page)
+                        } else {
+                            cs.setNonStrokingColor(1f, 1f, 1f)
+                            cs.addRect(0f, 0f, totalW, totalH)
+                            cs.fill()
                         }
 
                         if (strokes.isNotEmpty()) {
@@ -248,15 +256,18 @@ class PdfExportManager(
 
             val bitmap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
             try {
-                bitmap.eraseColor(Color.WHITE)
                 val pdfSource = page.pdfSourcePath ?: document.pdfSourceUri
                 val pdfPageIdx = page.pdfSourcePageIndex
-                if (!page.isInfinite && pdfSource != null && pdfPageIdx != null) {
+                val isPdfBacked = !page.isInfinite && pdfSource != null && pdfPageIdx != null
+
+                bitmap.eraseColor(if (!page.isInfinite && !isPdfBacked) page.paperTint.backgroundArgb else Color.WHITE)
+
+                if (isPdfBacked) {
                     val cw = PageGeometry.effectiveContentWidth(page)
                     val ch = PageGeometry.effectiveContentHeight(page)
                     pdfController.renderFullPageForExport(
-                        sourceUriOrPath = pdfSource,
-                        pdfPageIndex = pdfPageIdx,
+                        sourceUriOrPath = pdfSource!!,
+                        pdfPageIndex = pdfPageIdx!!,
                         rotationDegrees = page.rotation,
                         targetBitmap = bitmap,
                         destLeftPx = originOffsetX * effectiveScale,
@@ -264,18 +275,35 @@ class PdfExportManager(
                         destWidthPx = cw * effectiveScale,
                         destHeightPx = ch * effectiveScale,
                     )
+                } else if (!page.isInfinite) {
+                    val canvas = Canvas(bitmap)
+                    val templateRenderer = com.bodybth.notelab.core.engine.TemplateRenderer()
+                    canvas.save()
+                    canvas.scale(effectiveScale, effectiveScale)
+                    canvas.translate(originOffsetX, originOffsetY)
+                    templateRenderer.drawTemplateLinesWorld(
+                        canvas = canvas,
+                        contentWidth = PageGeometry.effectiveContentWidth(page),
+                        contentHeight = PageGeometry.effectiveContentHeight(page),
+                        templateType = page.templateType,
+                        paperTint = page.paperTint,
+                        spacing = page.templateSpacing,
+                        zoom = effectiveScale,
+                    )
+                    canvas.restore()
                 }
 
                 if (strokes.isNotEmpty()) {
                     val canvas = Canvas(bitmap)
                     val paintHelper = StrokePaintHelper()
                     val path = Path()
+                    val darkInk = !page.isInfinite && !isPdfBacked && page.paperTint.isDark
                     canvas.save()
                     canvas.scale(effectiveScale, effectiveScale)
                     canvas.translate(originOffsetX, originOffsetY)
                     for (stroke in strokes) {
                         StrokeSmoother.buildSmoothPath(stroke.points, stroke.pointCount, path)
-                        paintHelper.drawStroke(canvas, path, stroke, darkPdfMode = false)
+                        paintHelper.drawStroke(canvas, path, stroke, darkPdfMode = darkInk)
                     }
                     canvas.restore()
                 }

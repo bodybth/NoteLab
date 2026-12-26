@@ -10,6 +10,8 @@ import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,9 +25,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -39,13 +43,17 @@ import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteForever
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.RestoreFromTrash
 import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -86,7 +94,10 @@ import androidx.compose.ui.zIndex
 import com.bodybth.notelab.core.model.PageGeometry
 import com.bodybth.notelab.core.model.PageInsertPosition
 import com.bodybth.notelab.core.model.PageMargins
+import com.bodybth.notelab.core.model.PageTemplateType
+import com.bodybth.notelab.core.model.PaperTint
 import com.bodybth.notelab.core.model.PdfImportMode
+import com.bodybth.notelab.core.model.TemplateSpacing
 import com.bodybth.notelab.core.model.VirtualPage
 import com.bodybth.notelab.core.pdf.ExportResult
 import com.bodybth.notelab.core.pdf.ImageExportFormat
@@ -94,6 +105,9 @@ import com.bodybth.notelab.core.pdf.PageRangeParser
 import com.bodybth.notelab.core.pdf.PageRangeResult
 import com.bodybth.notelab.core.pdf.PdfDocumentController
 import com.bodybth.notelab.core.pdf.PendingPdfImport
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
@@ -384,21 +398,31 @@ fun PageMarginsDialog(
 }
 
 /**
- * Quick Add Page Dialog:
+ * Quick Add Page Dialog (Phase 3 upgraded):
  * - Position: Before / After / Last page
- * - Actions: Add Blank Page, Import Pages from Another PDF (all or range)
+ * - Recently used templates + all 5 vector templates (Blank, Lined, Grid, Cornell, Isometric)
+ * - Paper Tint (Pure White, Warm Cream, Soft Dark) + Spacing (Narrow, Medium, Wide)
+ * - Import Pages from Another PDF (all or range)
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AddPageDialog(
+    defaultTemplate: PageTemplateType,
+    defaultPaperTint: PaperTint,
+    defaultSpacing: TemplateSpacing,
+    recentTemplates: List<PageTemplateType>,
     selectedExternalPdfUri: Uri?,
     selectedExternalPdfName: String?,
     selectedExternalPdfPageCount: Int,
     onPickExternalPdf: () -> Unit,
-    onAddBlankPage: (PageInsertPosition) -> Unit,
+    onAddTemplatePage: (PageInsertPosition, PageTemplateType, PaperTint, TemplateSpacing) -> Unit,
     onImportExternalPdfPages: (Uri, PageInsertPosition, pageRange: String?) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var position by remember { mutableStateOf(PageInsertPosition.AFTER) }
+    var selectedTemplate by remember { mutableStateOf(defaultTemplate) }
+    var selectedTint by remember { mutableStateOf(defaultPaperTint) }
+    var selectedSpacing by remember { mutableStateOf(defaultSpacing) }
     var importAllPages by remember { mutableStateOf(true) }
     var rangeText by remember { mutableStateOf("1") }
 
@@ -408,7 +432,7 @@ fun AddPageDialog(
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text("Insert Position", style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -427,13 +451,80 @@ fun AddPageDialog(
 
                 HorizontalDivider()
 
+                if (recentTemplates.isNotEmpty()) {
+                    Text(
+                        "Recently Used",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        recentTemplates.distinct().take(4).forEach { tpl ->
+                            FilterChip(
+                                selected = selectedTemplate == tpl,
+                                onClick = { selectedTemplate = tpl },
+                                label = { Text(tpl.displayName) },
+                            )
+                        }
+                    }
+                }
+
+                Text("Template", style = MaterialTheme.typography.labelLarge)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    PageTemplateType.entries.forEach { tpl ->
+                        FilterChip(
+                            selected = selectedTemplate == tpl,
+                            onClick = { selectedTemplate = tpl },
+                            label = { Text(tpl.displayName) },
+                        )
+                    }
+                }
+
+                Text("Paper Tint", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    PaperTint.entries.forEach { tint ->
+                        FilterChip(
+                            selected = selectedTint == tint,
+                            onClick = { selectedTint = tint },
+                            leadingIcon = {
+                                Box(
+                                    modifier = Modifier
+                                        .size(14.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(tint.backgroundArgb))
+                                        .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape),
+                                )
+                            },
+                            label = { Text(tint.displayName.split(" ").last()) },
+                        )
+                    }
+                }
+
+                if (selectedTemplate != PageTemplateType.BLANK) {
+                    Text("Line / Grid Spacing", style = MaterialTheme.typography.labelLarge)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TemplateSpacing.entries.forEach { sp ->
+                            FilterChip(
+                                selected = selectedSpacing == sp,
+                                onClick = { selectedSpacing = sp },
+                                label = { Text(sp.displayName) },
+                            )
+                        }
+                    }
+                }
+
                 Button(
-                    onClick = { onAddBlankPage(position) },
+                    onClick = { onAddTemplatePage(position, selectedTemplate, selectedTint, selectedSpacing) },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Icon(Icons.AutoMirrored.Filled.NoteAdd, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("Add Blank Page")
+                    Text("Add ${selectedTemplate.displayName} Page")
                 }
 
                 HorizontalDivider()
@@ -556,6 +647,7 @@ fun JumpToPageDialog(
 @Composable
 fun DocumentOverviewScreen(
     pages: List<VirtualPage>,
+    deletedPagesCount: Int,
     currentPageIndex: Int,
     primaryPdfSource: String?,
     pdfController: PdfDocumentController,
@@ -566,6 +658,7 @@ fun DocumentOverviewScreen(
     onDeletePage: (String) -> Unit,
     onToggleBookmark: (String) -> Unit,
     onAddPage: () -> Unit,
+    onOpenDeletedPages: () -> Unit,
     onClose: () -> Unit,
 ) {
     var selectedTab by remember { mutableIntStateOf(0) } // 0 = All Pages, 1 = Bookmarks
@@ -598,7 +691,7 @@ fun DocumentOverviewScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "Document Overview",
                         style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
@@ -610,6 +703,11 @@ fun DocumentOverviewScreen(
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(onClick = onOpenDeletedPages) {
+                        Icon(Icons.Filled.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (deletedPagesCount > 0) "Trash ($deletedPagesCount)" else "Trash")
+                    }
                     OutlinedButton(onClick = onAddPage) {
                         Icon(Icons.AutoMirrored.Filled.NoteAdd, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
@@ -764,12 +862,14 @@ private fun PageThumbnailCard(
         elevation = CardDefaults.cardElevation(defaultElevation = if (isDragging) 8.dp else 2.dp),
     ) {
         Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            val previewBg = if (pdfIdx != null) Color.White else Color(page.paperTint.backgroundArgb)
+            val previewFg = if (pdfIdx == null && page.paperTint.isDark) Color(0xFFCBD5E1) else Color(0xFF64748B)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(0.75f)
                     .clip(RoundedCornerShape(8.dp))
-                    .background(Color.White),
+                    .background(previewBg),
                 contentAlignment = Alignment.Center,
             ) {
                 val bmp = thumbBitmap
@@ -785,13 +885,13 @@ private fun PageThumbnailCard(
                         Icon(
                             imageVector = if (pdfIdx != null) Icons.Filled.PictureAsPdf else Icons.Filled.Description,
                             contentDescription = null,
-                            tint = Color(0xFF94A3B8),
+                            tint = previewFg,
                             modifier = Modifier.size(28.dp),
                         )
                         Text(
-                            text = if (pdfIdx != null) "PDF" else "Blank Page",
+                            text = if (pdfIdx != null) "PDF" else page.templateType.displayName,
                             style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFF64748B),
+                            color = previewFg,
                         )
                     }
                 }
@@ -1075,4 +1175,342 @@ fun ExportDialog(
             }
         },
     )
+}
+
+/**
+ * Reusable dialog for "Change Template (Current Page)" and "Change New Page Template".
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ChangeTemplateDialog(
+    title: String,
+    subtitle: String,
+    initialTemplate: PageTemplateType,
+    initialTint: PaperTint,
+    initialSpacing: TemplateSpacing,
+    onApply: (PageTemplateType, PaperTint, TemplateSpacing) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var selectedTemplate by remember { mutableStateOf(initialTemplate) }
+    var selectedTint by remember { mutableStateOf(initialTint) }
+    var selectedSpacing by remember { mutableStateOf(initialSpacing) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                Text("Vector Template", style = MaterialTheme.typography.labelLarge)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    PageTemplateType.entries.forEach { tpl ->
+                        FilterChip(
+                            selected = selectedTemplate == tpl,
+                            onClick = { selectedTemplate = tpl },
+                            label = { Text(tpl.displayName) },
+                        )
+                    }
+                }
+
+                Text("Paper Tint", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    PaperTint.entries.forEach { tint ->
+                        FilterChip(
+                            selected = selectedTint == tint,
+                            onClick = { selectedTint = tint },
+                            leadingIcon = {
+                                Box(
+                                    modifier = Modifier
+                                        .size(14.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(tint.backgroundArgb))
+                                        .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape),
+                                )
+                            },
+                            label = { Text(tint.displayName.split(" ").last()) },
+                        )
+                    }
+                }
+
+                if (selectedTemplate != PageTemplateType.BLANK) {
+                    Text("Spacing", style = MaterialTheme.typography.labelLarge)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TemplateSpacing.entries.forEach { sp ->
+                            FilterChip(
+                                selected = selectedSpacing == sp,
+                                onClick = { selectedSpacing = sp },
+                                label = { Text(sp.displayName) },
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onApply(selectedTemplate, selectedTint, selectedSpacing) }) {
+                Text("Apply")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+/**
+ * Deleted Pages Trash Bin overlay for Notebooks and PDFs:
+ * - Shows soft-deleted pages with deletion timestamp and lazy preview
+ * - Actions: Restore (to original/nearest index with all ink & margins intact), Delete Permanently, Empty Trash
+ */
+@Composable
+fun DeletedPagesScreen(
+    deletedPages: List<VirtualPage>,
+    primaryPdfSource: String?,
+    pdfController: PdfDocumentController,
+    onRestorePage: (String) -> Unit,
+    onPermanentDeletePage: (String) -> Unit,
+    onEmptyTrash: () -> Unit,
+    onClose: () -> Unit,
+) {
+    var confirmEmptyTrash by remember { mutableStateOf(false) }
+    var pendingPermanentDeleteId by remember { mutableStateOf<String?>(null) }
+    val dateFmt = remember { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()) }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxSize()
+            .zIndex(19f),
+        color = MaterialTheme.colorScheme.background,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .safeDrawingPadding(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Deleted Pages",
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                    )
+                    Text(
+                        text = "${deletedPages.size} trashed page(s) • Ink & margins preserved until permanently deleted",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (deletedPages.isNotEmpty()) {
+                        OutlinedButton(
+                            onClick = { confirmEmptyTrash = true },
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error,
+                            ),
+                        ) {
+                            Icon(Icons.Filled.DeleteForever, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Empty Trash")
+                        }
+                    }
+                    IconButton(onClick = onClose) {
+                        Icon(Icons.Filled.Close, contentDescription = "Close Deleted Pages")
+                    }
+                }
+            }
+            HorizontalDivider()
+
+            if (deletedPages.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.DeleteOutline,
+                            contentDescription = null,
+                            modifier = Modifier.size(48.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                        )
+                        Text(
+                            text = "Trash is empty",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = "Pages you remove from Document Overview appear here so you can restore them anytime.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 180.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentPadding = PaddingValues(14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    items(deletedPages, key = { it.id }) { page ->
+                        var thumbBitmap by remember(page.id, page.rotation) { mutableStateOf<Bitmap?>(null) }
+                        val source = page.pdfSourcePath ?: primaryPdfSource
+                        val pdfIdx = page.pdfSourcePageIndex
+                        LaunchedEffect(source, pdfIdx, page.rotation) {
+                            thumbBitmap = if (source != null && pdfIdx != null) {
+                                pdfController.getOrRenderThumbnail(
+                                    sourceUriOrPath = source,
+                                    pdfPageIndex = pdfIdx,
+                                    rotationDegrees = page.rotation,
+                                    maxDimensionPx = 200,
+                                )
+                            } else {
+                                null
+                            }
+                        }
+
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                val bg = if (pdfIdx != null) Color.White else Color(page.paperTint.backgroundArgb)
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(0.8f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(bg),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    val bmp = thumbBitmap
+                                    if (bmp != null && !bmp.isRecycled) {
+                                        Image(
+                                            bitmap = bmp.asImageBitmap(),
+                                            contentDescription = null,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    } else {
+                                        Text(
+                                            text = if (pdfIdx != null) "PDF Page ${pdfIdx + 1}" else page.templateType.displayName,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (pdfIdx == null && page.paperTint.isDark) Color(0xFFCBD5E1) else Color(0xFF64748B),
+                                        )
+                                    }
+                                }
+
+                                Text(
+                                    text = "Was page ${page.orderIndex + 1}",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                )
+                                Text(
+                                    text = page.deletedAt?.let { "Deleted ${dateFmt.format(Date(it))}" } ?: "Deleted",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Button(
+                                        onClick = { onRestorePage(page.id) },
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                    ) {
+                                        Icon(Icons.Filled.RestoreFromTrash, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Restore", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                    IconButton(
+                                        onClick = { pendingPermanentDeleteId = page.id },
+                                        modifier = Modifier.size(36.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.DeleteForever,
+                                            contentDescription = "Delete Permanently",
+                                            tint = MaterialTheme.colorScheme.error,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (confirmEmptyTrash) {
+        AlertDialog(
+            onDismissRequest = { confirmEmptyTrash = false },
+            title = { Text("Empty Deleted Pages?") },
+            text = {
+                Text(
+                    "This permanently removes ${deletedPages.size} trashed page(s) and their ink files to reclaim storage. Your original external PDF files are never affected.",
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmEmptyTrash = false
+                        onEmptyTrash()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                ) {
+                    Text("Empty Trash")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmEmptyTrash = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    pendingPermanentDeleteId?.let { targetId ->
+        AlertDialog(
+            onDismissRequest = { pendingPermanentDeleteId = null },
+            title = { Text("Delete Page Permanently?") },
+            text = {
+                Text("This page and its ink annotations cannot be recovered once permanently deleted.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingPermanentDeleteId = null
+                        onPermanentDeletePage(targetId)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingPermanentDeleteId = null }) { Text("Cancel") }
+            },
+        )
+    }
 }

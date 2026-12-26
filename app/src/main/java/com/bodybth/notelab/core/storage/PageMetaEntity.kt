@@ -6,6 +6,8 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.bodybth.notelab.core.model.PageMargins
 import com.bodybth.notelab.core.model.PageTemplateType
+import com.bodybth.notelab.core.model.PaperTint
+import com.bodybth.notelab.core.model.TemplateSpacing
 import com.bodybth.notelab.core.model.VirtualPage
 
 /**
@@ -42,6 +44,9 @@ data class PageMetaEntity(
     val isDeleted: Boolean,
     val pdfSourcePath: String? = null,
     val isBookmarked: Boolean = false,
+    val paperTint: Int = PaperTint.PURE_WHITE.code,
+    val templateSpacing: Int = TemplateSpacing.MEDIUM.code,
+    val deletedAt: Long? = null,
 ) {
     fun toModel(): VirtualPage = VirtualPage(
         id = id,
@@ -55,10 +60,13 @@ data class PageMetaEntity(
         margins = PageMargins(marginLeft, marginTop, marginRight, marginBottom),
         rotation = rotation,
         templateType = PageTemplateType.fromCode(templateType),
+        paperTint = PaperTint.fromCode(paperTint),
+        templateSpacing = TemplateSpacing.fromCode(templateSpacing),
         pdfSourcePageIndex = pdfSourcePageIndex,
         pdfSourcePath = pdfSourcePath,
         isBookmarked = isBookmarked,
         isDeleted = isDeleted,
+        deletedAt = deletedAt,
     )
 
     companion object {
@@ -81,6 +89,9 @@ data class PageMetaEntity(
             isDeleted = page.isDeleted,
             pdfSourcePath = page.pdfSourcePath,
             isBookmarked = page.isBookmarked,
+            paperTint = page.paperTint.code,
+            templateSpacing = page.templateSpacing.code,
+            deletedAt = page.deletedAt,
         )
     }
 }

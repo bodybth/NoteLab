@@ -26,15 +26,19 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Redo
+import androidx.compose.material.icons.automirrored.filled.StickyNote2
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AddBox
+import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.AutoFixNormal
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.BorderColor
 import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Category
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Create
+import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Dock
@@ -48,9 +52,14 @@ import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Margin
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PanTool
+import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Tab
+import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material.icons.filled.VerticalSplit
 import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material.icons.filled.ViewCarousel
 import androidx.compose.material.icons.filled.ViewColumn
@@ -82,8 +91,8 @@ import com.bodybth.notelab.core.model.ToolType
 
 /**
  * Always-visible, StarNote-inspired Main Toolbar supporting Top, Bottom, Left, and Right docking.
- * Exposes core writing + Phase 4 pro tools (Shapes, Lasso, Laser, Layers) cleanly in
- * a scrollable bar without cluttering the canvas.
+ * Exposes core writing, Phase 4 pro tools (Shapes, Lasso, Laser, Layers), and Phase 5 study tools
+ * (Text, Insert Image / Slide Snip / Sticky Note, On-Demand PDF Search, Tabs & Split Screen).
  */
 @Composable
 fun MainToolbar(
@@ -103,6 +112,10 @@ fun MainToolbar(
     wristGuardEnabled: Boolean,
     floatingDockVisible: Boolean,
     layersPanelOpen: Boolean,
+    searchOpen: Boolean = false,
+    openTabCount: Int = 1,
+    splitScreenEnabled: Boolean = false,
+    applyStatusBarPadding: Boolean = true,
     hasSystemClipboardText: Boolean,
     dockEdge: DockEdge,
     onBack: () -> Unit,
@@ -110,6 +123,13 @@ fun MainToolbar(
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onToolTap: (ToolType) -> Unit,
+    onInsertImageFromGallery: () -> Unit = {},
+    onInsertImageFromCamera: () -> Unit = {},
+    onStartSlideCrop: () -> Unit = {},
+    onInsertStickyNote: () -> Unit = {},
+    onTogglePdfSearch: () -> Unit = {},
+    onToggleTabBar: () -> Unit = {},
+    onToggleSplitScreen: () -> Unit = {},
     onToggleLayersPanel: () -> Unit,
     onToggleZoomLock: () -> Unit,
     onToggleWristGuard: () -> Unit,
@@ -131,15 +151,68 @@ fun MainToolbar(
 ) {
     val isHorizontal = dockEdge == DockEdge.TOP || dockEdge == DockEdge.BOTTOM
     val insetsModifier = when (dockEdge) {
-        DockEdge.TOP -> Modifier.statusBarsPadding().displayCutoutPadding()
+        DockEdge.TOP -> if (applyStatusBarPadding) {
+            Modifier.statusBarsPadding().displayCutoutPadding()
+        } else {
+            Modifier.displayCutoutPadding()
+        }
         DockEdge.BOTTOM -> Modifier.navigationBarsPadding().displayCutoutPadding()
         DockEdge.LEFT, DockEdge.RIGHT -> Modifier
-            .statusBarsPadding()
+            .then(if (applyStatusBarPadding) Modifier.statusBarsPadding() else Modifier)
             .navigationBarsPadding()
             .displayCutoutPadding()
     }
 
     var moreMenuExpanded by remember { mutableStateOf(false) }
+    var insertMenuExpanded by remember { mutableStateOf(false) }
+
+    val insertMenuAnchor: @Composable () -> Unit = {
+        Box {
+            ToolbarIconButton(
+                icon = Icons.Filled.AddPhotoAlternate,
+                contentDescription = "Insert Image, Slide Snip or Sticky Note",
+                onClick = { insertMenuExpanded = true },
+            )
+            DropdownMenu(
+                expanded = insertMenuExpanded,
+                onDismissRequest = { insertMenuExpanded = false },
+            ) {
+                DropdownMenuItem(
+                    text = { Text("Image from Gallery") },
+                    leadingIcon = { Icon(Icons.Filled.PhotoLibrary, contentDescription = null) },
+                    onClick = {
+                        insertMenuExpanded = false
+                        onInsertImageFromGallery()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("Take Photo (Camera)") },
+                    leadingIcon = { Icon(Icons.Filled.PhotoCamera, contentDescription = null) },
+                    onClick = {
+                        insertMenuExpanded = false
+                        onInsertImageFromCamera()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("Crop from Page (Slide Snip)") },
+                    leadingIcon = { Icon(Icons.Filled.Crop, contentDescription = null) },
+                    onClick = {
+                        insertMenuExpanded = false
+                        onStartSlideCrop()
+                    },
+                )
+                HorizontalDivider()
+                DropdownMenuItem(
+                    text = { Text("Add Sticky Note") },
+                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.StickyNote2, contentDescription = null) },
+                    onClick = {
+                        insertMenuExpanded = false
+                        onInsertStickyNote()
+                    },
+                )
+            }
+        }
+    }
 
     val moreMenuAnchor: @Composable () -> Unit = {
         Box {
@@ -385,10 +458,18 @@ fun MainToolbar(
                     )
                     ToolbarDividerVertical()
                     UtilityButtons(
+                        isPdfDocument = isPdfDocument,
+                        searchOpen = searchOpen,
+                        openTabCount = openTabCount,
+                        splitScreenEnabled = splitScreenEnabled,
                         layersPanelOpen = layersPanelOpen,
                         zoomLocked = toolState.zoomLocked,
                         wristGuardEnabled = wristGuardEnabled,
                         floatingDockVisible = floatingDockVisible,
+                        insertMenuButton = insertMenuAnchor,
+                        onTogglePdfSearch = onTogglePdfSearch,
+                        onToggleTabBar = onToggleTabBar,
+                        onToggleSplitScreen = onToggleSplitScreen,
                         onToggleLayersPanel = onToggleLayersPanel,
                         onToggleZoomLock = onToggleZoomLock,
                         onToggleWristGuard = onToggleWristGuard,
@@ -460,10 +541,18 @@ fun MainToolbar(
                     )
                     ToolbarDividerHorizontal()
                     UtilityButtons(
+                        isPdfDocument = isPdfDocument,
+                        searchOpen = searchOpen,
+                        openTabCount = openTabCount,
+                        splitScreenEnabled = splitScreenEnabled,
                         layersPanelOpen = layersPanelOpen,
                         zoomLocked = toolState.zoomLocked,
                         wristGuardEnabled = wristGuardEnabled,
                         floatingDockVisible = floatingDockVisible,
+                        insertMenuButton = insertMenuAnchor,
+                        onTogglePdfSearch = onTogglePdfSearch,
+                        onToggleTabBar = onToggleTabBar,
+                        onToggleSplitScreen = onToggleSplitScreen,
                         onToggleLayersPanel = onToggleLayersPanel,
                         onToggleZoomLock = onToggleZoomLock,
                         onToggleWristGuard = onToggleWristGuard,
@@ -542,6 +631,12 @@ private fun ToolModeButtons(
         onClick = { onToolTap(ToolType.SHAPES) },
     )
     ToolbarIconButton(
+        icon = Icons.Filled.TextFields,
+        contentDescription = "Text Box",
+        selected = toolState.toolType == ToolType.TEXT,
+        onClick = { onToolTap(ToolType.TEXT) },
+    )
+    ToolbarIconButton(
         icon = Icons.Filled.HighlightAlt,
         contentDescription = "Lasso",
         selected = toolState.toolType == ToolType.LASSO,
@@ -564,10 +659,18 @@ private fun ToolModeButtons(
 
 @Composable
 private fun UtilityButtons(
+    isPdfDocument: Boolean,
+    searchOpen: Boolean,
+    openTabCount: Int,
+    splitScreenEnabled: Boolean,
     layersPanelOpen: Boolean,
     zoomLocked: Boolean,
     wristGuardEnabled: Boolean,
     floatingDockVisible: Boolean,
+    insertMenuButton: @Composable () -> Unit,
+    onTogglePdfSearch: () -> Unit,
+    onToggleTabBar: () -> Unit,
+    onToggleSplitScreen: () -> Unit,
     onToggleLayersPanel: () -> Unit,
     onToggleZoomLock: () -> Unit,
     onToggleWristGuard: () -> Unit,
@@ -575,6 +678,27 @@ private fun UtilityButtons(
     onOpenSettings: () -> Unit,
     moreMenuButton: @Composable () -> Unit,
 ) {
+    insertMenuButton()
+    if (isPdfDocument) {
+        ToolbarIconButton(
+            icon = Icons.Filled.Search,
+            contentDescription = "Search PDF Text",
+            selected = searchOpen,
+            onClick = onTogglePdfSearch,
+        )
+    }
+    ToolbarIconButton(
+        icon = Icons.Filled.Tab,
+        contentDescription = "Open Tabs ($openTabCount)",
+        selected = openTabCount > 1,
+        onClick = onToggleTabBar,
+    )
+    ToolbarIconButton(
+        icon = Icons.Filled.VerticalSplit,
+        contentDescription = "Split Screen",
+        selected = splitScreenEnabled,
+        onClick = onToggleSplitScreen,
+    )
     ToolbarIconButton(
         icon = Icons.Filled.Layers,
         contentDescription = "Layers",

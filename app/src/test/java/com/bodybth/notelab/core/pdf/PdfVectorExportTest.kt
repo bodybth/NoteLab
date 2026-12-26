@@ -364,4 +364,108 @@ class PdfVectorExportTest {
             assertEquals(1, reloaded.numberOfPages)
         }
     }
+
+    @Test
+    fun phase5ImagesArabicTextAndStickyNotesExportCleanlyToPdf() {
+        val page = VirtualPage(
+            id = "p_phase5",
+            documentId = "doc_phase5",
+            orderIndex = 0,
+            width = 595f,
+            height = 842f,
+            isInfinite = false,
+        )
+        val layer = com.bodybth.notelab.core.model.Layer.createDefault(page.id)
+
+        // Create a real valid 1x1 PNG asset in a temporary assetsDir (works in pure JVM without Android BitmapFactory)
+        val assetsDir = tempFolder.newFolder("export_assets")
+        val tinyPngBytes = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90.toByte(), 0x77, 0x53, 0xDE.toByte(),
+            0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54,
+            0x08, 0xD7.toByte(), 0x63, 0xF8.toByte(), 0xCF.toByte(), 0xC0.toByte(), 0x00, 0x00,
+            0x03, 0x01, 0x01, 0x00, 0x18, 0xDD.toByte(), 0x8D.toByte(), 0xB0.toByte(),
+            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+            0xAE.toByte(), 0x42, 0x60, 0x82.toByte(),
+        )
+        File(assetsDir, "diagram_png_1.png").writeBytes(tinyPngBytes)
+
+        val elements = listOf(
+            com.bodybth.notelab.core.model.ImageElement(
+                id = "img_export_1",
+                layerId = layer.id,
+                assetId = "diagram_png_1",
+                x = 50f,
+                y = 60f,
+                widthWorld = 240f,
+                heightWorld = 160f,
+                rotationDeg = 5f,
+                opacity = 0.95f,
+            ),
+            com.bodybth.notelab.core.model.TextElement(
+                id = "txt_arabic_en",
+                layerId = layer.id,
+                text = "Thermodynamics: القوانين الأساسية\nΔU = Q - W",
+                x = 50f,
+                y = 260f,
+                widthWorld = 320f,
+                fontSizeWorld = 18f,
+                colorArgb = 0xFF1565C0.toInt(),
+                isBold = true,
+                isItalic = true,
+                alignment = com.bodybth.notelab.core.model.TextAlignment.CENTER,
+                backgroundColorArgb = 0xB8FFF9C4.toInt(),
+            ),
+            com.bodybth.notelab.core.model.StickyNoteElement(
+                id = "sticky_expanded",
+                layerId = layer.id,
+                x = 50f,
+                y = 380f,
+                widthWorld = 220f,
+                heightWorld = 140f,
+                title = "Key Insight",
+                body = "Use isentropic relation for ideal gas.",
+                noteColorArgb = com.bodybth.notelab.core.model.StickyNoteElement.COLOR_YELLOW,
+                isCollapsed = false,
+            ),
+            com.bodybth.notelab.core.model.StickyNoteElement(
+                id = "sticky_collapsed",
+                layerId = layer.id,
+                x = 420f,
+                y = 80f,
+                title = "Slide Pin",
+                body = "Review slide 12 before exam",
+                noteColorArgb = com.bodybth.notelab.core.model.StickyNoteElement.COLOR_MINT,
+                isCollapsed = true,
+            ),
+        )
+
+        val outFile = File(tempFolder.root, "phase5_images_text_sticky.pdf")
+        PDDocument(MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+            val pdPage = PDPage(PDRectangle(page.width, page.height))
+            doc.addPage(pdPage)
+            PDPageContentStream(doc, pdPage).use { cs ->
+                PdfVectorStrokeWriter.writeVisibleLayers(
+                    contentStream = cs,
+                    page = page,
+                    layers = listOf(layer),
+                    elements = elements,
+                    outDoc = doc,
+                    outPage = pdPage,
+                    assetsDir = assetsDir,
+                )
+            }
+            doc.save(outFile)
+        }
+
+        assertTrue("Phase 5 PDF must exist and be non-empty", outFile.exists() && outFile.length() > 800L)
+        PDDocument.load(outFile, MemoryUsageSetting.setupTempFileOnly()).use { reloaded ->
+            assertEquals(1, reloaded.numberOfPages)
+            val annots = reloaded.getPage(0).annotations
+            assertEquals("Collapsed sticky note must export as 1 PDAnnotationText popup", 1, annots.size)
+            assertEquals("Review slide 12 before exam", annots[0].contents)
+        }
+    }
 }

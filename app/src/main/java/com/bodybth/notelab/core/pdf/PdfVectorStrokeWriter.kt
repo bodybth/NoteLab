@@ -1,19 +1,35 @@
 package com.bodybth.notelab.core.pdf
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import com.bodybth.notelab.core.model.Element
+import com.bodybth.notelab.core.model.ImageElement
 import com.bodybth.notelab.core.model.Layer
 import com.bodybth.notelab.core.model.PageGeometry
 import com.bodybth.notelab.core.model.ShapeElement
 import com.bodybth.notelab.core.model.ShapeType
+import com.bodybth.notelab.core.model.StickyNoteElement
 import com.bodybth.notelab.core.model.StrokeElement
+import com.bodybth.notelab.core.model.TextAlignment
 import com.bodybth.notelab.core.model.TextElement
 import com.bodybth.notelab.core.model.ToolType
 import com.bodybth.notelab.core.model.VirtualPage
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
+import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import com.tom_roush.pdfbox.pdmodel.font.PDFont
+import com.tom_roush.pdfbox.pdmodel.font.PDType0Font
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import com.tom_roush.pdfbox.pdmodel.graphics.blend.BlendMode
+import com.tom_roush.pdfbox.pdmodel.graphics.color.PDColor
+import com.tom_roush.pdfbox.pdmodel.graphics.color.PDDeviceRGB
+import com.tom_roush.pdfbox.pdmodel.graphics.image.LosslessFactory
+import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
 import com.tom_roush.pdfbox.pdmodel.graphics.state.PDExtendedGraphicsState
+import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationText
 import com.tom_roush.pdfbox.util.Matrix
+import java.io.File
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
@@ -22,11 +38,47 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Pure PDFBox vector writer rendering [StrokeElement]s, [ShapeElement]s, and [TextElement]s
- * directly as native PDF vector paths & searchable PDF text across visible [Layer]s in ascending
- * `orderIndex` order, honoring per-layer opacity.
+ * Pure PDFBox vector writer rendering [StrokeElement]s, [ShapeElement]s, [TextElement]s
+ * (Latin + Unicode/Arabic), [ImageElement]s, and [StickyNoteElement]s across visible [Layer]s
+ * in ascending `orderIndex` order, honoring per-layer opacity.
  */
 object PdfVectorStrokeWriter {
+
+    private class ExportContext(
+        val outDoc: PDDocument?,
+        val outPage: PDPage?,
+        val assetsDir: File?,
+    ) {
+        private var unicodeFontLoaded = false
+        private var cachedUnicodeFont: PDFont? = null
+
+        fun getUnicodeFont(): PDFont? {
+            if (unicodeFontLoaded) return cachedUnicodeFont
+            unicodeFontLoaded = true
+            val doc = outDoc ?: return null
+            val candidatePaths = listOf(
+                "/system/fonts/NotoSansArabic-Regular.ttf",
+                "/system/fonts/NotoNaskhArabic-Regular.ttf",
+                "/system/fonts/DroidSansArabic.ttf",
+                "/system/fonts/Roboto-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+            )
+            for (path in candidatePaths) {
+                val f = File(path)
+                if (f.exists() && f.isFile && f.length() > 1024L) {
+                    val loaded: PDFont? = runCatching {
+                        f.inputStream().use { ins -> PDType0Font.load(doc, ins, true) }
+                    }.getOrNull()
+                    if (loaded != null) {
+                        cachedUnicodeFont = loaded
+                        return loaded
+                    }
+                }
+            }
+            return null
+        }
+    }
 
     fun collectVisibleOrderedElements(
         layers: List<Layer>,
@@ -56,11 +108,15 @@ object PdfVectorStrokeWriter {
         page: VirtualPage,
         layers: List<Layer>,
         elements: List<Element>,
+        outDoc: PDDocument? = null,
+        outPage: PDPage? = null,
+        assetsDir: File? = null,
     ) {
         val ordered = collectVisibleOrderedElements(layers, elements)
         if (ordered.isEmpty()) return
 
         val gsCache = HashMap<Int, PDExtendedGraphicsState>()
+        val exportCtx = ExportContext(outDoc = outDoc, outPage = outPage, assetsDir = assetsDir)
         contentStream.setLineCapStyle(1)
         contentStream.setLineJoinStyle(1)
 
@@ -68,7 +124,9 @@ object PdfVectorStrokeWriter {
             when (element) {
                 is StrokeElement -> writeSingleStroke(contentStream, page, element, layerOpacity, gsCache)
                 is ShapeElement -> writeSingleShape(contentStream, page, element, layerOpacity, gsCache)
-                is TextElement -> writeSingleText(contentStream, page, element, layerOpacity, gsCache)
+                is TextElement -> writeSingleText(contentStream, page, element, layerOpacity, gsCache, exportCtx)
+                is ImageElement -> writeSingleImage(contentStream, page, element, layerOpacity, gsCache, exportCtx)
+                is StickyNoteElement -> writeSingleStickyNote(contentStream, page, element, layerOpacity, gsCache, exportCtx)
             }
         }
     }
@@ -189,7 +247,7 @@ object PdfVectorStrokeWriter {
                 contentStream.restoreGraphicsState()
             }
 
-            ToolType.ERASER, ToolType.HAND, ToolType.SHAPES, ToolType.LASSO, ToolType.LASER -> Unit
+            ToolType.ERASER, ToolType.HAND, ToolType.SHAPES, ToolType.LASSO, ToolType.LASER, ToolType.TEXT -> Unit
         }
     }
 
@@ -293,7 +351,8 @@ object PdfVectorStrokeWriter {
     }
 
     /**
-     * Emits [TextElement] as real searchable PDF vector text using [PDType1Font.HELVETICA].
+     * Emits [TextElement] as real searchable PDF vector text, loading a system Unicode TTF via
+     * [PDType0Font] whenever non-WinAnsi characters (e.g. Arabic) are present and falling back cleanly.
      */
     private fun writeSingleText(
         contentStream: PDPageContentStream,
@@ -301,12 +360,14 @@ object PdfVectorStrokeWriter {
         textEl: TextElement,
         layerOpacity: Float,
         gsCache: HashMap<Int, PDExtendedGraphicsState>,
+        exportCtx: ExportContext,
     ) {
+        if (textEl.text.isBlank()) return
         val effOpacity = (textEl.opacity * layerOpacity).coerceIn(0.01f, 1f)
         val r = ((textEl.colorArgb shr 16) and 0xFF) / 255f
         val g = ((textEl.colorArgb shr 8) and 0xFF) / 255f
         val b = (textEl.colorArgb and 0xFF) / 255f
-        val fontSize = textEl.fontSizeWorld.coerceAtLeast(6f)
+        val fontSize = textEl.fontSizeWorld.coerceIn(6f, 120f)
         val lines = TextElement.wrapLines(textEl.text, textEl.widthWorld, fontSize)
         val lineHeight = fontSize * TextElement.LINE_HEIGHT_MULTIPLIER
         val unrotH = TextElement.computeUnrotatedHeight(textEl.text, textEl.widthWorld, fontSize)
@@ -316,34 +377,266 @@ object PdfVectorStrokeWriter {
         val cxPdf = PageGeometry.worldToPdfX(page, cxWorld)
         val cyPdf = PageGeometry.worldToPdfY(page, cyWorld)
 
+        val needsUnicode = containsNonWinAnsi(textEl.text)
+        val unicodeFont = if (needsUnicode) exportCtx.getUnicodeFont() else null
+        val font: PDFont = unicodeFont ?: selectHelveticaFont(textEl.isBold, textEl.isItalic)
+        val useUnicode = unicodeFont != null
+
         contentStream.saveGraphicsState()
-        contentStream.setGraphicsStateParameters(
-            getGraphicsState(gsCache, effOpacity, multiply = false, isFill = true),
-        )
-        contentStream.setNonStrokingColor(r, g, b)
         if (abs(textEl.rotationDeg) >= 0.01f) {
-            // PDF Y-axis points upward, so clockwise screen rotation is negative radians in PDF space
             val radPdf = -Math.toRadians(textEl.rotationDeg.toDouble())
             contentStream.transform(Matrix.getTranslateInstance(cxPdf, cyPdf))
             contentStream.transform(Matrix.getRotateInstance(radPdf, 0f, 0f))
             contentStream.transform(Matrix.getTranslateInstance(-cxPdf, -cyPdf))
         }
 
+        // Optional translucent background box behind text
+        if (textEl.backgroundColorArgb != 0) {
+            val bgAlpha = ((((textEl.backgroundColorArgb ushr 24) and 0xFF) / 255f) * effOpacity).coerceIn(0.02f, 1f)
+            val br = ((textEl.backgroundColorArgb shr 16) and 0xFF) / 255f
+            val bg = ((textEl.backgroundColorArgb shr 8) and 0xFF) / 255f
+            val bb = (textEl.backgroundColorArgb and 0xFF) / 255f
+            contentStream.setGraphicsStateParameters(
+                getGraphicsState(gsCache, bgAlpha, multiply = false, isFill = true),
+            )
+            contentStream.setNonStrokingColor(br, bg, bb)
+            val pdfLeft = PageGeometry.worldToPdfX(page, textEl.x - 6f)
+            val pdfBottom = PageGeometry.worldToPdfY(page, textEl.y + unrotH + 4f)
+            contentStream.addRect(pdfLeft, pdfBottom, textEl.widthWorld + 12f, unrotH + 8f)
+            contentStream.fill()
+        }
+
+        contentStream.setGraphicsStateParameters(
+            getGraphicsState(gsCache, effOpacity, multiply = false, isFill = true),
+        )
+        contentStream.setNonStrokingColor(r, g, b)
+
         contentStream.beginText()
-        contentStream.setFont(PDType1Font.HELVETICA, fontSize)
+        contentStream.setFont(font, fontSize)
         var baselineWorldY = textEl.y + fontSize
         for (line in lines) {
-            val safe = sanitizeForWinAnsi(line)
-            if (safe.isNotEmpty()) {
-                val tx = PageGeometry.worldToPdfX(page, textEl.x)
+            val toDraw = if (useUnicode) sanitizeForUnicodeFont(line) else sanitizeForWinAnsi(line)
+            if (toDraw.isNotEmpty()) {
+                val measuredWidth = runCatching { (font.getStringWidth(toDraw) / 1000f) * fontSize }.getOrDefault(0f)
+                val worldStartX = when (textEl.alignment) {
+                    TextAlignment.LEFT -> textEl.x
+                    TextAlignment.CENTER -> textEl.x + ((textEl.widthWorld - measuredWidth) * 0.5f).coerceAtLeast(0f)
+                    TextAlignment.RIGHT -> textEl.x + (textEl.widthWorld - measuredWidth).coerceAtLeast(0f)
+                }
+                val tx = PageGeometry.worldToPdfX(page, worldStartX)
                 val ty = PageGeometry.worldToPdfY(page, baselineWorldY)
                 contentStream.setTextMatrix(Matrix.getTranslateInstance(tx, ty))
-                contentStream.showText(safe)
+                runCatching { contentStream.showText(toDraw) }
+                    .onFailure {
+                        val fallback = sanitizeForWinAnsi(line)
+                        if (fallback.isNotEmpty()) {
+                            contentStream.setFont(selectHelveticaFont(textEl.isBold, textEl.isItalic), fontSize)
+                            contentStream.showText(fallback)
+                            contentStream.setFont(font, fontSize)
+                        }
+                    }
             }
             baselineWorldY += lineHeight
         }
         contentStream.endText()
         contentStream.restoreGraphicsState()
+    }
+
+    private fun writeSingleImage(
+        contentStream: PDPageContentStream,
+        page: VirtualPage,
+        image: ImageElement,
+        layerOpacity: Float,
+        gsCache: HashMap<Int, PDExtendedGraphicsState>,
+        exportCtx: ExportContext,
+    ) {
+        val doc = exportCtx.outDoc ?: return
+        val assetsDir = exportCtx.assetsDir ?: return
+        val assetFile = resolveAssetFile(assetsDir, image.assetId) ?: return
+        val pdImage = loadPdfImageXObject(doc, assetFile, image.cropRect) ?: return
+
+        val effOpacity = (image.opacity * layerOpacity).coerceIn(0.01f, 1f)
+        val w = image.widthWorld.coerceAtLeast(4f)
+        val h = image.heightWorld.coerceAtLeast(4f)
+        val pdfLeft = PageGeometry.worldToPdfX(page, image.x)
+        val pdfBottom = PageGeometry.worldToPdfY(page, image.y + h)
+        val cxPdf = pdfLeft + w * 0.5f
+        val cyPdf = pdfBottom + h * 0.5f
+
+        contentStream.saveGraphicsState()
+        contentStream.setGraphicsStateParameters(
+            getGraphicsState(gsCache, effOpacity, multiply = false, isFill = true),
+        )
+        if (abs(image.rotationDeg) >= 0.01f) {
+            val radPdf = -Math.toRadians(image.rotationDeg.toDouble())
+            contentStream.transform(Matrix.getTranslateInstance(cxPdf, cyPdf))
+            contentStream.transform(Matrix.getRotateInstance(radPdf, 0f, 0f))
+            contentStream.transform(Matrix.getTranslateInstance(-cxPdf, -cyPdf))
+        }
+        contentStream.drawImage(pdImage, pdfLeft, pdfBottom, w, h)
+        contentStream.restoreGraphicsState()
+    }
+
+    private fun writeSingleStickyNote(
+        contentStream: PDPageContentStream,
+        page: VirtualPage,
+        note: StickyNoteElement,
+        layerOpacity: Float,
+        gsCache: HashMap<Int, PDExtendedGraphicsState>,
+        exportCtx: ExportContext,
+    ) {
+        val effOpacity = (note.opacity * layerOpacity).coerceIn(0.01f, 1f)
+        val r = ((note.noteColorArgb shr 16) and 0xFF) / 255f
+        val g = ((note.noteColorArgb shr 8) and 0xFF) / 255f
+        val b = (note.noteColorArgb and 0xFF) / 255f
+
+        if (note.isCollapsed) {
+            val s = StickyNoteElement.COLLAPSED_BADGE_SIZE
+            val pdfLeft = PageGeometry.worldToPdfX(page, note.x)
+            val pdfBottom = PageGeometry.worldToPdfY(page, note.y + s)
+
+            exportCtx.outPage?.let { pdPage ->
+                runCatching {
+                    val annot = PDAnnotationText().apply {
+                        rectangle = PDRectangle(pdfLeft, pdfBottom, s, s)
+                        titlePopup = note.title.ifBlank { "Note" }
+                        contents = note.body.ifBlank { note.title }
+                        name = PDAnnotationText.NAME_NOTE
+                        color = PDColor(floatArrayOf(r, g, b), PDDeviceRGB.INSTANCE)
+                    }
+                    pdPage.annotations.add(annot)
+                }
+            }
+            return
+        }
+
+        // Expanded sticky note: crisp vector pastel callout box
+        val w = note.widthWorld.coerceAtLeast(120f)
+        val h = note.heightWorld.coerceAtLeast(90f)
+        val headerH = 24f
+        val pdfLeft = PageGeometry.worldToPdfX(page, note.x)
+        val pdfBottom = PageGeometry.worldToPdfY(page, note.y + h)
+        val pdfTop = pdfBottom + h
+
+        contentStream.saveGraphicsState()
+        contentStream.setGraphicsStateParameters(
+            getGraphicsState(gsCache, effOpacity, multiply = false, isFill = true),
+        )
+        contentStream.setNonStrokingColor(r, g, b)
+        contentStream.addRect(pdfLeft, pdfBottom, w, h)
+        contentStream.fill()
+
+        contentStream.setNonStrokingColor((r * 0.88f).coerceIn(0f, 1f), (g * 0.88f).coerceIn(0f, 1f), (b * 0.88f).coerceIn(0f, 1f))
+        contentStream.addRect(pdfLeft, pdfTop - headerH, w, headerH)
+        contentStream.fill()
+
+        contentStream.setGraphicsStateParameters(
+            getGraphicsState(gsCache, effOpacity, multiply = false, isFill = false),
+        )
+        contentStream.setStrokingColor((r * 0.72f).coerceIn(0f, 1f), (g * 0.72f).coerceIn(0f, 1f), (b * 0.72f).coerceIn(0f, 1f))
+        contentStream.setLineWidth(1.0f)
+        contentStream.addRect(pdfLeft, pdfBottom, w, h)
+        contentStream.stroke()
+        contentStream.restoreGraphicsState()
+
+        val titleEl = TextElement(
+            id = "${note.id}_title",
+            layerId = note.layerId,
+            text = note.title.ifBlank { "Note" },
+            x = note.x + 8f,
+            y = note.y + 5f,
+            widthWorld = w - 16f,
+            fontSizeWorld = 12f,
+            colorArgb = 0xFF1E293B.toInt(),
+            opacity = effOpacity,
+            isBold = true,
+        )
+        writeSingleText(contentStream, page, titleEl, 1f, gsCache, exportCtx)
+
+        if (note.body.isNotBlank()) {
+            val bodyEl = TextElement(
+                id = "${note.id}_body",
+                layerId = note.layerId,
+                text = note.body,
+                x = note.x + 8f,
+                y = note.y + headerH + 6f,
+                widthWorld = w - 16f,
+                fontSizeWorld = 11.5f,
+                colorArgb = 0xFF1E293B.toInt(),
+                opacity = effOpacity,
+            )
+            writeSingleText(contentStream, page, bodyEl, 1f, gsCache, exportCtx)
+        }
+    }
+
+    private fun resolveAssetFile(assetsDir: File, assetId: String): File? {
+        val safe = assetId.replace(Regex("[^a-zA-Z0-9_-]"), "")
+        for (ext in listOf("webp", "png", "jpg", "jpeg")) {
+            val f = File(assetsDir, "$safe.$ext")
+            if (f.exists() && f.length() > 0L) return f
+        }
+        return null
+    }
+
+    private fun loadPdfImageXObject(
+        doc: PDDocument,
+        file: File,
+        cropRect: com.bodybth.notelab.core.model.NormalizedCropRect?,
+    ): PDImageXObject? {
+        val ext = file.extension.lowercase()
+        val hasCrop = cropRect != null && !cropRect.isFullImage
+        if (!hasCrop && (ext == "png" || ext == "jpg" || ext == "jpeg")) {
+            runCatching {
+                return PDImageXObject.createFromFileByContent(file, doc)
+            }
+        }
+        return runCatching {
+            val decoded = BitmapFactory.decodeFile(file.absolutePath) ?: return null
+            var cropped: Bitmap? = null
+            try {
+                val target = if (cropRect != null && !cropRect.isFullImage) {
+                    val c = cropRect.clamped()
+                    val sx = (c.left * decoded.width).roundToInt().coerceIn(0, decoded.width - 1)
+                    val sy = (c.top * decoded.height).roundToInt().coerceIn(0, decoded.height - 1)
+                    val sw = ((c.right - c.left) * decoded.width).roundToInt().coerceIn(1, decoded.width - sx)
+                    val sh = ((c.bottom - c.top) * decoded.height).roundToInt().coerceIn(1, decoded.height - sy)
+                    cropped = Bitmap.createBitmap(decoded, sx, sy, sw, sh)
+                    cropped
+                } else {
+                    decoded
+                }
+                LosslessFactory.createFromImage(doc, target)
+            } finally {
+                if (cropped != null && !cropped.isRecycled) cropped.recycle()
+                if (!decoded.isRecycled) decoded.recycle()
+            }
+        }.getOrNull()
+    }
+
+    private fun selectHelveticaFont(isBold: Boolean, isItalic: Boolean): PDFont = when {
+        isBold && isItalic -> PDType1Font.HELVETICA_BOLD_OBLIQUE
+        isBold -> PDType1Font.HELVETICA_BOLD
+        isItalic -> PDType1Font.HELVETICA_OBLIQUE
+        else -> PDType1Font.HELVETICA
+    }
+
+    private fun containsNonWinAnsi(text: String): Boolean {
+        for (ch in text) {
+            val c = ch.code
+            if (c > 255 || (c in 127..159)) return true
+        }
+        return false
+    }
+
+    private fun sanitizeForUnicodeFont(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        for (ch in raw) {
+            when {
+                ch == '\t' -> sb.append("    ")
+                ch.code >= 32 -> sb.append(ch)
+            }
+        }
+        return sb.toString()
     }
 
     private fun sanitizeForWinAnsi(raw: String): String {

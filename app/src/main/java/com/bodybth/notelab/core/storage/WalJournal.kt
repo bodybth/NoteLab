@@ -49,6 +49,8 @@ object WalJournal {
     private const val OP_SET_LAYERS: Byte = 7
     private const val OP_ADD_ELEMENT_V3: Byte = 8
     private const val OP_REPLACE_ELEMENTS_V3: Byte = 9
+    private const val OP_ADD_ELEMENT_V4: Byte = 10
+    private const val OP_REPLACE_ELEMENTS_V4: Byte = 11
     private const val MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
 
     fun appendRecord(walFile: File, record: WalRecord) {
@@ -63,8 +65,13 @@ object WalJournal {
                     opCode = OP_ADD_STROKE
                     PageBinarySerializer.writeStrokeBody(dataOut, record.stroke, includeGroupId = false)
                 } else {
-                    opCode = OP_ADD_ELEMENT_V3
-                    PageBinarySerializer.writeElement(dataOut, record.stroke, includeGroupId = true)
+                    opCode = OP_ADD_ELEMENT_V4
+                    PageBinarySerializer.writeElement(
+                        dataOut,
+                        record.stroke,
+                        includeGroupId = true,
+                        includeV4Fields = true,
+                    )
                 }
             }
             is WalRecord.RemoveStrokes -> {
@@ -85,18 +92,28 @@ object WalJournal {
                 opCode = OP_CLEAR_PAGE
             }
             is WalRecord.AddElement -> {
-                opCode = OP_ADD_ELEMENT_V3
-                PageBinarySerializer.writeElement(dataOut, record.element, includeGroupId = true)
+                opCode = OP_ADD_ELEMENT_V4
+                PageBinarySerializer.writeElement(
+                    dataOut,
+                    record.element,
+                    includeGroupId = true,
+                    includeV4Fields = true,
+                )
             }
             is WalRecord.ReplaceElements -> {
-                opCode = OP_REPLACE_ELEMENTS_V3
+                opCode = OP_REPLACE_ELEMENTS_V4
                 dataOut.writeInt(record.removeIds.size)
                 for (id in record.removeIds) {
                     dataOut.writeUTF(id)
                 }
                 dataOut.writeInt(record.addElements.size)
                 for (el in record.addElements) {
-                    PageBinarySerializer.writeElement(dataOut, el, includeGroupId = true)
+                    PageBinarySerializer.writeElement(
+                        dataOut,
+                        el,
+                        includeGroupId = true,
+                        includeV4Fields = true,
+                    )
                 }
             }
             is WalRecord.SetLayers -> {
@@ -204,11 +221,15 @@ object WalJournal {
                             orderedElements.clear()
                         }
                         OP_ADD_ELEMENT_V2 -> {
-                            val el = PageBinarySerializer.readElement(payloadIn, includeGroupId = false)
+                            val el = PageBinarySerializer.readElement(payloadIn, includeGroupId = false, includeV4Fields = false)
                             orderedElements[el.id] = el
                         }
                         OP_ADD_ELEMENT_V3 -> {
-                            val el = PageBinarySerializer.readElement(payloadIn, includeGroupId = true)
+                            val el = PageBinarySerializer.readElement(payloadIn, includeGroupId = true, includeV4Fields = false)
+                            orderedElements[el.id] = el
+                        }
+                        OP_ADD_ELEMENT_V4 -> {
+                            val el = PageBinarySerializer.readElement(payloadIn, includeGroupId = true, includeV4Fields = true)
                             orderedElements[el.id] = el
                         }
                         OP_REPLACE_ELEMENTS_V2 -> {
@@ -218,7 +239,7 @@ object WalJournal {
                             }
                             val addCount = payloadIn.readInt()
                             for (i in 0 until addCount) {
-                                val el = PageBinarySerializer.readElement(payloadIn, includeGroupId = false)
+                                val el = PageBinarySerializer.readElement(payloadIn, includeGroupId = false, includeV4Fields = false)
                                 orderedElements[el.id] = el
                             }
                         }
@@ -229,7 +250,18 @@ object WalJournal {
                             }
                             val addCount = payloadIn.readInt()
                             for (i in 0 until addCount) {
-                                val el = PageBinarySerializer.readElement(payloadIn, includeGroupId = true)
+                                val el = PageBinarySerializer.readElement(payloadIn, includeGroupId = true, includeV4Fields = false)
+                                orderedElements[el.id] = el
+                            }
+                        }
+                        OP_REPLACE_ELEMENTS_V4 -> {
+                            val removeCount = payloadIn.readInt()
+                            for (i in 0 until removeCount) {
+                                orderedElements.remove(payloadIn.readUTF())
+                            }
+                            val addCount = payloadIn.readInt()
+                            for (i in 0 until addCount) {
+                                val el = PageBinarySerializer.readElement(payloadIn, includeGroupId = true, includeV4Fields = true)
                                 orderedElements[el.id] = el
                             }
                         }

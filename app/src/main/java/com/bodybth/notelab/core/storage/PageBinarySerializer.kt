@@ -1,11 +1,15 @@
 package com.bodybth.notelab.core.storage
 
 import com.bodybth.notelab.core.model.Element
+import com.bodybth.notelab.core.model.ImageElement
 import com.bodybth.notelab.core.model.Layer
+import com.bodybth.notelab.core.model.NormalizedCropRect
 import com.bodybth.notelab.core.model.PageSnapshot
 import com.bodybth.notelab.core.model.ShapeElement
 import com.bodybth.notelab.core.model.ShapeType
+import com.bodybth.notelab.core.model.StickyNoteElement
 import com.bodybth.notelab.core.model.StrokeElement
+import com.bodybth.notelab.core.model.TextAlignment
 import com.bodybth.notelab.core.model.TextElement
 import com.bodybth.notelab.core.model.ToolType
 import com.bodybth.notelab.core.model.WorldBounds
@@ -30,15 +34,17 @@ import java.util.zip.InflaterInputStream
  *      - `1` (Phase 1–3: StrokeElement + single/multi layers)
  *      - `2` (Phase 4: StrokeElement + ShapeElement + Multi-Layer)
  *      - `3` (Phase 4.1: StrokeElement + ShapeElement + TextElement + optional persistent `groupId`)
+ *      - `4` (Phase 5: + ImageElement referencing external assetId, StickyNoteElement, rich TextElement styling)
  *  - 1 byte compression flag: 1 = DEFLATE
  *
- * Strictly backwards-compatible: `readSnapshot` seamlessly reads `version = 1`, `2`, and `3` files.
+ * Strictly backwards-compatible: `readSnapshot` seamlessly reads `version = 1`, `2`, `3`, and `4` files.
  */
 object PageBinarySerializer {
     private val MAGIC = byteArrayOf('N'.code.toByte(), 'L'.code.toByte(), 'A'.code.toByte(), 'B'.code.toByte())
     const val FORMAT_VERSION_V1: Short = 1
     const val FORMAT_VERSION_V2: Short = 2
-    const val FORMAT_VERSION: Short = 3
+    const val FORMAT_VERSION_V3: Short = 3
+    const val FORMAT_VERSION: Short = 4
     private const val COMPRESSION_DEFLATE: Byte = 1
 
     fun writeSnapshot(
@@ -64,9 +70,15 @@ object PageBinarySerializer {
             }
 
             dataOut.writeInt(snapshot.elements.size)
-            val includeGroupId = formatVersion >= FORMAT_VERSION
+            val includeGroupId = formatVersion >= FORMAT_VERSION_V3
+            val includeV4Fields = formatVersion >= FORMAT_VERSION
             for (element in snapshot.elements) {
-                writeElement(dataOut, element, includeGroupId = includeGroupId)
+                writeElement(
+                    out = dataOut,
+                    element = element,
+                    includeGroupId = includeGroupId,
+                    includeV4Fields = includeV4Fields,
+                )
             }
             dataOut.flush()
             deflateOut.finish()
@@ -85,7 +97,12 @@ object PageBinarySerializer {
             throw IOException("Invalid NoteLab page file magic header")
         }
         val version = headerIn.readShort()
-        if (version != FORMAT_VERSION_V1 && version != FORMAT_VERSION_V2 && version != FORMAT_VERSION) {
+        if (
+            version != FORMAT_VERSION_V1 &&
+            version != FORMAT_VERSION_V2 &&
+            version != FORMAT_VERSION_V3 &&
+            version != FORMAT_VERSION
+        ) {
             throw IOException("Unsupported NoteLab page format version: $version")
         }
         val compression = headerIn.readByte()
@@ -112,10 +129,17 @@ object PageBinarySerializer {
         if (elementCount < 0 || elementCount > 5_000_000) {
             throw IOException("Corrupt element count: $elementCount")
         }
-        val includeGroupId = version >= FORMAT_VERSION
+        val includeGroupId = version >= FORMAT_VERSION_V3
+        val includeV4Fields = version >= FORMAT_VERSION
         val elements = ArrayList<Element>(elementCount.coerceAtMost(4096))
         for (i in 0 until elementCount) {
-            elements.add(readElement(dataIn, includeGroupId = includeGroupId))
+            elements.add(
+                readElement(
+                    input = dataIn,
+                    includeGroupId = includeGroupId,
+                    includeV4Fields = includeV4Fields,
+                ),
+            )
         }
 
         return PageSnapshot(
@@ -156,6 +180,7 @@ object PageBinarySerializer {
         out: DataOutputStream,
         element: Element,
         includeGroupId: Boolean = true,
+        includeV4Fields: Boolean = true,
     ) {
         when (element) {
             is StrokeElement -> {
@@ -168,7 +193,15 @@ object PageBinarySerializer {
             }
             is TextElement -> {
                 out.writeByte(Element.TYPE_TEXT.toInt())
-                writeTextBody(out, element, includeGroupId = includeGroupId)
+                writeTextBody(out, element, includeGroupId = includeGroupId, includeV4Fields = includeV4Fields)
+            }
+            is ImageElement -> {
+                out.writeByte(Element.TYPE_IMAGE.toInt())
+                writeImageBody(out, element, includeGroupId = includeGroupId)
+            }
+            is StickyNoteElement -> {
+                out.writeByte(Element.TYPE_STICKY_NOTE.toInt())
+                writeStickyNoteBody(out, element, includeGroupId = includeGroupId)
             }
         }
     }
@@ -176,12 +209,15 @@ object PageBinarySerializer {
     internal fun readElement(
         input: DataInputStream,
         includeGroupId: Boolean = true,
+        includeV4Fields: Boolean = true,
     ): Element {
         val typeTag = input.readByte()
         return when (typeTag) {
             Element.TYPE_STROKE -> readStrokeBody(input, includeGroupId = includeGroupId)
             Element.TYPE_SHAPE -> readShapeBody(input, includeGroupId = includeGroupId)
-            Element.TYPE_TEXT -> readTextBody(input, includeGroupId = includeGroupId)
+            Element.TYPE_TEXT -> readTextBody(input, includeGroupId = includeGroupId, includeV4Fields = includeV4Fields)
+            Element.TYPE_IMAGE -> readImageBody(input, includeGroupId = includeGroupId)
+            Element.TYPE_STICKY_NOTE -> readStickyNoteBody(input, includeGroupId = includeGroupId)
             else -> throw IOException("Unsupported element type tag: $typeTag")
         }
     }
@@ -340,12 +376,11 @@ object PageBinarySerializer {
         out: DataOutputStream,
         textEl: TextElement,
         includeGroupId: Boolean = true,
+        includeV4Fields: Boolean = true,
     ) {
         out.writeUTF(textEl.id)
         out.writeUTF(textEl.layerId)
-        val textBytes = textEl.text.toByteArray(Charsets.UTF_8)
-        out.writeInt(textBytes.size)
-        out.write(textBytes)
+        writeLengthPrefixedUtf8(out, textEl.text)
         out.writeFloat(textEl.x)
         out.writeFloat(textEl.y)
         out.writeFloat(textEl.widthWorld)
@@ -361,21 +396,22 @@ object PageBinarySerializer {
         if (includeGroupId) {
             writeOptionalUtf(out, textEl.groupId)
         }
+        if (includeV4Fields) {
+            out.writeBoolean(textEl.isBold)
+            out.writeBoolean(textEl.isItalic)
+            out.writeByte(textEl.alignment.id.toInt())
+            out.writeInt(textEl.backgroundColorArgb)
+        }
     }
 
     internal fun readTextBody(
         input: DataInputStream,
         includeGroupId: Boolean = true,
+        includeV4Fields: Boolean = true,
     ): TextElement {
         val id = input.readUTF()
         val layerId = input.readUTF()
-        val textLen = input.readInt()
-        if (textLen < 0 || textLen > 2_000_000) {
-            throw IOException("Corrupt text length: $textLen")
-        }
-        val textBytes = ByteArray(textLen)
-        input.readFully(textBytes)
-        val text = String(textBytes, Charsets.UTF_8)
+        val text = readLengthPrefixedUtf8(input)
         val x = input.readFloat()
         val y = input.readFloat()
         val widthWorld = input.readFloat()
@@ -388,6 +424,10 @@ object PageBinarySerializer {
         val right = input.readFloat()
         val bottom = input.readFloat()
         val groupId = if (includeGroupId) readOptionalUtf(input) else null
+        val isBold = if (includeV4Fields) input.readBoolean() else false
+        val isItalic = if (includeV4Fields) input.readBoolean() else false
+        val alignment = if (includeV4Fields) TextAlignment.fromId(input.readByte()) else TextAlignment.LEFT
+        val bgColor = if (includeV4Fields) input.readInt() else 0
 
         return TextElement(
             id = id,
@@ -402,7 +442,170 @@ object PageBinarySerializer {
             rotationDeg = rotationDeg,
             boundingBox = WorldBounds(left, top, right, bottom),
             groupId = groupId,
+            isBold = isBold,
+            isItalic = isItalic,
+            alignment = alignment,
+            backgroundColorArgb = bgColor,
         )
+    }
+
+    internal fun writeImageBody(
+        out: DataOutputStream,
+        image: ImageElement,
+        includeGroupId: Boolean = true,
+    ) {
+        out.writeUTF(image.id)
+        out.writeUTF(image.layerId)
+        out.writeUTF(image.assetId)
+        out.writeFloat(image.x)
+        out.writeFloat(image.y)
+        out.writeFloat(image.widthWorld)
+        out.writeFloat(image.heightWorld)
+        out.writeFloat(image.rotationDeg)
+        out.writeFloat(image.opacity)
+        val crop = image.cropRect
+        if (crop == null) {
+            out.writeBoolean(false)
+        } else {
+            out.writeBoolean(true)
+            out.writeFloat(crop.left)
+            out.writeFloat(crop.top)
+            out.writeFloat(crop.right)
+            out.writeFloat(crop.bottom)
+        }
+        val b = image.boundingBox
+        out.writeFloat(b.left)
+        out.writeFloat(b.top)
+        out.writeFloat(b.right)
+        out.writeFloat(b.bottom)
+        if (includeGroupId) {
+            writeOptionalUtf(out, image.groupId)
+        }
+    }
+
+    internal fun readImageBody(
+        input: DataInputStream,
+        includeGroupId: Boolean = true,
+    ): ImageElement {
+        val id = input.readUTF()
+        val layerId = input.readUTF()
+        val assetId = input.readUTF()
+        val x = input.readFloat()
+        val y = input.readFloat()
+        val widthWorld = input.readFloat()
+        val heightWorld = input.readFloat()
+        val rotationDeg = input.readFloat()
+        val opacity = input.readFloat()
+        val crop = if (input.readBoolean()) {
+            NormalizedCropRect(
+                left = input.readFloat(),
+                top = input.readFloat(),
+                right = input.readFloat(),
+                bottom = input.readFloat(),
+            ).clamped()
+        } else {
+            null
+        }
+        val left = input.readFloat()
+        val top = input.readFloat()
+        val right = input.readFloat()
+        val bottom = input.readFloat()
+        val groupId = if (includeGroupId) readOptionalUtf(input) else null
+
+        return ImageElement(
+            id = id,
+            layerId = layerId,
+            assetId = assetId,
+            x = x,
+            y = y,
+            widthWorld = widthWorld,
+            heightWorld = heightWorld,
+            rotationDeg = rotationDeg,
+            opacity = opacity,
+            cropRect = crop,
+            boundingBox = WorldBounds(left, top, right, bottom),
+            groupId = groupId,
+        )
+    }
+
+    internal fun writeStickyNoteBody(
+        out: DataOutputStream,
+        note: StickyNoteElement,
+        includeGroupId: Boolean = true,
+    ) {
+        out.writeUTF(note.id)
+        out.writeUTF(note.layerId)
+        out.writeFloat(note.x)
+        out.writeFloat(note.y)
+        out.writeFloat(note.widthWorld)
+        out.writeFloat(note.heightWorld)
+        writeLengthPrefixedUtf8(out, note.title)
+        writeLengthPrefixedUtf8(out, note.body)
+        out.writeInt(note.noteColorArgb)
+        out.writeBoolean(note.isCollapsed)
+        out.writeFloat(note.opacity)
+        val b = note.boundingBox
+        out.writeFloat(b.left)
+        out.writeFloat(b.top)
+        out.writeFloat(b.right)
+        out.writeFloat(b.bottom)
+        if (includeGroupId) {
+            writeOptionalUtf(out, note.groupId)
+        }
+    }
+
+    internal fun readStickyNoteBody(
+        input: DataInputStream,
+        includeGroupId: Boolean = true,
+    ): StickyNoteElement {
+        val id = input.readUTF()
+        val layerId = input.readUTF()
+        val x = input.readFloat()
+        val y = input.readFloat()
+        val widthWorld = input.readFloat()
+        val heightWorld = input.readFloat()
+        val title = readLengthPrefixedUtf8(input)
+        val body = readLengthPrefixedUtf8(input)
+        val noteColorArgb = input.readInt()
+        val isCollapsed = input.readBoolean()
+        val opacity = input.readFloat()
+        val left = input.readFloat()
+        val top = input.readFloat()
+        val right = input.readFloat()
+        val bottom = input.readFloat()
+        val groupId = if (includeGroupId) readOptionalUtf(input) else null
+
+        return StickyNoteElement(
+            id = id,
+            layerId = layerId,
+            x = x,
+            y = y,
+            widthWorld = widthWorld,
+            heightWorld = heightWorld,
+            title = title,
+            body = body,
+            noteColorArgb = noteColorArgb,
+            isCollapsed = isCollapsed,
+            opacity = opacity,
+            boundingBox = WorldBounds(left, top, right, bottom),
+            groupId = groupId,
+        )
+    }
+
+    private fun writeLengthPrefixedUtf8(out: DataOutputStream, value: String) {
+        val bytes = value.toByteArray(Charsets.UTF_8)
+        out.writeInt(bytes.size)
+        out.write(bytes)
+    }
+
+    private fun readLengthPrefixedUtf8(input: DataInputStream): String {
+        val len = input.readInt()
+        if (len < 0 || len > 2_000_000) {
+            throw IOException("Corrupt UTF-8 text length: $len")
+        }
+        val bytes = ByteArray(len)
+        input.readFully(bytes)
+        return String(bytes, Charsets.UTF_8)
     }
 
     private fun writeOptionalUtf(out: DataOutputStream, value: String?) {

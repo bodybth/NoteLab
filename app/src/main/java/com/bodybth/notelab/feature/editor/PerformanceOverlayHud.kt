@@ -59,6 +59,10 @@ fun PerformanceOverlayHud(
                 "${snapshot.visibleStrokes} vis / ${snapshot.totalStrokes} total",
             )
             PerfLine(
+                "Active Panes",
+                "${snapshot.activePaneCount} / 2" + if (snapshot.activePaneCount == 2) " (50/50 split)" else "",
+            )
+            PerfLine(
                 "Heap RAM",
                 String.format(Locale.US, "%.1f / %.0f MB", snapshot.heapUsedMb, snapshot.heapMaxMb),
             )
@@ -70,6 +74,15 @@ fun PerformanceOverlayHud(
                     snapshot.tileCacheUsedMb,
                     snapshot.tileCacheBudgetMb,
                     snapshot.pooledBitmapCount,
+                ),
+            )
+            PerfLine(
+                "Image Cache",
+                String.format(
+                    Locale.US,
+                    "%.1f / %.0f MB",
+                    snapshot.imageCacheUsedMb,
+                    snapshot.imageCacheBudgetMb,
                 ),
             )
             PerfLine(

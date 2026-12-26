@@ -51,6 +51,7 @@ class PdfExportManager(
     context: Context,
     private val pageStorage: PageStorageManager,
     private val pdfController: PdfDocumentController,
+    private val imageAssetStore: com.bodybth.notelab.core.storage.ImageAssetStore? = null,
 ) {
     private val appContext = context.applicationContext
     private val exportsDir = File(appContext.cacheDir, "exports").apply { mkdirs() }
@@ -71,7 +72,8 @@ class PdfExportManager(
 
     /**
      * Exports the selected [pages] to a true vector PDF preserving original PDF pages via
-     * [LayerUtility.importPageAsForm] and rendering annotations as native PDF vector paths.
+     * [LayerUtility.importPageAsForm] and rendering annotations (strokes, shapes, rich text,
+     * images, sticky notes) page-by-page to keep RAM flat.
      */
     suspend fun exportPagesToPdf(
         document: Document,
@@ -168,7 +170,15 @@ class PdfExportManager(
                         }
 
                         if (snapshot != null && visibleOrdered.isNotEmpty()) {
-                            PdfVectorStrokeWriter.writeVisibleLayers(cs, page, snapshot.layers, snapshot.elements)
+                            PdfVectorStrokeWriter.writeVisibleLayers(
+                                contentStream = cs,
+                                page = page,
+                                layers = snapshot.layers,
+                                elements = snapshot.elements,
+                                outDoc = outDoc,
+                                outPage = outPage,
+                                assetsDir = imageAssetStore?.assetsDir,
+                            )
                         }
                     }
                     onProgress(idx + 1, pages.size)
@@ -298,16 +308,26 @@ class PdfExportManager(
 
                 if (visibleOrdered.isNotEmpty()) {
                     val canvas = Canvas(bitmap)
-                    val paintHelper = StrokePaintHelper()
-                    val path = Path()
-                    val darkInk = !page.isInfinite && !isPdfBacked && page.paperTint.isDark
-                    canvas.save()
-                    canvas.scale(effectiveScale, effectiveScale)
-                    canvas.translate(originOffsetX, originOffsetY)
-                    for ((el, layerAlpha) in visibleOrdered) {
-                        paintHelper.drawElement(canvas, el, path, darkPdfMode = darkInk, layerOpacity = layerAlpha)
+                    val tempImgCache = imageAssetStore?.let { store ->
+                        com.bodybth.notelab.core.engine.ImageBitmapCache(
+                            memoryGovernor = com.bodybth.notelab.core.engine.MemoryGovernor(appContext),
+                            assetStore = store,
+                        )
                     }
-                    canvas.restore()
+                    try {
+                        val paintHelper = StrokePaintHelper(imageBitmapCache = tempImgCache)
+                        val path = Path()
+                        val darkInk = !page.isInfinite && !isPdfBacked && page.paperTint.isDark
+                        canvas.save()
+                        canvas.scale(effectiveScale, effectiveScale)
+                        canvas.translate(originOffsetX, originOffsetY)
+                        for ((el, layerAlpha) in visibleOrdered) {
+                            paintHelper.drawElement(canvas, el, path, darkPdfMode = darkInk, layerOpacity = layerAlpha)
+                        }
+                        canvas.restore()
+                    } finally {
+                        tempImgCache?.release()
+                    }
                 }
 
                 val safeName = sanitizeFileName(document.title)

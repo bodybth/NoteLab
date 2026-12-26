@@ -26,16 +26,20 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.bodybth.notelab.core.model.DocumentMode
+import com.bodybth.notelab.core.model.OpenTab
+import com.bodybth.notelab.core.model.TabWorkspaceController
+import com.bodybth.notelab.core.model.TabWorkspaceState
 import com.bodybth.notelab.core.model.UserSettings
 import com.bodybth.notelab.core.pdf.PendingPdfImport
-import com.bodybth.notelab.feature.editor.EditorScreen
-import com.bodybth.notelab.feature.editor.EditorViewModel
 import com.bodybth.notelab.feature.editor.PdfImportDialog
+import com.bodybth.notelab.feature.editor.WorkspaceScreen
 import com.bodybth.notelab.feature.library.LibraryScreen
 import com.bodybth.notelab.feature.library.LibraryViewModel
 import com.bodybth.notelab.feature.settings.SettingsScreen
 import com.bodybth.notelab.ui.theme.NoteLabTheme
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -66,8 +70,10 @@ class MainActivity : ComponentActivity() {
                         applyAppImmersiveMode()
                     }
 
-                    var activeDocumentId by rememberSaveable { mutableStateOf<String?>(null) }
+                    var workspaceState by remember { mutableStateOf(TabWorkspaceState()) }
+                    var inEditor by rememberSaveable { mutableStateOf(false) }
                     var showLibrarySettings by rememberSaveable { mutableStateOf(false) }
+                    var tabsHydrated by remember { mutableStateOf(false) }
 
                     val pendingImportFromIntent by incomingPdfIntentFlow.collectAsStateWithLifecycle()
                     var pendingImportFromPicker by remember { mutableStateOf<PendingPdfImport?>(null) }
@@ -75,6 +81,51 @@ class MainActivity : ComponentActivity() {
                     var isImportingPdf by remember { mutableStateOf(false) }
                     var importError by remember { mutableStateOf<String?>(null) }
                     val scope = rememberCoroutineScope()
+
+                    // Hydrate persisted study tabs on startup (pruning any deleted documents)
+                    LaunchedEffect(Unit) {
+                        if (!tabsHydrated) {
+                            tabsHydrated = true
+                            val savedTabs = runCatching {
+                                container.preferencesRepository.openTabsFlow.first()
+                            }.getOrDefault(emptyList())
+                            val validTabs = savedTabs.filter { tab ->
+                                container.noteRepository.getDocument(tab.documentId) != null
+                            }
+                            if (validTabs.isNotEmpty() && workspaceState.tabs.isEmpty()) {
+                                workspaceState = workspaceState.copy(tabs = validTabs)
+                            }
+                        }
+                    }
+
+                    fun updateWorkspace(next: TabWorkspaceState) {
+                        val tabsChanged = next.tabs != workspaceState.tabs
+                        workspaceState = next
+                        if (tabsChanged) {
+                            scope.launch {
+                                container.preferencesRepository.saveOpenTabs(next.tabs)
+                            }
+                        }
+                    }
+
+                    fun openDocumentInWorkspace(docId: String, title: String? = null, mode: DocumentMode? = null) {
+                        scope.launch {
+                            val doc = if (title == null || mode == null) {
+                                container.noteRepository.getDocument(docId)
+                            } else {
+                                null
+                            }
+                            val tab = OpenTab(
+                                documentId = docId,
+                                title = title ?: doc?.title ?: "Untitled",
+                                mode = mode ?: doc?.mode ?: DocumentMode.INFINITE_CANVAS,
+                            )
+                            val outcome = TabWorkspaceController.openOrFocusTab(workspaceState, tab)
+                            updateWorkspace(outcome.state)
+                            showLibrarySettings = false
+                            inEditor = true
+                        }
+                    }
 
                     val pdfPickerLauncher = rememberLauncherForActivityResult(
                         contract = ActivityResultContracts.OpenDocument(),
@@ -88,8 +139,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    val docId = activeDocumentId
-                    if (docId == null) {
+                    if (!inEditor || workspaceState.primaryDocId == null) {
                         val libraryViewModel: LibraryViewModel = viewModel(
                             factory = LibraryViewModel.Factory(
                                 noteRepository = container.noteRepository,
@@ -102,8 +152,7 @@ class MainActivity : ComponentActivity() {
                             LibraryScreen(
                                 viewModel = libraryViewModel,
                                 onOpenDocument = { id ->
-                                    showLibrarySettings = false
-                                    activeDocumentId = id
+                                    openDocumentInWorkspace(id)
                                 },
                                 onRequestImportPdf = { targetFolderId ->
                                     pendingImportTargetFolderId = targetFolderId
@@ -125,7 +174,10 @@ class MainActivity : ComponentActivity() {
                                         }
                                     },
                                     localBackupManager = container.localBackupManager,
-                                    onBackupRestored = {},
+                                    onBackupRestored = {
+                                        // Clear stale tab list after restore
+                                        updateWorkspace(TabWorkspaceState())
+                                    },
                                     onRunStressTest = null,
                                     onClearTileCache = null,
                                     onClose = { showLibrarySettings = false },
@@ -134,25 +186,14 @@ class MainActivity : ComponentActivity() {
                         }
                     } else {
                         BackHandler {
-                            activeDocumentId = null
+                            inEditor = false
                         }
-                        val editorViewModel: EditorViewModel = viewModel(
-                            key = "editor_$docId",
-                            factory = EditorViewModel.Factory(
-                                documentId = docId,
-                                noteRepository = container.noteRepository,
-                                preferencesRepository = container.preferencesRepository,
-                                memoryGovernor = container.memoryGovernor,
-                                performanceMonitor = container.performanceMonitor,
-                                pdfController = container.pdfDocumentController,
-                                pdfImportManager = container.pdfImportManager,
-                                pdfExportManager = container.pdfExportManager,
-                            ),
-                        )
-                        EditorScreen(
-                            viewModel = editorViewModel,
+                        WorkspaceScreen(
+                            container = container,
+                            workspaceState = workspaceState,
                             window = window,
-                            onBack = { activeDocumentId = null },
+                            onUpdateWorkspace = ::updateWorkspace,
+                            onBackToLibrary = { inEditor = false },
                         )
                     }
 
@@ -179,8 +220,7 @@ class MainActivity : ComponentActivity() {
                                         incomingPdfIntentFlow.value = null
                                         pendingImportFromPicker = null
                                         pendingImportTargetFolderId = null
-                                        showLibrarySettings = false
-                                        activeDocumentId = doc.id
+                                        openDocumentInWorkspace(doc.id, doc.title, doc.mode)
                                     }.onFailure { err ->
                                         importError = err.message ?: "Failed to import PDF"
                                     }

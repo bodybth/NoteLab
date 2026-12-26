@@ -33,6 +33,7 @@ class LocalBackupManager(
     private val pageStorage: PageStorageManager,
     private val preferencesRepository: PreferencesRepository,
     internalPdfsDir: File,
+    assetsDir: File,
 ) {
     private val appContext = context.applicationContext
 
@@ -136,6 +137,7 @@ class LocalBackupManager(
         pagesDir = pageStorage.rootDir,
         internalPdfsDir = internalPdfsDir,
         stagingRootDir = File(appContext.cacheDir, "backup_staging"),
+        assetsDir = assetsDir,
     )
 
     suspend fun createBackupToUri(

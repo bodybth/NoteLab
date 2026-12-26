@@ -158,8 +158,9 @@ interface CanvasRenderer {
  */
 class StandardDualLayerRenderer(
     memoryGovernor: MemoryGovernor,
+    imageBitmapCache: ImageBitmapCache? = null,
 ) : CanvasRenderer {
-    val paintHelper = StrokePaintHelper()
+    val paintHelper = StrokePaintHelper(imageBitmapCache)
     val templateRenderer = TemplateRenderer()
     private val tileCache = TileCache(memoryGovernor, paintHelper)
 

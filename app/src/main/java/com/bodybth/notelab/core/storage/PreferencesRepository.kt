@@ -53,6 +53,16 @@ class PreferencesRepository(context: Context) {
 
     suspend fun getCurrentPresetsOnce(): List<PenPreset> = penPresetsFlow.first()
 
+    val openTabsFlow: Flow<List<com.bodybth.notelab.core.model.OpenTab>> = dataStore.data.map { prefs ->
+        com.bodybth.notelab.core.model.TabWorkspaceController.deserializeTabs(prefs[KEY_OPEN_TABS].orEmpty())
+    }
+
+    suspend fun saveOpenTabs(tabs: List<com.bodybth.notelab.core.model.OpenTab>) {
+        dataStore.edit { prefs ->
+            prefs[KEY_OPEN_TABS] = com.bodybth.notelab.core.model.TabWorkspaceController.serializeTabs(tabs)
+        }
+    }
+
     suspend fun recordRecentTemplate(template: PageTemplateType) {
         updateSettings { s ->
             val updated = (listOf(template) + s.recentTemplates.filterNot { it == template }).take(5)
@@ -352,5 +362,6 @@ class PreferencesRepository(context: Context) {
         private val KEY_RECENT_COLORS = stringPreferencesKey("recent_colors")
         private val KEY_FAVORITE_COLORS = stringPreferencesKey("favorite_colors")
         private val KEY_PEN_PRESETS = stringPreferencesKey("pen_presets")
+        private val KEY_OPEN_TABS = stringPreferencesKey("open_tabs")
     }
 }

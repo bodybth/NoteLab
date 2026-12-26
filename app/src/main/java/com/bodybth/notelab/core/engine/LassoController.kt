@@ -82,6 +82,12 @@ class LassoController {
     val singleSelectedTextElement: TextElement?
         get() = originalElements.singleOrNull() as? TextElement
 
+    val singleSelectedImageElement: com.bodybth.notelab.core.model.ImageElement?
+        get() = originalElements.singleOrNull() as? com.bodybth.notelab.core.model.ImageElement
+
+    val singleSelectedStickyNoteElement: com.bodybth.notelab.core.model.StickyNoteElement?
+        get() = originalElements.singleOrNull() as? com.bodybth.notelab.core.model.StickyNoteElement
+
     val currentBounds: WorldBounds
         get() {
             if (!hasSelection) return WorldBounds.EMPTY
@@ -294,7 +300,9 @@ class LassoController {
                 if (!el.boundingBox.expandedBy(r).intersects(worldX, worldY, worldX, worldY)) continue
 
                 val isDirectHit = when (el) {
-                    is TextElement -> true
+                    is TextElement,
+                    is com.bodybth.notelab.core.model.ImageElement,
+                    is com.bodybth.notelab.core.model.StickyNoteElement -> true
                     is ShapeElement -> {
                         val thresh = r + el.widthWorld * 0.5f
                         SpatialGrid.isPointNearShape(worldX, worldY, el, thresh * thresh) ||
@@ -387,7 +395,9 @@ class LassoController {
                         polylineIntersectsPolygon(sub, poly, polyCount)
                     }
                 }
-                is TextElement -> {
+                is TextElement,
+                is com.bodybth.notelab.core.model.ImageElement,
+                is com.bodybth.notelab.core.model.StickyNoteElement -> {
                     val b = element.boundingBox
                     val rectPoly = floatArrayOf(
                         b.left, b.top,

@@ -48,7 +48,7 @@ data class ActiveToolState(
                 widthPx = shapeWidthPx,
                 opacity = shapeOpacity,
             )
-            ToolType.ERASER, ToolType.HAND, ToolType.LASSO, ToolType.LASER -> penConfig
+            ToolType.ERASER, ToolType.HAND, ToolType.LASSO, ToolType.LASER, ToolType.TEXT -> penConfig
         }
 }
 
@@ -92,6 +92,16 @@ data class EditorUiState(
     val lassoScreenBounds: ScreenRect? = null,
     val lassoIsGrouped: Boolean = false,
     val lassoEditableText: TextElement? = null,
+    val lassoEditableImage: com.bodybth.notelab.core.model.ImageElement? = null,
+    val lassoEditableStickyNote: com.bodybth.notelab.core.model.StickyNoteElement? = null,
+    // On-demand PDF text search state (zero cost until user taps Search)
+    val searchOpen: Boolean = false,
+    val searchQuery: String = "",
+    val isSearching: Boolean = false,
+    val searchIndexProgress: com.bodybth.notelab.core.pdf.search.PdfSearchProgress? = null,
+    val searchMatches: List<com.bodybth.notelab.core.pdf.search.PdfSearchMatch> = emptyList(),
+    val activeSearchMatchIndex: Int = 0,
+    val searchError: String? = null,
     val editingPreset: PenPreset? = null,
     val isCreatingPreset: Boolean = false,
     val isPdfSourceMissing: Boolean = false,

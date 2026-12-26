@@ -72,7 +72,12 @@ class NoteCanvasView @JvmOverloads constructor(
             screenBounds: ScreenRect?,
             isGrouped: Boolean,
             editableText: com.bodybth.notelab.core.model.TextElement?,
+            editableImage: com.bodybth.notelab.core.model.ImageElement? = null,
+            editableStickyNote: com.bodybth.notelab.core.model.StickyNoteElement? = null,
         ) {}
+        fun onOpenTextEditor(pageId: String, textElement: com.bodybth.notelab.core.model.TextElement) {}
+        fun onOpenStickyNote(pageId: String, stickyNote: com.bodybth.notelab.core.model.StickyNoteElement) {}
+        fun onPaneFocused() {}
         fun onBlockedByLayerState(message: String) {}
     }
 
@@ -98,6 +103,7 @@ class NoteCanvasView @JvmOverloads constructor(
     private var pdfTileCache: PdfTileCache? = null
     private var pdfController: PdfDocumentController? = null
     private var pageStorage: PageStorageManager? = null
+    private var imageBitmapCache: ImageBitmapCache? = null
     private var performanceMonitor: PerformanceMonitor? = null
     private var engineListener: EngineListener? = null
     private var viewScope: CoroutineScope? = null
@@ -225,6 +231,7 @@ class NoteCanvasView @JvmOverloads constructor(
                 when (activeTool) {
                     ToolType.LASSO -> beginLassoGesture(target, docX, docY)
                     ToolType.SHAPES -> beginDedicatedShapeGesture(target, docX, docY)
+                    ToolType.TEXT -> handleTextToolTap(target, docX, docY)
                     ToolType.PEN, ToolType.PENCIL, ToolType.HIGHLIGHTER -> {
                         beginFreehandStrokeGesture(target, screenX, screenY, docX, docY)
                     }
@@ -496,9 +503,11 @@ class NoteCanvasView @JvmOverloads constructor(
         pdfController: PdfDocumentController,
         pageStorage: PageStorageManager,
         listener: EngineListener,
+        imageBitmapCache: ImageBitmapCache? = null,
     ) {
+        this.imageBitmapCache = imageBitmapCache
         if (renderer == null) {
-            renderer = StandardDualLayerRenderer(memoryGovernor)
+            renderer = StandardDualLayerRenderer(memoryGovernor, imageBitmapCache)
         }
         if (pdfTileCache == null) {
             pdfTileCache = PdfTileCache(
@@ -1057,6 +1066,193 @@ class NoteCanvasView @JvmOverloads constructor(
         invalidate()
     }
 
+    fun updateTextElement(pageId: String, updated: com.bodybth.notelab.core.model.TextElement) {
+        val map = getElementsMapForPage(pageId)
+        val existing = map[updated.id]
+        if (updated.text.isBlank()) {
+            if (existing != null) {
+                applyElementReplacement(pageId, removed = listOf(existing), added = emptyList())
+                if (overlay.lasso.selectedPageId == pageId && updated.id in overlay.lasso.selectedIds) {
+                    clearLassoSelection()
+                }
+            }
+            invalidate()
+            return
+        }
+        val removed = if (existing != null) listOf(existing) else emptyList()
+        applyElementReplacement(pageId, removed = removed, added = listOf(updated))
+        if (overlay.lasso.selectedPageId == pageId && updated.id in overlay.lasso.selectedIds) {
+            overlay.lasso.setSelection(pageId, listOf(updated))
+            notifyLassoSelectionScreenBounds()
+        }
+        invalidate()
+    }
+
+    fun insertImageAsset(
+        assetId: String,
+        naturalWidthPx: Int,
+        naturalHeightPx: Int,
+    ): Boolean {
+        val centerDocX = viewport.screenToWorldX(width * 0.5f)
+        val centerDocY = viewport.screenToWorldY(height * 0.5f)
+        val target = resolveTargetPage(centerDocX, centerDocY) ?: return false
+        val activeLayer = requireEditableActiveLayer(target.pageId) ?: return false
+
+        val aspect = (naturalHeightPx.coerceAtLeast(1).toFloat() / naturalWidthPx.coerceAtLeast(1).toFloat())
+            .coerceIn(0.15f, 6f)
+        val visibleWorldW = (width.coerceAtLeast(300) / viewport.zoom.coerceAtLeast(0.25f))
+        val targetW = (visibleWorldW * 0.45f).coerceIn(120f, 520f)
+        val targetH = (targetW * aspect).coerceIn(60f, 640f)
+        val localX = (centerDocX - target.originDocX) - targetW * 0.5f
+        val localY = (centerDocY - target.originDocY) - targetH * 0.5f
+
+        val imageEl = com.bodybth.notelab.core.model.ImageElement(
+            id = UUID.randomUUID().toString(),
+            layerId = activeLayer.id,
+            assetId = assetId,
+            x = localX,
+            y = localY,
+            widthWorld = targetW,
+            heightWorld = targetH,
+            opacity = 1f,
+        )
+        applyElementReplacement(target.pageId, removed = emptyList(), added = listOf(imageEl))
+        overlay.lassoOriginDocX = target.originDocX
+        overlay.lassoOriginDocY = target.originDocY
+        overlay.lassoDarkPaper = target.isDarkPaper
+        overlay.lasso.setSelection(target.pageId, listOf(imageEl))
+        notifyLassoSelectionScreenBounds()
+        invalidate()
+        return true
+    }
+
+    /**
+     * Captures ONLY the cropped rectangle [cropRect] from this canvas view into a bounded
+     * `<= 1600px` offscreen bitmap (zero full-screen bitmap bloat) for Slide Crop & Paste.
+     */
+    fun captureScreenCropBitmap(cropRect: ScreenRect): android.graphics.Bitmap? {
+        if (width <= 0 || height <= 0) return null
+        val left = cropRect.left.coerceIn(0f, (width - 1).toFloat())
+        val top = cropRect.top.coerceIn(0f, (height - 1).toFloat())
+        val right = cropRect.right.coerceIn(left + 8f, width.toFloat())
+        val bottom = cropRect.bottom.coerceIn(top + 8f, height.toFloat())
+        val cropW = (right - left).coerceAtLeast(8f)
+        val cropH = (bottom - top).coerceAtLeast(8f)
+        val maxSide = maxOf(cropW, cropH)
+        val scale = if (maxSide > 1600f) 1600f / maxSide else 1f
+        val outW = (cropW * scale).toInt().coerceIn(8, 1600)
+        val outH = (cropH * scale).toInt().coerceIn(8, 1600)
+
+        return runCatching {
+            val bmp = android.graphics.Bitmap.createBitmap(outW, outH, android.graphics.Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            canvas.save()
+            canvas.scale(scale, scale)
+            canvas.translate(-left, -top)
+            draw(canvas)
+            canvas.restore()
+            bmp
+        }.getOrNull()
+    }
+
+    /**
+     * Non-destructively crops the currently selected [ImageElement] using a screen-space crop rect.
+     */
+    fun cropSelectedImageElement(cropScreenRect: ScreenRect): Boolean {
+        val pageId = overlay.lasso.selectedPageId ?: return false
+        val imageEl = overlay.lasso.singleSelectedImageElement ?: return false
+
+        val imgLeftScreen = viewport.worldToScreenX(overlay.lassoOriginDocX + imageEl.x)
+        val imgTopScreen = viewport.worldToScreenY(overlay.lassoOriginDocY + imageEl.y)
+        val imgRightScreen = viewport.worldToScreenX(overlay.lassoOriginDocX + imageEl.x + imageEl.widthWorld)
+        val imgBottomScreen = viewport.worldToScreenY(overlay.lassoOriginDocY + imageEl.y + imageEl.heightWorld)
+
+        val imgScreenW = (imgRightScreen - imgLeftScreen).coerceAtLeast(1f)
+        val imgScreenH = (imgBottomScreen - imgTopScreen).coerceAtLeast(1f)
+
+        val relL = ((cropScreenRect.left - imgLeftScreen) / imgScreenW).coerceIn(0f, 0.95f)
+        val relT = ((cropScreenRect.top - imgTopScreen) / imgScreenH).coerceIn(0f, 0.95f)
+        val relR = ((cropScreenRect.right - imgLeftScreen) / imgScreenW).coerceIn(relL + 0.05f, 1f)
+        val relB = ((cropScreenRect.bottom - imgTopScreen) / imgScreenH).coerceIn(relT + 0.05f, 1f)
+
+        // Compose with any existing cropRect cleanly
+        val prev = imageEl.cropRect ?: com.bodybth.notelab.core.model.NormalizedCropRect.FULL
+        val prevW = prev.right - prev.left
+        val prevH = prev.bottom - prev.top
+        val composed = com.bodybth.notelab.core.model.NormalizedCropRect(
+            left = prev.left + relL * prevW,
+            top = prev.top + relT * prevH,
+            right = prev.left + relR * prevW,
+            bottom = prev.top + relB * prevH,
+        ).clamped()
+
+        val newX = imageEl.x + relL * imageEl.widthWorld
+        val newY = imageEl.y + relT * imageEl.heightWorld
+        val newW = ((relR - relL) * imageEl.widthWorld).coerceAtLeast(24f)
+        val newH = ((relB - relT) * imageEl.heightWorld).coerceAtLeast(24f)
+
+        val updated = imageEl.copy(
+            x = newX,
+            y = newY,
+            widthWorld = newW,
+            heightWorld = newH,
+            cropRect = composed.takeUnless { it.isFullImage },
+            boundingBox = com.bodybth.notelab.core.model.ImageElement.computeImageBounds(
+                newX, newY, newW, newH, imageEl.rotationDeg,
+            ),
+        )
+        applyElementReplacement(pageId, removed = listOf(imageEl), added = listOf(updated))
+        overlay.lasso.setSelection(pageId, listOf(updated))
+        notifyLassoSelectionScreenBounds()
+        invalidate()
+        return true
+    }
+
+    fun insertStickyNoteAtCenter(
+        colorArgb: Int = com.bodybth.notelab.core.model.StickyNoteElement.COLOR_YELLOW,
+    ): Pair<String, com.bodybth.notelab.core.model.StickyNoteElement>? {
+        val centerDocX = viewport.screenToWorldX(width * 0.5f)
+        val centerDocY = viewport.screenToWorldY(height * 0.5f)
+        val target = resolveTargetPage(centerDocX, centerDocY) ?: return null
+        val activeLayer = requireEditableActiveLayer(target.pageId) ?: return null
+
+        val localX = (centerDocX - target.originDocX) - com.bodybth.notelab.core.model.StickyNoteElement.COLLAPSED_BADGE_SIZE * 0.5f
+        val localY = (centerDocY - target.originDocY) - com.bodybth.notelab.core.model.StickyNoteElement.COLLAPSED_BADGE_SIZE * 0.5f
+        val note = com.bodybth.notelab.core.model.StickyNoteElement(
+            id = UUID.randomUUID().toString(),
+            layerId = activeLayer.id,
+            x = localX,
+            y = localY,
+            title = "Study Note",
+            body = "",
+            noteColorArgb = colorArgb,
+            isCollapsed = true,
+        )
+        applyElementReplacement(target.pageId, removed = emptyList(), added = listOf(note))
+        invalidate()
+        return target.pageId to note
+    }
+
+    fun updateStickyNoteElement(pageId: String, updated: com.bodybth.notelab.core.model.StickyNoteElement) {
+        val existing = getElementsMapForPage(pageId)[updated.id]
+        val removed = if (existing != null) listOf(existing) else emptyList()
+        applyElementReplacement(pageId, removed = removed, added = listOf(updated))
+        if (overlay.lasso.selectedPageId == pageId && updated.id in overlay.lasso.selectedIds) {
+            overlay.lasso.setSelection(pageId, listOf(updated))
+            notifyLassoSelectionScreenBounds()
+        }
+        invalidate()
+    }
+
+    fun deleteElementById(pageId: String, elementId: String) {
+        val existing = getElementsMapForPage(pageId)[elementId] ?: return
+        applyElementReplacement(pageId, removed = listOf(existing), added = emptyList())
+        if (overlay.lasso.selectedPageId == pageId && elementId in overlay.lasso.selectedIds) {
+            clearLassoSelection()
+        }
+        invalidate()
+    }
+
     fun pasteExternalText(rawText: String, colorArgb: Int = currentBrush.colorArgb): Boolean {
         val cleaned = rawText.trim()
         if (cleaned.isEmpty()) return false
@@ -1376,6 +1572,9 @@ class NoteCanvasView @JvmOverloads constructor(
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            engineListener?.onPaneFocused()
+        }
         return touchController.onTouchEvent(event) || super.onTouchEvent(event)
     }
 
@@ -1459,8 +1658,11 @@ class NoteCanvasView @JvmOverloads constructor(
         )
     }
 
-    override fun onDetachedFromWindow() {
-        super.onDetachedFromWindow()
+    /**
+     * Releases all GPU/RAM tile bitmaps, PDF tile caches, and loaded page ink entries immediately
+     * (used by strict Tab Virtualization and Split-Screen pane dismissal).
+     */
+    fun releaseResources() {
         cancelShapeSnapTimer()
         scroller.forceFinished(true)
         viewScope?.cancel()
@@ -1469,6 +1671,15 @@ class NoteCanvasView @JvmOverloads constructor(
         pdfTileCache = null
         renderer?.release()
         renderer = null
+        pageInkCache.clear()
+        infiniteElementsById.clear()
+        infiniteSpatialGrid.clear()
+        overlay.lasso.clearSelection()
+    }
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        releaseResources()
     }
 
     // ---- Internal Drawing / Shape / Lasso / Zoom Box Gesture Helpers ----
@@ -1793,10 +2004,59 @@ class NoteCanvasView @JvmOverloads constructor(
             val editableIds = getLayersForPage(pageId).filter { it.isEditable }.map { it.id }.toSet()
             val candidates = getElementsMapForPage(pageId).values.toList()
             val tapExtentWorld = (18f * density) / viewport.zoom.coerceAtLeast(0.1f)
-            lasso.finishLoopAndSelect(pageId, candidates, editableIds, tapMaxWorldExtent = tapExtentWorld)
+            val selected = lasso.finishLoopAndSelect(pageId, candidates, editableIds, tapMaxWorldExtent = tapExtentWorld)
             notifyLassoSelectionScreenBounds()
+            // 1-Tap on a collapsed Sticky Note pin pops open its note card immediately!
+            val singleSticky = selected.singleOrNull() as? com.bodybth.notelab.core.model.StickyNoteElement
+            if (singleSticky != null && singleSticky.isCollapsed) {
+                engineListener?.onOpenStickyNote(pageId, singleSticky)
+            }
             invalidate()
         }
+    }
+
+    private fun handleTextToolTap(target: ResolvedPage, docX: Float, docY: Float) {
+        val pageId = target.pageId
+        val localX = docX - target.originDocX
+        val localY = docY - target.originDocY
+        val editableIds = getLayersForPage(pageId).filter { it.isEditable }.map { it.id }.toSet()
+        val candidates = getElementsMapForPage(pageId).values.toList()
+        val hitRadius = (16f * density) / viewport.zoom.coerceAtLeast(0.2f)
+
+        // 1. Tap existing TextElement or StickyNoteElement -> open its editor directly
+        val hit = LassoController.selectBySingleTap(localX, localY, hitRadius, candidates, editableIds)
+        val existingText = hit.firstOrNull { it is com.bodybth.notelab.core.model.TextElement } as? com.bodybth.notelab.core.model.TextElement
+        if (existingText != null) {
+            engineListener?.onOpenTextEditor(pageId, existingText)
+            return
+        }
+        val existingSticky = hit.firstOrNull { it is com.bodybth.notelab.core.model.StickyNoteElement } as? com.bodybth.notelab.core.model.StickyNoteElement
+        if (existingSticky != null) {
+            engineListener?.onOpenStickyNote(pageId, existingSticky)
+            return
+        }
+
+        // 2. Tap empty canvas -> place a new TextElement draft at tapped location and open editor
+        val activeLayer = requireEditableActiveLayer(pageId) ?: return
+        val fontSize = (18f / viewport.zoom.coerceIn(0.6f, 2.5f)).coerceIn(12f, 36f)
+        val boxWidth = (260f / viewport.zoom.coerceIn(0.7f, 2.2f)).coerceIn(150f, 420f)
+        val colorArgb = if (target.isDarkPaper && StrokePaintHelper.isDarkColor(currentBrush.colorArgb)) {
+            0xFFF1F5F9.toInt()
+        } else {
+            currentBrush.colorArgb
+        }
+        val draft = com.bodybth.notelab.core.model.TextElement(
+            id = UUID.randomUUID().toString(),
+            layerId = activeLayer.id,
+            text = "",
+            x = localX,
+            y = localY,
+            widthWorld = boxWidth,
+            fontSizeWorld = fontSize,
+            colorArgb = colorArgb,
+            opacity = 1f,
+        )
+        engineListener?.onOpenTextEditor(pageId, draft)
     }
 
     private fun cancelLassoGesture() {
@@ -1813,7 +2073,7 @@ class NoteCanvasView @JvmOverloads constructor(
     private fun notifyLassoSelectionScreenBounds() {
         val lasso = overlay.lasso
         if (!lasso.hasSelection) {
-            engineListener?.onLassoSelectionChanged(0, null, false, null)
+            engineListener?.onLassoSelectionChanged(0, null, false, null, null, null)
             return
         }
         val b = lasso.currentBounds
@@ -1828,6 +2088,8 @@ class NoteCanvasView @JvmOverloads constructor(
             screenBounds = rect,
             isGrouped = lasso.isGroupedSelection,
             editableText = lasso.singleSelectedTextElement,
+            editableImage = lasso.singleSelectedImageElement,
+            editableStickyNote = lasso.singleSelectedStickyNoteElement,
         )
     }
 

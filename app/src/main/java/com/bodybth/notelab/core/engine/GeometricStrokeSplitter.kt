@@ -51,6 +51,8 @@ object GeometricStrokeSplitter {
             is StrokeElement -> splitStrokeByCircle(element, cx, cy, effectiveRadius, idGenerator)
             is ShapeElement -> splitShapeByCircle(element, cx, cy, effectiveRadius, idGenerator)
             is com.bodybth.notelab.core.model.TextElement -> SplitResult(wasModified = true, replacements = emptyList())
+            is com.bodybth.notelab.core.model.ImageElement,
+            is com.bodybth.notelab.core.model.StickyNoteElement -> SplitResult(wasModified = false, replacements = listOf(element))
         }
     }
 

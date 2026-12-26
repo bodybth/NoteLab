@@ -30,7 +30,7 @@ class TileCache(
         val layersVersion: Int,
     )
 
-    private val lru = object : LruCache<Long, TileEntry>(memoryGovernor.tileCacheBudgetBytes) {
+    private val lru = object : LruCache<Long, TileEntry>(memoryGovernor.perPaneTileCacheBudgetBytes) {
         override fun sizeOf(key: Long, value: TileEntry): Int =
             value.bitmap.allocationByteCount
 
@@ -62,10 +62,16 @@ class TileCache(
         }
     }
 
+    private val resizeCallback: (Int) -> Unit = { newBudgetBytes ->
+        val safeBudget = newBudgetBytes.coerceAtLeast(4 * 1024 * 1024)
+        lru.resize(safeBudget)
+    }
+
     init {
         memoryGovernor.registerTileCache(
             usageProvider = { lru.size().toLong() },
             onTrim = trimCallback,
+            onResizeBudget = resizeCallback,
         )
     }
 

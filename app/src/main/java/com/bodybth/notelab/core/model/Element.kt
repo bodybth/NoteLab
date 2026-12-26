@@ -66,7 +66,8 @@ enum class ToolType(val id: Byte) {
     HAND(5),
     SHAPES(6),
     LASSO(7),
-    LASER(8);
+    LASER(8),
+    TEXT(9);
 
     val isDrawingTool: Boolean
         get() = this == PEN || this == PENCIL || this == HIGHLIGHTER
@@ -74,6 +75,43 @@ enum class ToolType(val id: Byte) {
     companion object {
         fun fromId(id: Byte): ToolType =
             entries.firstOrNull { it.id == id } ?: PEN
+    }
+}
+
+enum class TextAlignment(val id: Byte) {
+    LEFT(0),
+    CENTER(1),
+    RIGHT(2);
+
+    companion object {
+        fun fromId(id: Byte): TextAlignment =
+            entries.firstOrNull { it.id == id } ?: LEFT
+    }
+}
+
+/**
+ * Normalized crop rectangle in `[0f..1f]` source image coordinates so cropping an inserted
+ * [ImageElement] is non-destructive and resolution-independent.
+ */
+data class NormalizedCropRect(
+    val left: Float = 0f,
+    val top: Float = 0f,
+    val right: Float = 1f,
+    val bottom: Float = 1f,
+) {
+    fun clamped(): NormalizedCropRect {
+        val l = left.coerceIn(0f, 0.95f)
+        val t = top.coerceIn(0f, 0.95f)
+        val r = right.coerceIn(l + 0.05f, 1f)
+        val b = bottom.coerceIn(t + 0.05f, 1f)
+        return NormalizedCropRect(l, t, r, b)
+    }
+
+    val isFullImage: Boolean
+        get() = left <= 0.001f && top <= 0.001f && right >= 0.999f && bottom >= 0.999f
+
+    companion object {
+        val FULL = NormalizedCropRect(0f, 0f, 1f, 1f)
     }
 }
 
@@ -115,10 +153,12 @@ enum class ShapeType(val id: Byte, val displayName: String) {
 }
 
 /**
- * Extensible sealed hierarchy for pure-vector page elements.
+ * Extensible sealed hierarchy for page elements.
  * - Phase 1: [StrokeElement] (`typeTag = 1`)
  * - Phase 4: [ShapeElement] (`typeTag = 2`)
- * - Phase 4.1: [TextElement] (`typeTag = 3`) + optional persistent [groupId]
+ * - Phase 4.1 / 5: [TextElement] (`typeTag = 3`) + optional persistent [groupId] + rich text styling
+ * - Phase 5: [ImageElement] (`typeTag = 4`) referencing external asset file via `assetId`
+ * - Phase 5: [StickyNoteElement] (`typeTag = 5`) collapsible sticky notes
  */
 sealed class Element {
     abstract val id: String
@@ -148,6 +188,8 @@ sealed class Element {
         const val TYPE_STROKE: Byte = 1
         const val TYPE_SHAPE: Byte = 2
         const val TYPE_TEXT: Byte = 3
+        const val TYPE_IMAGE: Byte = 4
+        const val TYPE_STICKY_NOTE: Byte = 5
     }
 }
 
@@ -683,9 +725,9 @@ data class ShapeElement(
 }
 
 /**
- * Vector text element (`typeTag = 3`) created when pasting text from Android's system clipboard.
- * Fully selectable/movable/scalable/rotatable/recolorable via Lasso, persisted in `.nl`/`.wal`,
- * and exported as searchable vector text in PDFs.
+ * Rich vector text box element (`typeTag = 3`) supporting Arabic (RTL) & English (LTR) wrapping,
+ * formatting (size, bold, italic, alignment, text color, optional background box tint), Lasso transforms,
+ * `.nl`/`.wal` persistence, and searchable vector PDF export.
  */
 data class TextElement(
     override val id: String,
@@ -707,6 +749,11 @@ data class TextElement(
         rotationDeg = rotationDeg,
     ),
     override val groupId: String? = null,
+    val isBold: Boolean = false,
+    val isItalic: Boolean = false,
+    val alignment: TextAlignment = TextAlignment.LEFT,
+    /** 0 = transparent/no fill; non-zero ARGB = translucent tinted background box behind text. */
+    val backgroundColorArgb: Int = 0,
 ) : Element() {
     override val typeTag: Byte = TYPE_TEXT
 
@@ -714,6 +761,31 @@ data class TextElement(
         text = newText,
         boundingBox = computeTextBounds(newText, x, y, widthWorld, fontSizeWorld, rotationDeg),
     )
+
+    fun withFormatting(
+        text: String = this.text,
+        fontSizeWorld: Float = this.fontSizeWorld,
+        widthWorld: Float = this.widthWorld,
+        colorArgb: Int = this.colorArgb,
+        isBold: Boolean = this.isBold,
+        isItalic: Boolean = this.isItalic,
+        alignment: TextAlignment = this.alignment,
+        backgroundColorArgb: Int = this.backgroundColorArgb,
+    ): TextElement {
+        val safeFs = fontSizeWorld.coerceIn(10f, 72f)
+        val safeW = widthWorld.coerceIn(60f, 1600f)
+        return copy(
+            text = text,
+            fontSizeWorld = safeFs,
+            widthWorld = safeW,
+            colorArgb = colorArgb,
+            isBold = isBold,
+            isItalic = isItalic,
+            alignment = alignment,
+            backgroundColorArgb = backgroundColorArgb,
+            boundingBox = computeTextBounds(text, x, y, safeW, safeFs, rotationDeg),
+        )
+    }
 
     override fun cloneWithNewId(newId: String, targetLayerId: String): TextElement =
         copy(id = newId, layerId = targetLayerId)
@@ -852,32 +924,267 @@ data class TextElement(
         ): WorldBounds {
             val w = boxWidthWorld.coerceAtLeast(40f)
             val h = computeUnrotatedHeight(text, w, fontSizeWorld)
-            val pad = 6f
-            if (abs(rotationDeg) < 0.01f) {
-                return WorldBounds(x - pad, y - pad, x + w + pad, y + h + pad)
-            }
-            val cx = x + w * 0.5f
-            val cy = y + h * 0.5f
-            val rad = Math.toRadians(rotationDeg.toDouble()).toFloat()
-            val cosR = cos(rad)
-            val sinR = sin(rad)
-            val cornersX = floatArrayOf(x, x + w, x + w, x)
-            val cornersY = floatArrayOf(y, y, y + h, y + h)
-            var minX = Float.POSITIVE_INFINITY
-            var minY = Float.POSITIVE_INFINITY
-            var maxX = Float.NEGATIVE_INFINITY
-            var maxY = Float.NEGATIVE_INFINITY
-            for (i in 0..3) {
-                val rx = cx + (cornersX[i] - cx) * cosR - (cornersY[i] - cy) * sinR
-                val ry = cy + (cornersX[i] - cx) * sinR + (cornersY[i] - cy) * cosR
-                if (rx < minX) minX = rx
-                if (rx > maxX) maxX = rx
-                if (ry < minY) minY = ry
-                if (ry > maxY) maxY = ry
-            }
-            return WorldBounds(minX - pad, minY - pad, maxX + pad, maxY + pad)
+            val pad = 8f
+            return computeRotatedRectBounds(x, y, w, h, rotationDeg, pad)
         }
     }
+}
+
+/**
+ * External-asset image element (`typeTag = 4`).
+ * NEVER embeds raw image bytes in `.nl`/`.wal` — references a local compressed asset file
+ * (`filesDir/assets/{assetId}.webp`) decoded on-demand via [ImageBitmapCache].
+ */
+data class ImageElement(
+    override val id: String,
+    override val layerId: String,
+    val assetId: String,
+    val x: Float,
+    val y: Float,
+    override val widthWorld: Float,
+    val heightWorld: Float,
+    val rotationDeg: Float = 0f,
+    override val opacity: Float = 1f,
+    val cropRect: NormalizedCropRect? = null,
+    override val boundingBox: WorldBounds = computeImageBounds(x, y, widthWorld, heightWorld, rotationDeg),
+    override val groupId: String? = null,
+) : Element() {
+    override val typeTag: Byte = TYPE_IMAGE
+    override val colorArgb: Int = 0xFFFFFFFF.toInt()
+
+    fun withCropRect(newCrop: NormalizedCropRect?, newWidthWorld: Float = widthWorld, newHeightWorld: Float = heightWorld): ImageElement {
+        val cleanCrop = newCrop?.clamped()?.takeUnless { it.isFullImage }
+        val w = newWidthWorld.coerceIn(24f, 4000f)
+        val h = newHeightWorld.coerceIn(24f, 4000f)
+        return copy(
+            widthWorld = w,
+            heightWorld = h,
+            cropRect = cleanCrop,
+            boundingBox = computeImageBounds(x, y, w, h, rotationDeg),
+        )
+    }
+
+    override fun cloneWithNewId(newId: String, targetLayerId: String): ImageElement =
+        copy(id = newId, layerId = targetLayerId)
+
+    override fun withLayer(targetLayerId: String): ImageElement =
+        copy(layerId = targetLayerId)
+
+    override fun withGroup(newGroupId: String?): ImageElement =
+        copy(groupId = newGroupId)
+
+    override fun withOpacity(newOpacity: Float): ImageElement =
+        copy(opacity = newOpacity.coerceIn(0.01f, 1f))
+
+    override fun withStyle(newColorArgb: Int?, newWidthWorld: Float?): ImageElement = this
+
+    override fun transformed(
+        dx: Float,
+        dy: Float,
+        scale: Float,
+        rotationRad: Float,
+        pivotX: Float,
+        pivotY: Float,
+    ): ImageElement {
+        val safeScale = scale.coerceIn(0.15f, 12f)
+        val cx = x + widthWorld * 0.5f
+        val cy = y + heightWorld * 0.5f
+
+        val cosR = cos(rotationRad)
+        val sinR = sin(rotationRad)
+        val rcx = (cx - pivotX) * safeScale
+        val rcy = (cy - pivotY) * safeScale
+        val ncx = pivotX + (rcx * cosR - rcy * sinR) + dx
+        val ncy = pivotY + (rcx * sinR + rcy * cosR) + dy
+
+        val nw = (widthWorld * safeScale).coerceIn(24f, 4000f)
+        val nh = (heightWorld * safeScale).coerceIn(24f, 4000f)
+        val nx = ncx - nw * 0.5f
+        val ny = ncy - nh * 0.5f
+        val nRot = rotationDeg + Math.toDegrees(rotationRad.toDouble()).toFloat()
+
+        return copy(
+            x = nx,
+            y = ny,
+            widthWorld = nw,
+            heightWorld = nh,
+            rotationDeg = nRot,
+            boundingBox = computeImageBounds(nx, ny, nw, nh, nRot),
+        )
+    }
+
+    companion object {
+        fun computeImageBounds(
+            x: Float,
+            y: Float,
+            widthWorld: Float,
+            heightWorld: Float,
+            rotationDeg: Float,
+        ): WorldBounds = computeRotatedRectBounds(
+            x = x,
+            y = y,
+            w = widthWorld.coerceAtLeast(16f),
+            h = heightWorld.coerceAtLeast(16f),
+            rotationDeg = rotationDeg,
+            pad = 2f,
+        )
+    }
+}
+
+/**
+ * Collapsible study sticky note (`typeTag = 5`).
+ * Renders as a neat compact pin/badge when [isCollapsed] is `true`, or a pastel note card when expanded.
+ */
+data class StickyNoteElement(
+    override val id: String,
+    override val layerId: String,
+    val x: Float,
+    val y: Float,
+    override val widthWorld: Float = DEFAULT_WIDTH_WORLD,
+    val heightWorld: Float = DEFAULT_HEIGHT_WORLD,
+    val title: String = "Note",
+    val body: String = "",
+    val noteColorArgb: Int = COLOR_YELLOW,
+    val isCollapsed: Boolean = true,
+    override val opacity: Float = 1f,
+    override val boundingBox: WorldBounds = computeStickyBounds(x, y, widthWorld, heightWorld, isCollapsed),
+    override val groupId: String? = null,
+) : Element() {
+    override val typeTag: Byte = TYPE_STICKY_NOTE
+    override val colorArgb: Int get() = noteColorArgb
+
+    fun withContent(
+        title: String = this.title,
+        body: String = this.body,
+        noteColorArgb: Int = this.noteColorArgb,
+        isCollapsed: Boolean = this.isCollapsed,
+    ): StickyNoteElement = copy(
+        title = title,
+        body = body,
+        noteColorArgb = noteColorArgb,
+        isCollapsed = isCollapsed,
+        boundingBox = computeStickyBounds(x, y, widthWorld, heightWorld, isCollapsed),
+    )
+
+    override fun cloneWithNewId(newId: String, targetLayerId: String): StickyNoteElement =
+        copy(id = newId, layerId = targetLayerId)
+
+    override fun withLayer(targetLayerId: String): StickyNoteElement =
+        copy(layerId = targetLayerId)
+
+    override fun withGroup(newGroupId: String?): StickyNoteElement =
+        copy(groupId = newGroupId)
+
+    override fun withOpacity(newOpacity: Float): StickyNoteElement =
+        copy(opacity = newOpacity.coerceIn(0.01f, 1f))
+
+    override fun withStyle(newColorArgb: Int?, newWidthWorld: Float?): StickyNoteElement {
+        val nextColor = newColorArgb ?: noteColorArgb
+        return copy(noteColorArgb = nextColor)
+    }
+
+    override fun transformed(
+        dx: Float,
+        dy: Float,
+        scale: Float,
+        rotationRad: Float,
+        pivotX: Float,
+        pivotY: Float,
+    ): StickyNoteElement {
+        val safeScale = scale.coerceIn(0.4f, 4f)
+        val activeW = if (isCollapsed) COLLAPSED_BADGE_SIZE else widthWorld
+        val activeH = if (isCollapsed) COLLAPSED_BADGE_SIZE else heightWorld
+        val cx = x + activeW * 0.5f
+        val cy = y + activeH * 0.5f
+
+        val cosR = cos(rotationRad)
+        val sinR = sin(rotationRad)
+        val rcx = (cx - pivotX) * safeScale
+        val rcy = (cy - pivotY) * safeScale
+        val ncx = pivotX + (rcx * cosR - rcy * sinR) + dx
+        val ncy = pivotY + (rcx * sinR + rcy * cosR) + dy
+
+        val nw = if (isCollapsed) widthWorld else (widthWorld * safeScale).coerceIn(130f, 640f)
+        val nh = if (isCollapsed) heightWorld else (heightWorld * safeScale).coerceIn(100f, 640f)
+        val finalActiveW = if (isCollapsed) COLLAPSED_BADGE_SIZE else nw
+        val finalActiveH = if (isCollapsed) COLLAPSED_BADGE_SIZE else nh
+        val nx = ncx - finalActiveW * 0.5f
+        val ny = ncy - finalActiveH * 0.5f
+
+        return copy(
+            x = nx,
+            y = ny,
+            widthWorld = nw,
+            heightWorld = nh,
+            boundingBox = computeStickyBounds(nx, ny, nw, nh, isCollapsed),
+        )
+    }
+
+    companion object {
+        const val COLLAPSED_BADGE_SIZE = 40f
+        const val DEFAULT_WIDTH_WORLD = 220f
+        const val DEFAULT_HEIGHT_WORLD = 168f
+
+        const val COLOR_YELLOW: Int = 0xFFFFF59D.toInt()
+        const val COLOR_MINT: Int = 0xFFC8E6C9.toInt()
+        const val COLOR_SKY: Int = 0xFFBBDEFB.toInt()
+        const val COLOR_PEACH: Int = 0xFFFFCCBC.toInt()
+        const val COLOR_LAVENDER: Int = 0xFFE1BEE7.toInt()
+
+        val PRESET_COLORS: List<Pair<String, Int>> = listOf(
+            "Yellow" to COLOR_YELLOW,
+            "Mint" to COLOR_MINT,
+            "Sky Blue" to COLOR_SKY,
+            "Peach" to COLOR_PEACH,
+            "Lavender" to COLOR_LAVENDER,
+        )
+
+        fun computeStickyBounds(
+            x: Float,
+            y: Float,
+            widthWorld: Float,
+            heightWorld: Float,
+            isCollapsed: Boolean,
+        ): WorldBounds {
+            val w = if (isCollapsed) COLLAPSED_BADGE_SIZE else widthWorld.coerceAtLeast(120f)
+            val h = if (isCollapsed) COLLAPSED_BADGE_SIZE else heightWorld.coerceAtLeast(90f)
+            val pad = 4f
+            return WorldBounds(x - pad, y - pad, x + w + pad, y + h + pad)
+        }
+    }
+}
+
+private fun computeRotatedRectBounds(
+    x: Float,
+    y: Float,
+    w: Float,
+    h: Float,
+    rotationDeg: Float,
+    pad: Float,
+): WorldBounds {
+    if (abs(rotationDeg) < 0.01f) {
+        return WorldBounds(x - pad, y - pad, x + w + pad, y + h + pad)
+    }
+    val cx = x + w * 0.5f
+    val cy = y + h * 0.5f
+    val rad = Math.toRadians(rotationDeg.toDouble()).toFloat()
+    val cosR = cos(rad)
+    val sinR = sin(rad)
+    val cornersX = floatArrayOf(x, x + w, x + w, x)
+    val cornersY = floatArrayOf(y, y, y + h, y + h)
+    var minX = Float.POSITIVE_INFINITY
+    var minY = Float.POSITIVE_INFINITY
+    var maxX = Float.NEGATIVE_INFINITY
+    var maxY = Float.NEGATIVE_INFINITY
+    for (i in 0..3) {
+        val rx = cx + (cornersX[i] - cx) * cosR - (cornersY[i] - cy) * sinR
+        val ry = cy + (cornersX[i] - cx) * sinR + (cornersY[i] - cy) * cosR
+        if (rx < minX) minX = rx
+        if (rx > maxX) maxX = rx
+        if (ry < minY) minY = ry
+        if (ry > maxY) maxY = ry
+    }
+    return WorldBounds(minX - pad, minY - pad, maxX + pad, maxY + pad)
 }
 
 data class PageSnapshot(

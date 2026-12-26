@@ -16,10 +16,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.StickyNote2
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileCopy
@@ -63,6 +65,8 @@ fun LassoSelectionBar(
     selectedCount: Int,
     isGrouped: Boolean,
     hasEditableText: Boolean,
+    hasEditableImage: Boolean = false,
+    hasEditableStickyNote: Boolean = false,
     screenBounds: ScreenRect,
     containerWidthPx: Float,
     containerHeightPx: Float,
@@ -70,6 +74,8 @@ fun LassoSelectionBar(
     layers: List<Layer>,
     onOpenStyle: () -> Unit,
     onEditText: () -> Unit,
+    onCropImage: () -> Unit = {},
+    onEditStickyNote: () -> Unit = {},
     onGroup: () -> Unit,
     onUngroup: () -> Unit,
     onCopy: () -> Unit,
@@ -81,7 +87,10 @@ fun LassoSelectionBar(
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
-    val extraButtons = (if (isGrouped || selectedCount >= 2) 1 else 0) + (if (hasEditableText) 1 else 0)
+    val extraButtons = (if (isGrouped || selectedCount >= 2) 1 else 0) +
+        (if (hasEditableText) 1 else 0) +
+        (if (hasEditableImage) 1 else 0) +
+        (if (hasEditableStickyNote) 1 else 0)
     val barWidthPx = with(density) { (304 + extraButtons * 38).dp.toPx() }
     val barHeightPx = with(density) { 46.dp.toPx() }
     val marginPx = with(density) { 12.dp.toPx() }
@@ -122,6 +131,16 @@ fun LassoSelectionBar(
             if (hasEditableText) {
                 IconButton(onClick = onEditText, modifier = Modifier.size(36.dp)) {
                     Icon(Icons.Filled.Edit, contentDescription = "Edit Text", modifier = Modifier.size(19.dp))
+                }
+            }
+            if (hasEditableImage) {
+                IconButton(onClick = onCropImage, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Filled.Crop, contentDescription = "Crop Image", modifier = Modifier.size(19.dp))
+                }
+            }
+            if (hasEditableStickyNote) {
+                IconButton(onClick = onEditStickyNote, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.AutoMirrored.Filled.StickyNote2, contentDescription = "Edit Sticky Note", modifier = Modifier.size(19.dp))
                 }
             }
             if (isGrouped) {

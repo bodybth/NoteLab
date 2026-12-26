@@ -1,11 +1,13 @@
 package com.bodybth.notelab
 
 import android.content.Context
+import com.bodybth.notelab.core.engine.ImageBitmapCache
 import com.bodybth.notelab.core.engine.MemoryGovernor
 import com.bodybth.notelab.core.engine.PerformanceMonitor
 import com.bodybth.notelab.core.pdf.PdfDocumentController
 import com.bodybth.notelab.core.pdf.PdfExportManager
 import com.bodybth.notelab.core.pdf.PdfImportManager
+import com.bodybth.notelab.core.storage.ImageAssetStore
 import com.bodybth.notelab.core.storage.NoteLabDatabase
 import com.bodybth.notelab.core.storage.NoteRepository
 import com.bodybth.notelab.core.storage.PageStorageManager
@@ -22,6 +24,14 @@ class AppContainer(context: Context) {
 
     val internalPdfsDir: File by lazy {
         File(appContext.filesDir, "pdfs").apply { mkdirs() }
+    }
+
+    val assetsDir: File by lazy {
+        File(appContext.filesDir, "assets").apply { mkdirs() }
+    }
+
+    val imageAssetStore: ImageAssetStore by lazy {
+        ImageAssetStore(assetsDir)
     }
 
     val database: NoteLabDatabase by lazy {
@@ -51,6 +61,10 @@ class AppContainer(context: Context) {
         MemoryGovernor(appContext)
     }
 
+    val imageBitmapCache: ImageBitmapCache by lazy {
+        ImageBitmapCache(memoryGovernor, imageAssetStore)
+    }
+
     val performanceMonitor: PerformanceMonitor by lazy {
         PerformanceMonitor(memoryGovernor)
     }
@@ -73,6 +87,14 @@ class AppContainer(context: Context) {
             context = appContext,
             pageStorage = pageStorageManager,
             pdfController = pdfDocumentController,
+            imageAssetStore = imageAssetStore,
+        )
+    }
+
+    val pdfSearchEngine: com.bodybth.notelab.core.pdf.search.PdfSearchEngine by lazy {
+        com.bodybth.notelab.core.pdf.search.PdfSearchEngine(
+            context = appContext,
+            store = com.bodybth.notelab.core.pdf.search.RoomPdfSearchIndexStore(database.pdfSearchDao()),
         )
     }
 
@@ -83,6 +105,7 @@ class AppContainer(context: Context) {
             pageStorage = pageStorageManager,
             preferencesRepository = preferencesRepository,
             internalPdfsDir = internalPdfsDir,
+            assetsDir = assetsDir,
         )
     }
 }

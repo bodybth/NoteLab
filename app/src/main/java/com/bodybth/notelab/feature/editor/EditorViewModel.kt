@@ -1,9 +1,12 @@
 package com.bodybth.notelab.feature.editor
 
+import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.bodybth.notelab.core.engine.ImageBitmapCache
 import com.bodybth.notelab.core.engine.MemoryGovernor
 import com.bodybth.notelab.core.engine.PerformanceMonitor
 import com.bodybth.notelab.core.engine.ScreenRect
@@ -12,6 +15,7 @@ import com.bodybth.notelab.core.model.BrowsingMode
 import com.bodybth.notelab.core.model.DockOrientation
 import com.bodybth.notelab.core.model.DocumentMode
 import com.bodybth.notelab.core.model.EraserMode
+import com.bodybth.notelab.core.model.ImageElement
 import com.bodybth.notelab.core.model.LaserMode
 import com.bodybth.notelab.core.model.Layer
 import com.bodybth.notelab.core.model.PageInsertPosition
@@ -23,6 +27,7 @@ import com.bodybth.notelab.core.model.PaperTint
 import com.bodybth.notelab.core.model.PdfImportMode
 import com.bodybth.notelab.core.model.PenPreset
 import com.bodybth.notelab.core.model.ShapeType
+import com.bodybth.notelab.core.model.StickyNoteElement
 import com.bodybth.notelab.core.model.StrokeThickness
 import com.bodybth.notelab.core.model.TemplateSpacing
 import com.bodybth.notelab.core.model.TextElement
@@ -36,9 +41,14 @@ import com.bodybth.notelab.core.pdf.PageRangeResult
 import com.bodybth.notelab.core.pdf.PdfDocumentController
 import com.bodybth.notelab.core.pdf.PdfExportManager
 import com.bodybth.notelab.core.pdf.PdfImportManager
+import com.bodybth.notelab.core.pdf.search.PdfSearchEngine
+import com.bodybth.notelab.core.storage.ImageAssetStore
+import com.bodybth.notelab.core.storage.ImportedImageAsset
 import com.bodybth.notelab.core.storage.NoteRepository
 import com.bodybth.notelab.core.storage.PreferencesRepository
 import com.bodybth.notelab.core.storage.WalRecord
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -56,6 +66,9 @@ class EditorViewModel(
     val pdfController: PdfDocumentController,
     val pdfImportManager: PdfImportManager,
     val pdfExportManager: PdfExportManager,
+    val imageAssetStore: ImageAssetStore? = null,
+    val imageBitmapCache: ImageBitmapCache? = null,
+    private val pdfSearchEngine: PdfSearchEngine? = null,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(EditorUiState())
@@ -65,6 +78,7 @@ class EditorViewModel(
     private var snapshotByPageProvider: ((String) -> PageSnapshot?)? = null
     private var allSnapshotsProvider: (() -> List<PageSnapshot>)? = null
     private var jumpCounter = 0
+    private var pdfSearchJob: Job? = null
 
     init {
         observePreferences()
@@ -428,18 +442,28 @@ class EditorViewModel(
         }
     }
 
+    fun syncSharedToolState(shared: ActiveToolState) {
+        _uiState.update { state ->
+            if (state.toolState == shared) state else state.copy(toolState = shared)
+        }
+    }
+
     fun onLassoSelectionChanged(
         selectedCount: Int,
         screenBounds: ScreenRect?,
         isGrouped: Boolean,
         editableText: TextElement?,
+        editableImage: ImageElement? = null,
+        editableStickyNote: StickyNoteElement? = null,
     ) {
         _uiState.update { state ->
             if (
                 state.lassoSelectedCount == selectedCount &&
                 state.lassoScreenBounds == screenBounds &&
                 state.lassoIsGrouped == isGrouped &&
-                state.lassoEditableText == editableText
+                state.lassoEditableText == editableText &&
+                state.lassoEditableImage == editableImage &&
+                state.lassoEditableStickyNote == editableStickyNote
             ) {
                 state
             } else {
@@ -448,6 +472,8 @@ class EditorViewModel(
                     lassoScreenBounds = screenBounds,
                     lassoIsGrouped = isGrouped,
                     lassoEditableText = editableText,
+                    lassoEditableImage = editableImage,
+                    lassoEditableStickyNote = editableStickyNote,
                     activePopover = if (selectedCount == 0 && state.activePopover == ActivePopover.LASSO_STYLE) {
                         ActivePopover.NONE
                     } else {
@@ -1252,7 +1278,166 @@ class EditorViewModel(
         }
     }
 
+    // ---- Phase 5: On-Demand PDF Text Search (Zero Overhead Until Used) ----
+
+    fun togglePdfSearch() {
+        val state = _uiState.value
+        if (state.document?.mode != DocumentMode.PDF) return
+        if (state.searchOpen) {
+            closePdfSearch()
+        } else {
+            _uiState.update {
+                it.copy(
+                    searchOpen = true,
+                    activePopover = ActivePopover.NONE,
+                    searchError = null,
+                )
+            }
+        }
+    }
+
+    fun closePdfSearch() {
+        pdfSearchJob?.cancel()
+        pdfSearchJob = null
+        _uiState.update {
+            it.copy(
+                searchOpen = false,
+                isSearching = false,
+                searchIndexProgress = null,
+                searchError = null,
+            )
+        }
+    }
+
+    fun updateSearchQuery(query: String) {
+        _uiState.update { it.copy(searchQuery = query, searchError = null) }
+    }
+
+    fun submitPdfSearch() {
+        val state = _uiState.value
+        val doc = state.document ?: return
+        val sourceUri = doc.pdfSourceUri ?: run {
+            _uiState.update { it.copy(searchError = "No linked PDF file to search.") }
+            return
+        }
+        val engine = pdfSearchEngine ?: run {
+            _uiState.update { it.copy(searchError = "PDF search unavailable.") }
+            return
+        }
+        val query = state.searchQuery.trim()
+        if (query.isEmpty()) {
+            _uiState.update { it.copy(searchMatches = emptyList(), activeSearchMatchIndex = 0, searchError = null) }
+            return
+        }
+
+        pdfSearchJob?.cancel()
+        pdfSearchJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isSearching = true,
+                    searchIndexProgress = null,
+                    searchError = null,
+                )
+            }
+            try {
+                val matches = engine.search(
+                    documentId = doc.id,
+                    pdfSourceUri = sourceUri,
+                    rawQuery = query,
+                    activePages = _uiState.value.pages,
+                    onIndexProgress = { progress ->
+                        _uiState.update { it.copy(searchIndexProgress = progress) }
+                    },
+                )
+                _uiState.update {
+                    it.copy(
+                        isSearching = false,
+                        searchIndexProgress = null,
+                        searchMatches = matches,
+                        activeSearchMatchIndex = 0,
+                        searchError = null,
+                    )
+                }
+                if (matches.isNotEmpty()) {
+                    jumpToPage(matches[0].virtualPageIndex)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isSearching = false,
+                        searchIndexProgress = null,
+                        searchError = t.message ?: "Search failed",
+                    )
+                }
+            }
+        }
+    }
+
+    fun nextSearchMatch() {
+        val matches = _uiState.value.searchMatches
+        if (matches.isEmpty()) return
+        val next = (_uiState.value.activeSearchMatchIndex + 1) % matches.size
+        selectSearchMatch(next)
+    }
+
+    fun previousSearchMatch() {
+        val matches = _uiState.value.searchMatches
+        if (matches.isEmpty()) return
+        val prev = (_uiState.value.activeSearchMatchIndex - 1 + matches.size) % matches.size
+        selectSearchMatch(prev)
+    }
+
+    fun selectSearchMatch(matchIndex: Int) {
+        val matches = _uiState.value.searchMatches
+        val match = matches.getOrNull(matchIndex) ?: return
+        _uiState.update { it.copy(activeSearchMatchIndex = matchIndex) }
+        jumpToPage(match.virtualPageIndex)
+    }
+
+    // ---- Phase 5: Image Import & Slide Crop Asset Helpers ----
+
+    fun importImageFromUri(
+        context: Context,
+        uri: Uri,
+        onImported: (ImportedImageAsset) -> Unit,
+    ) {
+        val store = imageAssetStore ?: return
+        viewModelScope.launch {
+            runCatching {
+                store.importFromUri(context, uri)
+            }.onSuccess { asset ->
+                onImported(asset)
+            }.onFailure { err ->
+                setStatusMessage(err.message ?: "Failed to import image")
+            }
+        }
+    }
+
+    fun saveCroppedBitmapAsset(
+        bitmap: Bitmap,
+        onSaved: (ImportedImageAsset) -> Unit,
+    ) {
+        val store = imageAssetStore
+        if (store == null) {
+            if (!bitmap.isRecycled) bitmap.recycle()
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val asset = store.saveBitmapAsAsset(bitmap)
+                onSaved(asset)
+            } catch (t: Throwable) {
+                setStatusMessage(t.message ?: "Failed to save cropped snip")
+            } finally {
+                if (!bitmap.isRecycled) bitmap.recycle()
+            }
+        }
+    }
+
     override fun onCleared() {
+        pdfSearchJob?.cancel()
         flushAllSnapshotsNow()
         super.onCleared()
     }
@@ -1266,6 +1451,9 @@ class EditorViewModel(
         private val pdfController: PdfDocumentController,
         private val pdfImportManager: PdfImportManager,
         private val pdfExportManager: PdfExportManager,
+        private val imageAssetStore: ImageAssetStore? = null,
+        private val imageBitmapCache: ImageBitmapCache? = null,
+        private val pdfSearchEngine: PdfSearchEngine? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1278,6 +1466,9 @@ class EditorViewModel(
                 pdfController = pdfController,
                 pdfImportManager = pdfImportManager,
                 pdfExportManager = pdfExportManager,
+                imageAssetStore = imageAssetStore,
+                imageBitmapCache = imageBitmapCache,
+                pdfSearchEngine = pdfSearchEngine,
             ) as T
         }
     }

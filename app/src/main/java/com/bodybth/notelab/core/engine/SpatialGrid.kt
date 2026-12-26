@@ -246,6 +246,9 @@ class SpatialGrid(
                         is StrokeElement -> isPointNearStroke(worldX, worldY, element.points, thresholdSq)
                         is ShapeElement -> isPointNearShape(worldX, worldY, element, thresholdSq)
                         is com.bodybth.notelab.core.model.TextElement -> element.boundingBox.intersects(qLeft, qTop, qRight, qBottom)
+                        // Images and Sticky Notes are protected from accidental eraser sweeps (delete via Lasso or note card)
+                        is com.bodybth.notelab.core.model.ImageElement,
+                        is com.bodybth.notelab.core.model.StickyNoteElement -> false
                     }
                     if (hit) {
                         outHits.add(element)

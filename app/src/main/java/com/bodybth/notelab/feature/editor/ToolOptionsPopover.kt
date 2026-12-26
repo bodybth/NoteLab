@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.StickyNote2
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteSweep
@@ -51,7 +52,7 @@ import kotlin.math.roundToInt
 /**
  * Compact floating popover opened when tapping the already-active tool on the Main Toolbar.
  * Supports Pen, Pencil, Highlighter (with Auto Shape Snap), Stroke/Partial Eraser,
- * Shapes, Lasso (with Paste), and Laser Pointer.
+ * Shapes, Lasso (with Paste), Text Box / Sticky Notes, and Laser Pointer.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -77,6 +78,7 @@ fun ToolOptionsPopover(
     onSelectLaserColor: (Int) -> Unit,
     onLassoPaste: () -> Unit,
     onPasteSystemText: () -> Unit,
+    onAddStickyNote: () -> Unit = {},
     onClearPage: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
@@ -109,6 +111,7 @@ fun ToolOptionsPopover(
                         ToolType.SHAPES -> "Vector Shapes"
                         ToolType.LASSO -> "Lasso Selection"
                         ToolType.LASER -> "Laser Pointer"
+                        ToolType.TEXT -> "Text Box & Sticky Notes"
                         ToolType.HAND -> "Hand Navigation"
                     },
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
@@ -437,6 +440,38 @@ fun ToolOptionsPopover(
                         },
                         onOpenColorPalette = onOpenColorPalette,
                     )
+                }
+
+                ToolType.TEXT -> {
+                    Text(
+                        text = "Tap anywhere on the page to place a formatted Text Box (English & Arabic supported), or tap an existing text box to edit it.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            onAddStickyNote()
+                            onDismiss()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.StickyNote2, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Add Collapsible Sticky Note")
+                    }
+                    if (hasSystemClipboardText) {
+                        FilledTonalButton(
+                            onClick = {
+                                onPasteSystemText()
+                                onDismiss()
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Filled.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Paste Text from Clipboard")
+                        }
+                    }
                 }
 
                 ToolType.HAND -> Unit

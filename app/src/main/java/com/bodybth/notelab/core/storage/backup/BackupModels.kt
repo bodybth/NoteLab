@@ -83,6 +83,7 @@ data class BackupInspection(
     val documentCount: Int,
     val pageCount: Int,
     val bundledPdfCount: Int,
+    val bundledAssetCount: Int = 0,
 )
 
 data class BackupProgress(
@@ -100,6 +101,7 @@ data class BackupSummary(
     val folderCount: Int,
     val tagCount: Int,
     val pdfFileCount: Int,
+    val assetFileCount: Int = 0,
 )
 
 /**

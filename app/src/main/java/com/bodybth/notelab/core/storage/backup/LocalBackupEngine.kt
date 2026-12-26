@@ -38,6 +38,7 @@ class LocalBackupEngine(
     private val pagesDir: File,
     private val internalPdfsDir: File,
     private val stagingRootDir: File,
+    private val assetsDir: File? = null,
 ) {
     /**
      * Force-flushes all pending `.wal` journals, then streams the backup archive into [outputStream].
@@ -91,7 +92,13 @@ class LocalBackupEngine(
             if (f.exists() && f.length() > 0L) page.id to f else null
         }
 
-        val totalSteps = (1 + existingPageFiles.size + bundledPdfEntries.size).coerceAtLeast(1)
+        val existingAssetFiles = assetsDir
+            ?.listFiles()
+            ?.filter { it.isFile && it.length() > 0L }
+            ?.sortedBy { it.name }
+            ?: emptyList()
+
+        val totalSteps = (1 + existingPageFiles.size + existingAssetFiles.size + bundledPdfEntries.size).coerceAtLeast(1)
         var done = 0
         val buffer = ByteArray(STREAM_BUFFER_BYTES)
 
@@ -129,7 +136,17 @@ class LocalBackupEngine(
                 done++
             }
 
-            // 3. Stream internal copied PDF files
+            // 3. Stream local image assets (`assets/{assetId}.webp` / `.png`)
+            for (assetFile in existingAssetFiles) {
+                currentCoroutineContext().ensureActive()
+                onProgress(BackupProgress("Backing up images ($done/$totalSteps)...", done, totalSteps))
+                zos.putNextEntry(ZipEntry("assets/${assetFile.name}"))
+                streamFileInto(assetFile, zos, buffer)
+                zos.closeEntry()
+                done++
+            }
+
+            // 4. Stream internal copied PDF files
             for ((archiveName, localPath) in bundledPdfEntries) {
                 currentCoroutineContext().ensureActive()
                 onProgress(BackupProgress("Backing up PDF $archiveName...", done, totalSteps))
@@ -148,6 +165,7 @@ class LocalBackupEngine(
             folderCount = folders.size,
             tagCount = tags.size,
             pdfFileCount = bundledPdfEntries.size,
+            assetFileCount = existingAssetFiles.size,
         )
     }
 
@@ -157,6 +175,7 @@ class LocalBackupEngine(
     suspend fun inspectBackupFromStream(inputStream: InputStream): BackupInspection {
         var manifest: BackupManifest? = null
         var pdfEntries = 0
+        var assetEntries = 0
         val tempStage = File(stagingRootDir, "inspect_check")
 
         ZipInputStream(BufferedInputStream(inputStream, STREAM_BUFFER_BYTES)).use { zis ->
@@ -171,6 +190,7 @@ class LocalBackupEngine(
                             manifest = BackupManifestCodec.decode(json)
                         }
                         entry.name.startsWith("pdfs/") -> pdfEntries++
+                        entry.name.startsWith("assets/") -> assetEntries++
                     }
                 }
                 zis.closeEntry()
@@ -187,6 +207,7 @@ class LocalBackupEngine(
             documentCount = parsed.documents.size,
             pageCount = parsed.pages.size,
             bundledPdfCount = pdfEntries,
+            bundledAssetCount = assetEntries,
         )
     }
 
@@ -195,7 +216,7 @@ class LocalBackupEngine(
      * 1. Extracts and validates EVERY entry into an isolated temporary staging folder first.
      *    Any zip-slip violation, truncated archive, or corrupt manifest fails cleanly before
      *    touching a single existing file or database row.
-     * 2. Commits either [RestoreMode.MERGE] (conflict-safe ID remapping, preserves all existing notes)
+     * 2. Commits either [RestoreMode.MERGE] (conflict-safe ID remapping, preserves all existing notes & assets)
      *    or [RestoreMode.REPLACE_ALL] (atomic library replacement; NEVER touches external user PDFs).
      */
     suspend fun restoreBackupFromStream(
@@ -252,6 +273,7 @@ class LocalBackupEngine(
 
             pagesDir.mkdirs()
             internalPdfsDir.mkdirs()
+            assetsDir?.mkdirs()
 
             return when (mode) {
                 RestoreMode.REPLACE_ALL -> commitReplaceAllStaged(parsed, stageDir, buffer, onProgress)
@@ -282,14 +304,34 @@ class LocalBackupEngine(
                 f.delete()
             }
         }
+        // Replace local image assets cleanly
+        assetsDir?.listFiles()?.forEach { f ->
+            if (f.isFile) f.delete()
+        }
 
         // Copy staged `.nl` page files into pagesDir
         var copiedPdfs = 0
+        var copiedAssets = 0
         for (page in manifest.pages) {
             currentCoroutineContext().ensureActive()
             val stagedPage = File(stageDir, "pages/${page.id}.nl")
             if (stagedPage.exists()) {
                 copyFileStream(stagedPage, File(pagesDir, "page_${page.id}.nl"), buffer)
+            }
+        }
+
+        // Copy staged image assets into assetsDir
+        if (assetsDir != null) {
+            val stagedAssetsDir = File(stageDir, "assets")
+            stagedAssetsDir.listFiles()?.forEach { assetFile ->
+                if (assetFile.isFile) {
+                    val safeName = assetFile.name
+                    val target = File(assetsDir, safeName)
+                    if (isInsideDir(target, assetsDir)) {
+                        copyFileStream(assetFile, target, buffer)
+                        copiedAssets++
+                    }
+                }
             }
         }
 
@@ -343,6 +385,7 @@ class LocalBackupEngine(
             folderCount = manifest.folders.size,
             tagCount = manifest.tags.size,
             pdfFileCount = copiedPdfs,
+            assetFileCount = copiedAssets,
         )
     }
 
@@ -402,6 +445,22 @@ class LocalBackupEngine(
         }
 
         var copiedPdfs = 0
+        var copiedAssets = 0
+
+        // Merge image assets cleanly (orphan-safe: preserves existing assets, adds any missing from backup)
+        if (assetsDir != null) {
+            val stagedAssetsDir = File(stageDir, "assets")
+            stagedAssetsDir.listFiles()?.forEach { assetFile ->
+                if (assetFile.isFile) {
+                    val target = File(assetsDir, assetFile.name)
+                    if (isInsideDir(target, assetsDir) && !target.exists()) {
+                        copyFileStream(assetFile, target, buffer)
+                        copiedAssets++
+                    }
+                }
+            }
+        }
+
         val mergedDocs = manifest.documents.map { doc ->
             val newDocId = docIdMap.getValue(doc.id)
             var resolvedUri = doc.pdfSourceUri
@@ -471,6 +530,7 @@ class LocalBackupEngine(
             folderCount = mergedFolders.size,
             tagCount = newTags.size,
             pdfFileCount = copiedPdfs,
+            assetFileCount = copiedAssets,
         )
     }
 

@@ -7,6 +7,10 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
+import com.bodybth.notelab.core.pdf.search.PdfSearchDao
+import com.bodybth.notelab.core.pdf.search.PdfSearchIndexMetaEntity
+import com.bodybth.notelab.core.pdf.search.PdfTextPageFtsEntity
+
 @Database(
     entities = [
         DocumentEntity::class,
@@ -14,8 +18,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         FolderEntity::class,
         TagEntity::class,
         DocumentTagCrossRef::class,
+        PdfTextPageFtsEntity::class,
+        PdfSearchIndexMetaEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class NoteLabDatabase : RoomDatabase() {
@@ -23,6 +29,7 @@ abstract class NoteLabDatabase : RoomDatabase() {
     abstract fun pageMetaDao(): PageMetaDao
     abstract fun folderDao(): FolderDao
     abstract fun tagDao(): TagDao
+    abstract fun pdfSearchDao(): PdfSearchDao
 
     companion object {
         private const val DB_NAME = "notelab_meta.db"
@@ -105,13 +112,42 @@ abstract class NoteLabDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Preserves all Phase 1-4 data when upgrading to Phase 5 (On-Demand PDF FTS4 Search cache).
+         */
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS `pdf_text_fts` USING FTS4(
+                        `documentId` TEXT NOT NULL,
+                        `sourcePdfKey` TEXT NOT NULL,
+                        `pdfPageIndex` INTEGER NOT NULL,
+                        `content` TEXT NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `pdf_search_index_meta` (
+                        `sourcePdfKey` TEXT NOT NULL,
+                        `documentId` TEXT NOT NULL,
+                        `totalPdfPages` INTEGER NOT NULL,
+                        `indexedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`sourcePdfKey`)
+                    )
+                    """.trimIndent(),
+                )
+            }
+        }
+
         fun create(context: Context): NoteLabDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
                 NoteLabDatabase::class.java,
                 DB_NAME,
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .build()
     }
 }

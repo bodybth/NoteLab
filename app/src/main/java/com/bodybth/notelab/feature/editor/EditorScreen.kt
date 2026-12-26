@@ -7,19 +7,31 @@ import android.net.Uri
 import android.view.Window
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -35,14 +47,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
@@ -53,53 +69,190 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.bodybth.notelab.AppContainer
 import com.bodybth.notelab.core.engine.NoteCanvasView
+import com.bodybth.notelab.core.engine.NoteLabClipboard
+import com.bodybth.notelab.core.engine.ScreenRect
 import com.bodybth.notelab.core.model.BrowsingMode
 import com.bodybth.notelab.core.model.DockEdge
 import com.bodybth.notelab.core.model.DocumentMode
+import com.bodybth.notelab.core.model.ImageElement
+import com.bodybth.notelab.core.model.Layer
+import com.bodybth.notelab.core.model.OpenTab
 import com.bodybth.notelab.core.model.PdfImportMode
+import com.bodybth.notelab.core.model.StickyNoteElement
+import com.bodybth.notelab.core.model.TabWorkspaceController
+import com.bodybth.notelab.core.model.TabWorkspaceState
+import com.bodybth.notelab.core.model.TextElement
 import com.bodybth.notelab.core.model.ToolType
+import com.bodybth.notelab.core.model.WorkspacePane
 import com.bodybth.notelab.core.pdf.ExportResult
 import com.bodybth.notelab.core.storage.WalRecord
 import com.bodybth.notelab.feature.settings.SettingsScreen
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.io.File
+import java.util.UUID
+
+private enum class DocumentPickerPurpose {
+    OPEN_NEW_TAB,
+    PICK_FOR_SPLIT,
+}
+
+private data class CropSession(
+    val pane: WorkspacePane,
+    val isRecroppingExistingImage: Boolean,
+    val initialRect: ScreenRect? = null,
+)
+
+private data class TextEditSession(
+    val pane: WorkspacePane,
+    val pageId: String,
+    val element: TextElement,
+)
+
+private data class StickyNoteSession(
+    val pane: WorkspacePane,
+    val pageId: String,
+    val note: StickyNoteElement,
+)
 
 /**
- * Unified Editor Screen supporting Infinite Canvas, Multi-Page PDFs, and Traditional Notebooks.
- * Hosts [NoteCanvasView] inside [AndroidView] with zero Compose recomposition during `ACTION_MOVE`.
+ * Unified Phase 5 Editor Workspace hosting:
+ * - Compact StarNote-inspired Document Tabs bar with strict Tab Virtualization
+ * - Single-Pane OR Side-by-Side Split Screen (50/50 shared MemoryGovernor budget)
+ * - Single shared MainToolbar, FloatingPenDock, WristGuardOverlay, and PerformanceOverlayHud
+ * - Full Images & Slide Crop-Paste, Text Boxes, Collapsible Sticky Notes, and On-Demand PDF Search
  */
 @Composable
-fun EditorScreen(
-    viewModel: EditorViewModel,
+fun WorkspaceScreen(
+    container: AppContainer,
+    workspaceState: TabWorkspaceState,
     window: Window?,
-    onBack: () -> Unit,
+    onUpdateWorkspace: (TabWorkspaceState) -> Unit,
+    onBackToLibrary: () -> Unit,
 ) {
+    val primaryDocId = workspaceState.primaryDocId ?: return
+    val secondaryDocId = if (workspaceState.splitEnabled) workspaceState.secondaryDocId else null
+
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val perfSnapshot by viewModel.performanceMonitor.snapshot.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    var canvasViewRef by remember { mutableStateOf<NoteCanvasView?>(null) }
-    var lastAppliedLoadVersion by remember { mutableIntStateOf(0) }
-    var lastAppliedLayoutVersion by remember { mutableIntStateOf(0) }
-    var lastAppliedJumpEventId by remember { mutableIntStateOf(0) }
+    // Enforce strict 50/50 split-screen memory budget on MemoryGovernor (and restore 100% on exit)
+    LaunchedEffect(workspaceState.activePaneCount) {
+        container.memoryGovernor.setActivePaneCount(workspaceState.activePaneCount)
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            container.memoryGovernor.setActivePaneCount(1)
+        }
+    }
 
+    // Create independent ViewModels per pane key (even when splitting the exact same document!)
+    val primaryViewModel: EditorViewModel = viewModel(
+        key = "editor_primary_$primaryDocId",
+        factory = EditorViewModel.Factory(
+            documentId = primaryDocId,
+            noteRepository = container.noteRepository,
+            preferencesRepository = container.preferencesRepository,
+            memoryGovernor = container.memoryGovernor,
+            performanceMonitor = container.performanceMonitor,
+            pdfController = container.pdfDocumentController,
+            pdfImportManager = container.pdfImportManager,
+            pdfExportManager = container.pdfExportManager,
+            imageAssetStore = container.imageAssetStore,
+            imageBitmapCache = container.imageBitmapCache,
+            pdfSearchEngine = container.pdfSearchEngine,
+        ),
+    )
+
+    val secondaryViewModel: EditorViewModel? = if (secondaryDocId != null) {
+        viewModel(
+            key = "editor_secondary_$secondaryDocId",
+            factory = EditorViewModel.Factory(
+                documentId = secondaryDocId,
+                noteRepository = container.noteRepository,
+                preferencesRepository = container.preferencesRepository,
+                memoryGovernor = container.memoryGovernor,
+                performanceMonitor = container.performanceMonitor,
+                pdfController = container.pdfDocumentController,
+                pdfImportManager = container.pdfImportManager,
+                pdfExportManager = container.pdfExportManager,
+                imageAssetStore = container.imageAssetStore,
+                imageBitmapCache = container.imageBitmapCache,
+                pdfSearchEngine = container.pdfSearchEngine,
+            ),
+        )
+    } else {
+        null
+    }
+
+    val primaryUiState by primaryViewModel.uiState.collectAsStateWithLifecycle()
+    val secondaryUiState = secondaryViewModel?.uiState?.collectAsStateWithLifecycle()?.value
+    val perfSnapshot by container.performanceMonitor.snapshot.collectAsStateWithLifecycle()
+    val allDocuments by container.noteRepository.observeDocuments().collectAsStateWithLifecycle(initialValue = emptyList())
+
+    val activePane = if (secondaryViewModel != null) workspaceState.activePane else WorkspacePane.PRIMARY
+    val activeViewModel = if (activePane == WorkspacePane.SECONDARY && secondaryViewModel != null) {
+        secondaryViewModel
+    } else {
+        primaryViewModel
+    }
+    val inactiveViewModel = if (activePane == WorkspacePane.SECONDARY) primaryViewModel else secondaryViewModel
+    val activeUiState = if (activePane == WorkspacePane.SECONDARY && secondaryUiState != null) {
+        secondaryUiState
+    } else {
+        primaryUiState
+    }
+
+    // Keep tool state synchronized across both Split Screen panes (single shared toolbar & pen dock)
+    LaunchedEffect(activeUiState.toolState, inactiveViewModel) {
+        inactiveViewModel?.syncSharedToolState(activeUiState.toolState)
+    }
+
+    var primaryCanvasRef by remember { mutableStateOf<NoteCanvasView?>(null) }
+    var secondaryCanvasRef by remember { mutableStateOf<NoteCanvasView?>(null) }
+    val activeCanvasRef = if (activePane == WorkspacePane.SECONDARY && secondaryViewModel != null) {
+        secondaryCanvasRef
+    } else {
+        primaryCanvasRef
+    }
+
+    fun canvasRefFor(pane: WorkspacePane): NoteCanvasView? =
+        if (pane == WorkspacePane.SECONDARY && secondaryViewModel != null) secondaryCanvasRef else primaryCanvasRef
+
+    fun viewModelFor(pane: WorkspacePane): EditorViewModel =
+        if (pane == WorkspacePane.SECONDARY && secondaryViewModel != null) secondaryViewModel else primaryViewModel
+
+    // Keep open tab titles/modes synced with live loaded documents
+    LaunchedEffect(primaryUiState.document?.id, primaryUiState.document?.title) {
+        val doc = primaryUiState.document ?: return@LaunchedEffect
+        val existing = workspaceState.tabs.firstOrNull { it.documentId == doc.id }
+        if (existing != null && existing.title != doc.title) {
+            onUpdateWorkspace(TabWorkspaceController.updateTabTitle(workspaceState, doc.id, doc.title))
+        }
+    }
+    LaunchedEffect(secondaryUiState?.document?.id, secondaryUiState?.document?.title) {
+        val doc = secondaryUiState?.document ?: return@LaunchedEffect
+        val existing = workspaceState.tabs.firstOrNull { it.documentId == doc.id }
+        if (existing != null && existing.title != doc.title) {
+            onUpdateWorkspace(TabWorkspaceController.updateTabTitle(workspaceState, doc.id, doc.title))
+        }
+    }
+
+    // UI overlay & modal states
+    var tabBarExpandedManually by remember { mutableStateOf(false) }
+    var documentPickerPurpose by remember { mutableStateOf<DocumentPickerPurpose?>(null) }
+    var activeCropSession by remember { mutableStateOf<CropSession?>(null) }
+    var activeTextSession by remember { mutableStateOf<TextEditSession?>(null) }
+    var activeStickySession by remember { mutableStateOf<StickyNoteSession?>(null) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameDraft by remember { mutableStateOf("") }
 
-    // TextElement edit dialog state (triggered from Lasso selection bar)
-    var showEditTextDialog by remember { mutableStateOf(false) }
-    var editTextDraft by remember { mutableStateOf("") }
-
-    // Android system clipboard text observation for pasting external copied text onto the canvas
-    var systemClipboardText by remember { mutableStateOf<String?>(null) }
-    val refreshSystemClipboard = remember(context) {
-        {
-            systemClipboardText = readSystemClipboardText(context)
-        }
-    }
+    // Camera temp file holder
+    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
 
     // External PDF import state inside AddPageDialog
     var externalAddPdfUri by remember { mutableStateOf<Uri?>(null) }
@@ -109,11 +262,56 @@ fun EditorScreen(
     // Pending SAF Save target for exported file
     var pendingSaveExport by remember { mutableStateOf<ExportResult?>(null) }
 
+    // System clipboard text monitoring
+    var systemClipboardText by remember { mutableStateOf<String?>(null) }
+    val refreshSystemClipboard = remember(context) {
+        { systemClipboardText = readSystemClipboardText(context) }
+    }
+
+    // Media & Document Launchers
+    val galleryImageLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent(),
+    ) { uri ->
+        if (uri != null) {
+            val targetVm = activeViewModel
+            val targetCanvas = activeCanvasRef
+            targetVm.importImageFromUri(context, uri) { asset ->
+                targetVm.selectTool(ToolType.LASSO)
+                val inserted = targetCanvas?.insertImageAsset(asset.assetId, asset.widthPx, asset.heightPx) == true
+                if (inserted) {
+                    targetVm.setStatusMessage("Image inserted")
+                }
+            }
+        }
+    }
+
+    val cameraCaptureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture(),
+    ) { success ->
+        val photoFile = pendingCameraFile
+        pendingCameraFile = null
+        if (success && photoFile != null && photoFile.exists()) {
+            val targetVm = activeViewModel
+            val targetCanvas = activeCanvasRef
+            val fileUri = Uri.fromFile(photoFile)
+            targetVm.importImageFromUri(context, fileUri) { asset ->
+                runCatching { photoFile.delete() }
+                targetVm.selectTool(ToolType.LASSO)
+                val inserted = targetCanvas?.insertImageAsset(asset.assetId, asset.widthPx, asset.heightPx) == true
+                if (inserted) {
+                    targetVm.setStatusMessage("Photo inserted")
+                }
+            }
+        } else {
+            runCatching { photoFile?.delete() }
+        }
+    }
+
     val relinkPdfLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
-            viewModel.relinkPdf(uri, PdfImportMode.INTERNAL_COPY)
+            activeViewModel.relinkPdf(uri, PdfImportMode.INTERNAL_COPY)
         }
     }
 
@@ -122,9 +320,10 @@ fun EditorScreen(
     ) { uri ->
         if (uri != null) {
             externalAddPdfUri = uri
-            externalAddPdfName = viewModel.pdfImportManager.inspectIncomingUri(uri, fromExternalIntent = false).displayName
+            externalAddPdfName = activeViewModel.pdfImportManager
+                .inspectIncomingUri(uri, fromExternalIntent = false).displayName
             scope.launch {
-                externalAddPdfCount = viewModel.pdfImportManager.inspectPageCount(uri)
+                externalAddPdfCount = activeViewModel.pdfImportManager.inspectPageCount(uri)
             }
         }
     }
@@ -135,7 +334,7 @@ fun EditorScreen(
         val src = pendingSaveExport
         pendingSaveExport = null
         if (destUri != null && src != null) {
-            viewModel.saveExportedFileToUri(src.file, destUri)
+            activeViewModel.saveExportedFileToUri(src.file, destUri)
         }
     }
 
@@ -145,7 +344,7 @@ fun EditorScreen(
         val src = pendingSaveExport
         pendingSaveExport = null
         if (destUri != null && src != null) {
-            viewModel.saveExportedFileToUri(src.file, destUri)
+            activeViewModel.saveExportedFileToUri(src.file, destUri)
         }
     }
 
@@ -155,22 +354,23 @@ fun EditorScreen(
         val src = pendingSaveExport
         pendingSaveExport = null
         if (destUri != null && src != null) {
-            viewModel.saveExportedFileToUri(src.file, destUri)
+            activeViewModel.saveExportedFileToUri(src.file, destUri)
         }
     }
 
-    // Flush atomic page snapshots on Activity.onPause(), and refresh system clipboard on resume
+    // Lifecycle flush + system clipboard monitoring
     DisposableEffect(lifecycleOwner, context) {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
-            refreshSystemClipboard()
-        }
+        val clipListener = ClipboardManager.OnPrimaryClipChangedListener { refreshSystemClipboard() }
         clipboard?.addPrimaryClipChangedListener(clipListener)
         refreshSystemClipboard()
 
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_PAUSE -> viewModel.flushAllSnapshotsNow()
+                Lifecycle.Event.ON_PAUSE -> {
+                    primaryViewModel.flushAllSnapshotsNow()
+                    secondaryViewModel?.flushAllSnapshotsNow()
+                }
                 Lifecycle.Event.ON_RESUME -> refreshSystemClipboard()
                 else -> Unit
             }
@@ -179,58 +379,990 @@ fun EditorScreen(
         onDispose {
             clipboard?.removePrimaryClipChangedListener(clipListener)
             lifecycleOwner.lifecycle.removeObserver(observer)
-            viewModel.flushAllSnapshotsNow()
+            primaryViewModel.flushAllSnapshotsNow()
+            secondaryViewModel?.flushAllSnapshotsNow()
         }
     }
 
-    // Also refresh clipboard when switching to Lasso or opening Tool Options
-    LaunchedEffect(uiState.toolState.toolType, uiState.activePopover) {
-        if (uiState.toolState.toolType == ToolType.LASSO || uiState.activePopover == ActivePopover.TOOL_OPTIONS) {
+    LaunchedEffect(activeUiState.toolState.toolType, activeUiState.activePopover) {
+        if (
+            activeUiState.toolState.toolType == ToolType.LASSO ||
+            activeUiState.toolState.toolType == ToolType.TEXT ||
+            activeUiState.activePopover == ActivePopover.TOOL_OPTIONS
+        ) {
             refreshSystemClipboard()
         }
     }
 
     // Bind PerformanceMonitor to Activity Window only when HUD is enabled
-    LaunchedEffect(uiState.settings.showPerformanceOverlay, window) {
-        viewModel.performanceMonitor.setEnabled(uiState.settings.showPerformanceOverlay, window)
+    LaunchedEffect(activeUiState.settings.showPerformanceOverlay, window) {
+        container.performanceMonitor.setEnabled(activeUiState.settings.showPerformanceOverlay, window)
     }
     DisposableEffect(Unit) {
         onDispose {
-            viewModel.performanceMonitor.setEnabled(false, null)
+            container.performanceMonitor.setEnabled(false, null)
         }
     }
 
-    val hideSystemNavBars = uiState.settings.wristGuardEnabled || uiState.settings.editorImmersiveMode
-
-    var liveWristGuardRect by remember { mutableStateOf<com.bodybth.notelab.core.engine.ScreenRect?>(null) }
-
-    // Sync live Wrist Guard bounds into NoteCanvasView whenever enabled, resized, or view attaches
-    LaunchedEffect(uiState.settings.wristGuardEnabled, liveWristGuardRect, canvasViewRef) {
-        canvasViewRef?.setWristGuardRect(
-            if (uiState.settings.wristGuardEnabled) liveWristGuardRect else null,
-        )
+    // Auto-dismiss transient status banner on active ViewModel
+    LaunchedEffect(activeUiState.statusMessage, activeUiState.lastSoftDeletedPageIds) {
+        if (activeUiState.statusMessage != null) {
+            delay(if (activeUiState.hasUndoableDeletedPages) 4_500L else 2_500L)
+            activeViewModel.setStatusMessage(null)
+        }
     }
 
-    val clipboardHasContent by com.bodybth.notelab.core.engine.NoteLabClipboard.hasContent.collectAsStateWithLifecycle()
+    val hideSystemNavBars = activeUiState.settings.wristGuardEnabled || activeUiState.settings.editorImmersiveMode
+    val clipboardHasContent by NoteLabClipboard.hasContent.collectAsStateWithLifecycle()
 
-    val pasteSystemTextAction: () -> Unit = {
+    val pasteSystemTextForPane: (WorkspacePane) -> Unit = { pane ->
+        val vm = viewModelFor(pane)
+        val canvas = canvasRefFor(pane)
         val latest = readSystemClipboardText(context) ?: systemClipboardText
         systemClipboardText = latest
         if (!latest.isNullOrBlank()) {
-            viewModel.selectTool(ToolType.LASSO)
-            val pasted = canvasViewRef?.pasteExternalText(
+            vm.selectTool(ToolType.LASSO)
+            val pasted = canvas?.pasteExternalText(
                 rawText = latest,
-                colorArgb = uiState.toolState.penConfig.colorArgb,
+                colorArgb = vm.uiState.value.toolState.penConfig.colorArgb,
             ) == true
             if (pasted) {
-                viewModel.setStatusMessage("Pasted text onto canvas")
+                vm.setStatusMessage("Pasted text onto canvas")
             }
         } else {
-            viewModel.setStatusMessage("System clipboard has no text to paste")
+            vm.setStatusMessage("System clipboard has no text to paste")
         }
     }
 
-    // Push tool changes imperatively to NoteCanvasView
+    val launchCameraCapture: () -> Unit = {
+        runCatching {
+            val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+            val photoFile = File(dir, "photo_${System.currentTimeMillis()}.jpg")
+            pendingCameraFile = photoFile
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                photoFile,
+            )
+            cameraCaptureLauncher.launch(uri)
+        }.onFailure { err ->
+            activeViewModel.setStatusMessage(err.message ?: "Unable to launch camera")
+        }
+    }
+
+    val insertStickyNoteOnActivePane: () -> Unit = {
+        val pane = activePane
+        val created = activeCanvasRef?.insertStickyNoteAtCenter()
+        if (created != null) {
+            activeStickySession = StickyNoteSession(pane = pane, pageId = created.first, note = created.second)
+        }
+    }
+
+    val isPdfDoc = activeUiState.document?.mode == DocumentMode.PDF
+    val isMultiPageDoc = activeUiState.document?.mode != DocumentMode.INFINITE_CANVAS
+    val toolbarEdge = activeUiState.settings.toolbarEdge
+    val showTabBar = workspaceState.tabs.size > 1 || workspaceState.splitEnabled || tabBarExpandedManually
+
+    val tabBarContent: @Composable () -> Unit = {
+        if (showTabBar) {
+            EditorTabBar(
+                tabs = workspaceState.tabs,
+                primaryDocId = workspaceState.primaryDocId,
+                secondaryDocId = workspaceState.secondaryDocId,
+                splitEnabled = workspaceState.splitEnabled,
+                applyStatusBarPadding = true,
+                onSelectTab = { tab ->
+                    if (workspaceState.splitEnabled && tab.documentId == workspaceState.secondaryDocId) {
+                        onUpdateWorkspace(workspaceState.copy(activePane = WorkspacePane.SECONDARY))
+                    } else if (tab.documentId == workspaceState.primaryDocId) {
+                        onUpdateWorkspace(workspaceState.copy(activePane = WorkspacePane.PRIMARY))
+                    } else {
+                        primaryViewModel.flushAllSnapshotsNow()
+                        val outcome = TabWorkspaceController.openOrFocusTab(workspaceState, tab)
+                        onUpdateWorkspace(outcome.state)
+                    }
+                },
+                onCloseTab = { docId ->
+                    primaryViewModel.flushAllSnapshotsNow()
+                    secondaryViewModel?.flushAllSnapshotsNow()
+                    val outcome = TabWorkspaceController.closeTab(workspaceState, docId)
+                    onUpdateWorkspace(outcome.state)
+                    if (outcome.state.primaryDocId == null) {
+                        onBackToLibrary()
+                    }
+                },
+                onOpenNewTabPicker = { documentPickerPurpose = DocumentPickerPurpose.OPEN_NEW_TAB },
+                onToggleSplitScreen = {
+                    if (workspaceState.splitEnabled) {
+                        secondaryViewModel?.flushAllSnapshotsNow()
+                        onUpdateWorkspace(TabWorkspaceController.closeSplit(workspaceState).state)
+                    } else {
+                        documentPickerPurpose = DocumentPickerPurpose.PICK_FOR_SPLIT
+                    }
+                },
+                onCollapseBar = { tabBarExpandedManually = false },
+            )
+        }
+    }
+
+    val toolbarContent: @Composable () -> Unit = {
+        MainToolbar(
+            title = activeUiState.document?.title ?: "Untitled Canvas",
+            isMultiPageDocument = isMultiPageDoc,
+            isPdfDocument = isPdfDoc,
+            isCurrentPagePdfBacked = activeUiState.currentPage?.isPdfPage == true,
+            currentPageNumber = (activeUiState.currentPageIndex + 1).coerceIn(1, activeUiState.pages.size.coerceAtLeast(1)),
+            totalPageCount = activeUiState.pages.size.coerceAtLeast(1),
+            deletedPagesCount = activeUiState.deletedPages.size,
+            isCurrentPageBookmarked = activeUiState.currentPage?.isBookmarked == true,
+            browsingMode = activeUiState.document?.browsingMode ?: BrowsingMode.VERTICAL_CONTINUOUS,
+            smartDarkMode = activeUiState.document?.smartDarkMode == true,
+            toolState = activeUiState.toolState,
+            canUndo = activeUiState.canUndo,
+            canRedo = activeUiState.canRedo,
+            wristGuardEnabled = activeUiState.settings.wristGuardEnabled,
+            floatingDockVisible = activeUiState.settings.showFloatingPenDock,
+            layersPanelOpen = activeUiState.layersPanelOpen,
+            searchOpen = activeUiState.searchOpen,
+            openTabCount = workspaceState.tabs.size,
+            splitScreenEnabled = workspaceState.splitEnabled,
+            applyStatusBarPadding = !(showTabBar && toolbarEdge == DockEdge.TOP),
+            hasSystemClipboardText = !systemClipboardText.isNullOrBlank(),
+            dockEdge = toolbarEdge,
+            onBack = {
+                primaryViewModel.flushAllSnapshotsNow()
+                secondaryViewModel?.flushAllSnapshotsNow()
+                onBackToLibrary()
+            },
+            onTitleClick = {
+                renameDraft = activeUiState.document?.title ?: ""
+                showRenameDialog = true
+            },
+            onUndo = { activeCanvasRef?.undo() },
+            onRedo = { activeCanvasRef?.redo() },
+            onToolTap = activeViewModel::onToolTapped,
+            onInsertImageFromGallery = { galleryImageLauncher.launch("image/*") },
+            onInsertImageFromCamera = launchCameraCapture,
+            onStartSlideCrop = {
+                activeViewModel.dismissPopovers()
+                activeCropSession = CropSession(pane = activePane, isRecroppingExistingImage = false)
+            },
+            onInsertStickyNote = insertStickyNoteOnActivePane,
+            onTogglePdfSearch = activeViewModel::togglePdfSearch,
+            onToggleTabBar = {
+                if (showTabBar && workspaceState.tabs.size <= 1 && !workspaceState.splitEnabled) {
+                    documentPickerPurpose = DocumentPickerPurpose.OPEN_NEW_TAB
+                } else {
+                    tabBarExpandedManually = !tabBarExpandedManually
+                }
+            },
+            onToggleSplitScreen = {
+                if (workspaceState.splitEnabled) {
+                    secondaryViewModel?.flushAllSnapshotsNow()
+                    onUpdateWorkspace(TabWorkspaceController.closeSplit(workspaceState).state)
+                } else {
+                    documentPickerPurpose = DocumentPickerPurpose.PICK_FOR_SPLIT
+                }
+            },
+            onToggleLayersPanel = {
+                activeCanvasRef?.getCurrentPageLayers()?.let { (layers, activeId) ->
+                    activeViewModel.onLayersChanged(layers, activeId)
+                }
+                activeViewModel.toggleLayersPanel()
+            },
+            onToggleZoomLock = activeViewModel::toggleZoomLock,
+            onToggleWristGuard = activeViewModel::toggleWristGuard,
+            onToggleFloatingDock = activeViewModel::toggleFloatingPenDock,
+            onPasteSystemText = { pasteSystemTextForPane(activePane) },
+            onOpenSettings = { activeViewModel.openPopover(ActivePopover.SETTINGS) },
+            onOpenJumpToPage = { activeViewModel.openPopover(ActivePopover.JUMP_TO_PAGE) },
+            onOpenOverview = { activeViewModel.openPopover(ActivePopover.DOCUMENT_OVERVIEW) },
+            onOpenPageMargins = { activeViewModel.openPopover(ActivePopover.PAGE_MARGINS) },
+            onOpenAddPage = {
+                externalAddPdfUri = null
+                externalAddPdfName = null
+                externalAddPdfCount = 0
+                activeViewModel.openPopover(ActivePopover.ADD_PAGE)
+            },
+            onOpenChangeTemplate = { activeViewModel.openPopover(ActivePopover.CHANGE_TEMPLATE) },
+            onOpenChangeDefaultTemplate = { activeViewModel.openPopover(ActivePopover.CHANGE_DEFAULT_TEMPLATE) },
+            onOpenDeletedPages = { activeViewModel.openPopover(ActivePopover.DELETED_PAGES) },
+            onToggleBookmark = {
+                activeUiState.currentPage?.let { activeViewModel.toggleBookmark(it.id) }
+            },
+            onSelectBrowsingMode = activeViewModel::setBrowsingMode,
+            onToggleSmartDarkMode = activeViewModel::toggleSmartDarkMode,
+            onOpenExport = { activeViewModel.openPopover(ActivePopover.EXPORT) },
+        )
+    }
+
+    val canvasArea: @Composable (Modifier) -> Unit = { areaModifier ->
+        BoxWithConstraints(
+            modifier = areaModifier
+                .clipToBounds()
+                .zIndex(0f),
+        ) {
+            val density = LocalDensity.current
+            val containerWidthPx = with(density) { maxWidth.toPx() }
+            val containerHeightPx = with(density) { maxHeight.toPx() }
+            val dividerWidthDp = 26.dp
+            val dividerWidthPx = with(density) { dividerWidthDp.toPx() }
+
+            val statusTopPx = if (toolbarEdge == DockEdge.TOP || showTabBar) {
+                0f
+            } else {
+                WindowInsets.statusBars.getTop(density).toFloat()
+            }
+            val navBottomPx = if (hideSystemNavBars || toolbarEdge == DockEdge.BOTTOM) {
+                0f
+            } else {
+                WindowInsets.navigationBars.getBottom(density).toFloat()
+            }
+
+            var liveWristGuardRect by remember { mutableStateOf<ScreenRect?>(null) }
+
+            // Compute pane-local Wrist Guard rects so palm rejection works across BOTH split panes
+            val leftPaneWidthPx = if (secondaryViewModel != null) {
+                ((containerWidthPx - dividerWidthPx) * workspaceState.splitRatio).coerceAtLeast(1f)
+            } else {
+                containerWidthPx
+            }
+            val rightPaneStartPx = leftPaneWidthPx + dividerWidthPx
+            val rightPaneWidthPx = (containerWidthPx - rightPaneStartPx).coerceAtLeast(1f)
+
+            val primaryGuardRect = if (activeUiState.settings.wristGuardEnabled) {
+                intersectAndTranslateRect(liveWristGuardRect, 0f, leftPaneWidthPx)
+            } else {
+                null
+            }
+            val secondaryGuardRect = if (activeUiState.settings.wristGuardEnabled && secondaryViewModel != null) {
+                intersectAndTranslateRect(liveWristGuardRect, rightPaneStartPx, containerWidthPx)
+            } else {
+                null
+            }
+
+            // Primary + optional Split Secondary panes
+            if (secondaryViewModel == null || secondaryUiState == null) {
+                key("pane_primary_$primaryDocId") {
+                    EditorPaneHost(
+                        pane = WorkspacePane.PRIMARY,
+                        documentId = primaryDocId,
+                        viewModel = primaryViewModel,
+                        uiState = primaryUiState,
+                        isSplitScreen = false,
+                        isFocused = true,
+                        wristGuardRect = primaryGuardRect,
+                        safeBottomInsetPx = navBottomPx,
+                        clipboardHasContent = clipboardHasContent,
+                        hasSystemClipboardText = !systemClipboardText.isNullOrBlank(),
+                        cropSession = activeCropSession?.takeIf { it.pane == WorkspacePane.PRIMARY },
+                        onCanvasRefChanged = { primaryCanvasRef = it },
+                        onPaneFocused = {},
+                        onRelinkPdf = { relinkPdfLauncher.launch(arrayOf("application/pdf")) },
+                        onOpenTextEditor = { pageId, textEl ->
+                            activeTextSession = TextEditSession(WorkspacePane.PRIMARY, pageId, textEl)
+                        },
+                        onOpenStickyNote = { pageId, note ->
+                            activeStickySession = StickyNoteSession(WorkspacePane.PRIMARY, pageId, note)
+                        },
+                        onStartRecropSelectedImage = { bounds ->
+                            activeCropSession = CropSession(
+                                pane = WorkspacePane.PRIMARY,
+                                isRecroppingExistingImage = true,
+                                initialRect = bounds,
+                            )
+                        },
+                        onCancelCrop = { activeCropSession = null },
+                        onPasteSystemText = { pasteSystemTextForPane(WorkspacePane.PRIMARY) },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            } else {
+                val latestWorkspace by rememberUpdatedState(workspaceState)
+                val latestTotalW by rememberUpdatedState(containerWidthPx.coerceAtLeast(1f))
+
+                Row(modifier = Modifier.fillMaxSize()) {
+                    key("pane_primary_$primaryDocId") {
+                        EditorPaneHost(
+                            pane = WorkspacePane.PRIMARY,
+                            documentId = primaryDocId,
+                            viewModel = primaryViewModel,
+                            uiState = primaryUiState,
+                            isSplitScreen = true,
+                            isFocused = activePane == WorkspacePane.PRIMARY,
+                            wristGuardRect = primaryGuardRect,
+                            safeBottomInsetPx = navBottomPx,
+                            clipboardHasContent = clipboardHasContent,
+                            hasSystemClipboardText = !systemClipboardText.isNullOrBlank(),
+                            cropSession = activeCropSession?.takeIf { it.pane == WorkspacePane.PRIMARY },
+                            onCanvasRefChanged = { primaryCanvasRef = it },
+                            onPaneFocused = {
+                                if (latestWorkspace.activePane != WorkspacePane.PRIMARY) {
+                                    onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.PRIMARY))
+                                }
+                            },
+                            onRelinkPdf = {
+                                onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.PRIMARY))
+                                relinkPdfLauncher.launch(arrayOf("application/pdf"))
+                            },
+                            onOpenTextEditor = { pageId, textEl ->
+                                onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.PRIMARY))
+                                activeTextSession = TextEditSession(WorkspacePane.PRIMARY, pageId, textEl)
+                            },
+                            onOpenStickyNote = { pageId, note ->
+                                onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.PRIMARY))
+                                activeStickySession = StickyNoteSession(WorkspacePane.PRIMARY, pageId, note)
+                            },
+                            onStartRecropSelectedImage = { bounds ->
+                                onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.PRIMARY))
+                                activeCropSession = CropSession(
+                                    pane = WorkspacePane.PRIMARY,
+                                    isRecroppingExistingImage = true,
+                                    initialRect = bounds,
+                                )
+                            },
+                            onCancelCrop = { activeCropSession = null },
+                            onPasteSystemText = { pasteSystemTextForPane(WorkspacePane.PRIMARY) },
+                            modifier = Modifier
+                                .weight(workspaceState.splitRatio)
+                                .fillMaxHeight(),
+                        )
+                    }
+
+                    // Draggable Split Screen Divider (30%..70%, double-tap resets 50/50)
+                    SplitScreenDivider(
+                        onDragDeltaPx = { deltaPx ->
+                            val nextRatio = latestWorkspace.splitRatio + (deltaPx / latestTotalW)
+                            onUpdateWorkspace(TabWorkspaceController.updateSplitRatio(latestWorkspace, nextRatio))
+                        },
+                        onResetRatio = {
+                            onUpdateWorkspace(TabWorkspaceController.updateSplitRatio(latestWorkspace, 0.5f))
+                        },
+                        onSwapPanes = {
+                            onUpdateWorkspace(TabWorkspaceController.swapPanes(latestWorkspace))
+                        },
+                        onPickSecondaryDoc = {
+                            documentPickerPurpose = DocumentPickerPurpose.PICK_FOR_SPLIT
+                        },
+                        onCloseSplit = {
+                            secondaryViewModel.flushAllSnapshotsNow()
+                            onUpdateWorkspace(TabWorkspaceController.closeSplit(latestWorkspace).state)
+                        },
+                        modifier = Modifier
+                            .width(dividerWidthDp)
+                            .fillMaxHeight()
+                            .zIndex(8f),
+                    )
+
+                    key("pane_secondary_$secondaryDocId") {
+                        EditorPaneHost(
+                            pane = WorkspacePane.SECONDARY,
+                            documentId = secondaryDocId!!,
+                            viewModel = secondaryViewModel,
+                            uiState = secondaryUiState,
+                            isSplitScreen = true,
+                            isFocused = activePane == WorkspacePane.SECONDARY,
+                            wristGuardRect = secondaryGuardRect,
+                            safeBottomInsetPx = navBottomPx,
+                            clipboardHasContent = clipboardHasContent,
+                            hasSystemClipboardText = !systemClipboardText.isNullOrBlank(),
+                            cropSession = activeCropSession?.takeIf { it.pane == WorkspacePane.SECONDARY },
+                            onCanvasRefChanged = { secondaryCanvasRef = it },
+                            onPaneFocused = {
+                                if (latestWorkspace.activePane != WorkspacePane.SECONDARY) {
+                                    onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.SECONDARY))
+                                }
+                            },
+                            onRelinkPdf = {
+                                onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.SECONDARY))
+                                relinkPdfLauncher.launch(arrayOf("application/pdf"))
+                            },
+                            onOpenTextEditor = { pageId, textEl ->
+                                onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.SECONDARY))
+                                activeTextSession = TextEditSession(WorkspacePane.SECONDARY, pageId, textEl)
+                            },
+                            onOpenStickyNote = { pageId, note ->
+                                onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.SECONDARY))
+                                activeStickySession = StickyNoteSession(WorkspacePane.SECONDARY, pageId, note)
+                            },
+                            onStartRecropSelectedImage = { bounds ->
+                                onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.SECONDARY))
+                                activeCropSession = CropSession(
+                                    pane = WorkspacePane.SECONDARY,
+                                    isRecroppingExistingImage = true,
+                                    initialRect = bounds,
+                                )
+                            },
+                            onCancelCrop = { activeCropSession = null },
+                            onPasteSystemText = { pasteSystemTextForPane(WorkspacePane.SECONDARY) },
+                            modifier = Modifier
+                                .weight(1f - workspaceState.splitRatio)
+                                .fillMaxHeight(),
+                        )
+                    }
+                }
+            }
+
+            // Shared Capacitive Wrist Guard Shield
+            if (activeUiState.settings.wristGuardEnabled) {
+                WristGuardOverlay(
+                    edge = activeUiState.settings.wristGuardEdge,
+                    sizeDp = activeUiState.settings.wristGuardSizeDp,
+                    opacity = activeUiState.settings.wristGuardOpacity,
+                    containerWidthPx = containerWidthPx,
+                    containerHeightPx = containerHeightPx,
+                    onBoundsChanged = { rect -> liveWristGuardRect = rect },
+                    onSizeCommitted = activeViewModel::updateWristGuardSizeDp,
+                )
+            }
+
+            // Shared Smooth 1:1 Draggable Floating Pen Dock
+            if (activeUiState.settings.showFloatingPenDock) {
+                FloatingPenDock(
+                    presets = activeUiState.presets,
+                    activePresetId = activeUiState.toolState.activePresetId,
+                    persistedOrientation = activeUiState.settings.floatingDockOrientation,
+                    initialNormX = activeUiState.settings.floatingDockNormX,
+                    initialNormY = activeUiState.settings.floatingDockNormY,
+                    containerWidthPx = containerWidthPx,
+                    containerHeightPx = containerHeightPx,
+                    safeInsetTopPx = statusTopPx,
+                    safeInsetBottomPx = navBottomPx,
+                    safeInsetLeftPx = 0f,
+                    safeInsetRightPx = 0f,
+                    onSelectPreset = activeViewModel::selectPreset,
+                    onEditPreset = activeViewModel::startEditPreset,
+                    onAddPreset = activeViewModel::startCreatePreset,
+                    onDockStateCommitted = activeViewModel::commitFloatingDockState,
+                )
+            }
+
+            // Shared StarNote-Style Floating Layers Panel (targets focused pane)
+            if (activeUiState.layersPanelOpen) {
+                LayersPanel(
+                    layers = activeUiState.activePageLayers,
+                    activeLayerId = activeUiState.activeLayerId,
+                    refreshTick = activeUiState.layersRefreshTick,
+                    renderThumbnails = {
+                        activeCanvasRef?.renderCurrentPageLayerThumbnails(sizePx = 96) ?: emptyMap()
+                    },
+                    onSelectLayer = { id -> activeCanvasRef?.selectActiveLayer(id) },
+                    onAddLayer = { activeCanvasRef?.addLayer() },
+                    onRenameLayer = { id, name -> activeCanvasRef?.renameLayer(id, name) },
+                    onToggleVisibility = { id -> activeCanvasRef?.toggleLayerVisibility(id) },
+                    onToggleLock = { id -> activeCanvasRef?.toggleLayerLock(id) },
+                    onSetOpacity = { id, op -> activeCanvasRef?.setLayerOpacity(id, op) },
+                    onMoveLayer = { id, delta -> activeCanvasRef?.moveLayer(id, delta) },
+                    onClearLayer = { id -> activeCanvasRef?.clearLayer(id) },
+                    onMergeDown = { id -> activeCanvasRef?.mergeLayerDown(id) },
+                    onDeleteLayer = { id -> activeCanvasRef?.deleteLayer(id) },
+                    onDismiss = activeViewModel::closeLayersPanel,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 12.dp, end = 12.dp)
+                        .zIndex(11f),
+                )
+            }
+
+            // Shared Tool Options Popover
+            if (activeUiState.activePopover == ActivePopover.TOOL_OPTIONS) {
+                ToolOptionsPopover(
+                    toolState = activeUiState.toolState,
+                    recentColors = activeUiState.settings.recentColors,
+                    autoShapeSnapEnabled = activeUiState.settings.autoShapeSnapEnabled,
+                    clipboardHasContent = clipboardHasContent,
+                    clipboardItemCount = NoteLabClipboard.itemCount,
+                    hasSystemClipboardText = !systemClipboardText.isNullOrBlank(),
+                    onUpdateBrush = activeViewModel::updateActiveBrush,
+                    onSelectQuickColor = activeViewModel::applyColorToActiveTool,
+                    onOpenColorPalette = { activeViewModel.openPopover(ActivePopover.COLOR_PALETTE) },
+                    onToggleAutoShapeSnap = activeViewModel::setAutoShapeSnapEnabled,
+                    onUpdateEraserRadius = activeViewModel::updateEraserRadius,
+                    onSelectEraserMode = activeViewModel::setEraserMode,
+                    onToggleEraserHighlighterOnly = activeViewModel::setEraserHighlighterOnly,
+                    onSelectShapeType = activeViewModel::setShapeType,
+                    onUpdateShapeWidth = activeViewModel::updateShapeWidth,
+                    onUpdateShapeOpacity = activeViewModel::updateShapeOpacity,
+                    onToggleShapeFill = activeViewModel::setShapeFillEnabled,
+                    onSelectLaserMode = activeViewModel::setLaserMode,
+                    onSelectLaserColor = activeViewModel::setLaserColor,
+                    onLassoPaste = { activeCanvasRef?.lassoPaste() },
+                    onPasteSystemText = { pasteSystemTextForPane(activePane) },
+                    onAddStickyNote = insertStickyNoteOnActivePane,
+                    onClearPage = { activeCanvasRef?.clearCurrentPage() },
+                    onDismiss = activeViewModel::dismissPopovers,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 12.dp)
+                        .zIndex(11f),
+                )
+            }
+
+            // Lasso Style Popover (targets focused pane)
+            if (activeUiState.activePopover == ActivePopover.LASSO_STYLE && activeUiState.lassoSelectedCount > 0) {
+                LassoStylePopover(
+                    recentColors = activeUiState.settings.recentColors,
+                    onApplyColor = { color ->
+                        activeCanvasRef?.lassoUpdateStyle(newColorArgb = color)
+                        activeViewModel.recordRecentColor(color)
+                    },
+                    onApplyWidthPx = { w ->
+                        activeCanvasRef?.lassoUpdateStyle(newWidthWorld = w)
+                    },
+                    onDismiss = activeViewModel::dismissPopovers,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 12.dp)
+                        .zIndex(12f),
+                )
+            }
+
+            // Rich Color Palette Popover
+            if (activeUiState.activePopover == ActivePopover.COLOR_PALETTE) {
+                ColorPalettePopover(
+                    currentColorArgb = activeUiState.toolState.activeBrush.colorArgb,
+                    currentOpacity = activeUiState.toolState.activeBrush.opacity,
+                    recentColors = activeUiState.settings.recentColors,
+                    favoriteColors = activeUiState.settings.favoriteColors,
+                    onSelectColor = activeViewModel::applyColorToActiveTool,
+                    onOpacityChange = activeViewModel::updateActiveToolOpacity,
+                    onToggleFavorite = activeViewModel::toggleFavoriteColor,
+                    onDismiss = activeViewModel::dismissPopovers,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 12.dp)
+                        .zIndex(12f),
+                )
+            }
+
+            // Toggleable Performance Measurement HUD (shows Active Panes 1/2 + Image Cache MB)
+            if (activeUiState.settings.showPerformanceOverlay) {
+                PerformanceOverlayHud(
+                    snapshot = perfSnapshot,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(12.dp)
+                        .zIndex(10f),
+                )
+            }
+        }
+    }
+
+    // Root Scaffold respecting Toolbar Edge + Top Document Tabs Bar
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            tabBarContent()
+            when (toolbarEdge) {
+                DockEdge.TOP -> Column(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    toolbarContent()
+                    canvasArea(Modifier.weight(1f).fillMaxWidth())
+                }
+                DockEdge.BOTTOM -> Column(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    canvasArea(Modifier.weight(1f).fillMaxWidth())
+                    toolbarContent()
+                }
+                DockEdge.LEFT -> Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    toolbarContent()
+                    canvasArea(Modifier.weight(1f).fillMaxSize())
+                }
+                DockEdge.RIGHT -> Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    canvasArea(Modifier.weight(1f).fillMaxSize())
+                    toolbarContent()
+                }
+            }
+        }
+
+        // Document Overview Grid Overlay (targets focused pane)
+        if (activeUiState.activePopover == ActivePopover.DOCUMENT_OVERVIEW && isMultiPageDoc) {
+            DocumentOverviewScreen(
+                pages = activeUiState.pages,
+                currentPageIndex = activeUiState.currentPageIndex,
+                primaryPdfSource = activeUiState.document?.pdfSourceUri,
+                pdfController = activeViewModel.pdfController,
+                onJumpToPage = activeViewModel::jumpToPage,
+                onReorderPage = activeViewModel::reorderPage,
+                onRotatePage = { pid ->
+                    activeViewModel.rotatePage(pid) { activeCanvasRef?.invalidatePdfPageTiles(it) }
+                },
+                onDuplicatePage = activeViewModel::duplicatePage,
+                onDeletePage = activeViewModel::softDeletePage,
+                onBatchRotatePages = { ids ->
+                    activeViewModel.rotatePagesBatch(ids) { activeCanvasRef?.invalidatePdfPageTiles(it) }
+                },
+                onBatchDuplicatePages = activeViewModel::duplicatePagesBatch,
+                onBatchDeletePages = activeViewModel::softDeletePagesBatch,
+                onBatchExportPages = activeViewModel::openExportWithPageRange,
+                onToggleBookmark = activeViewModel::toggleBookmark,
+                onAddPage = {
+                    externalAddPdfUri = null
+                    externalAddPdfName = null
+                    externalAddPdfCount = 0
+                    activeViewModel.openPopover(ActivePopover.ADD_PAGE)
+                },
+                onClose = activeViewModel::dismissPopovers,
+            )
+        }
+
+        // Deleted Pages Trash Bin Overlay
+        if (activeUiState.activePopover == ActivePopover.DELETED_PAGES && isMultiPageDoc) {
+            DeletedPagesScreen(
+                deletedPages = activeUiState.deletedPages,
+                primaryPdfSource = activeUiState.document?.pdfSourceUri,
+                pdfController = activeViewModel.pdfController,
+                onRestorePage = activeViewModel::restoreDeletedPage,
+                onPermanentDeletePage = activeViewModel::permanentlyDeleteTrashedPage,
+                onEmptyTrash = activeViewModel::emptyDeletedPagesTrash,
+                onClose = activeViewModel::dismissPopovers,
+            )
+        }
+
+        // Split-Pane Settings Overlay
+        if (activeUiState.activePopover == ActivePopover.SETTINGS) {
+            var memoryRefreshTick by remember { mutableIntStateOf(0) }
+            val memorySnapshot = remember(memoryRefreshTick) { container.memoryGovernor.snapshot() }
+            SettingsScreen(
+                settings = activeUiState.settings,
+                memorySnapshot = memorySnapshot,
+                onUpdateSettings = activeViewModel::updateSettings,
+                localBackupManager = container.localBackupManager,
+                onRunStressTest = {
+                    val total = activeCanvasRef?.generateStressTestStrokes(5_000) ?: 0
+                    activeViewModel.flushAllSnapshotsNow()
+                    activeViewModel.dismissPopovers()
+                    activeViewModel.setStatusMessage("Stress test added 5,000 strokes (total: $total)")
+                },
+                onClearTileCache = {
+                    primaryCanvasRef?.clearTileCache()
+                    secondaryCanvasRef?.clearTileCache()
+                    container.imageBitmapCache.evictAll()
+                    container.pdfDocumentController.clearThumbnails()
+                    memoryRefreshTick++
+                    activeViewModel.setStatusMessage("Ink, Image & PDF caches cleared")
+                },
+                onClose = activeViewModel::dismissPopovers,
+            )
+        }
+
+        // Status snackbar with safe bottom clearance
+        activeUiState.statusMessage?.let { msg ->
+            Snackbar(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 24.dp)
+                    .zIndex(25f),
+                action = if (activeUiState.hasUndoableDeletedPages) {
+                    {
+                        TextButton(onClick = activeViewModel::undoSoftDeletePage) {
+                            Text("UNDO")
+                        }
+                    }
+                } else {
+                    null
+                },
+            ) {
+                Text(msg)
+            }
+        }
+    }
+
+    // ---- Modal Dialogs (targeting active pane) ----
+
+    // Document Picker for + Open Tab or Split Screen
+    documentPickerPurpose?.let { purpose ->
+        WorkspaceDocumentPickerDialog(
+            title = if (purpose == DocumentPickerPurpose.PICK_FOR_SPLIT) {
+                "Open in Split Screen"
+            } else {
+                "Open Note in New Tab"
+            },
+            documents = allDocuments,
+            currentDocument = activeUiState.document,
+            allowSplitSameDocument = purpose == DocumentPickerPurpose.PICK_FOR_SPLIT,
+            onPickDocument = { doc ->
+                val tab = OpenTab(documentId = doc.id, title = doc.title, mode = doc.mode)
+                val next = if (purpose == DocumentPickerPurpose.PICK_FOR_SPLIT) {
+                    TabWorkspaceController.enableSplit(workspaceState, tab)
+                } else {
+                    primaryViewModel.flushAllSnapshotsNow()
+                    TabWorkspaceController.openOrFocusTab(workspaceState, tab).state
+                }
+                onUpdateWorkspace(next)
+                documentPickerPurpose = null
+            },
+            onCreateQuickInfiniteCanvas = {
+                scope.launch {
+                    val (newDoc, _) = container.noteRepository.createInfiniteCanvasDocument("Scratch Canvas")
+                    val tab = OpenTab(documentId = newDoc.id, title = newDoc.title, mode = newDoc.mode)
+                    val next = if (purpose == DocumentPickerPurpose.PICK_FOR_SPLIT) {
+                        TabWorkspaceController.enableSplit(workspaceState, tab)
+                    } else {
+                        primaryViewModel.flushAllSnapshotsNow()
+                        TabWorkspaceController.openOrFocusTab(workspaceState, tab).state
+                    }
+                    onUpdateWorkspace(next)
+                    documentPickerPurpose = null
+                }
+            },
+            onDismiss = { documentPickerPurpose = null },
+        )
+    }
+
+    // Rich Text Box Editor Dialog (English & Arabic)
+    activeTextSession?.let { session ->
+        val vm = viewModelFor(session.pane)
+        val canvas = canvasRefFor(session.pane)
+        TextBoxEditorDialog(
+            initialElement = session.element,
+            recentColors = vm.uiState.value.settings.recentColors,
+            favoriteColors = vm.uiState.value.settings.favoriteColors,
+            onToggleFavoriteColor = vm::toggleFavoriteColor,
+            onRecordRecentColor = vm::recordRecentColor,
+            onSave = { updated ->
+                canvas?.updateTextElement(session.pageId, updated)
+                activeTextSession = null
+            },
+            onDelete = {
+                canvas?.deleteElementById(session.pageId, session.element.id)
+                activeTextSession = null
+            },
+            onDismiss = { activeTextSession = null },
+        )
+    }
+
+    // Collapsible Sticky Note Editor Card
+    activeStickySession?.let { session ->
+        val canvas = canvasRefFor(session.pane)
+        StickyNoteEditorDialog(
+            note = session.note,
+            onSave = { updated ->
+                canvas?.updateStickyNoteElement(session.pageId, updated)
+                activeStickySession = null
+            },
+            onDelete = {
+                canvas?.deleteElementById(session.pageId, session.note.id)
+                activeStickySession = null
+            },
+            onDismiss = { activeStickySession = null },
+        )
+    }
+
+    // Page Margins Dialog
+    if (activeUiState.activePopover == ActivePopover.PAGE_MARGINS) {
+        activeUiState.currentPage?.let { activePage ->
+            PageMarginsDialog(
+                page = activePage,
+                onApply = activeViewModel::updatePageMargins,
+                onDismiss = activeViewModel::dismissPopovers,
+            )
+        }
+    }
+
+    // Add Page Dialog
+    if (activeUiState.activePopover == ActivePopover.ADD_PAGE) {
+        val doc = activeUiState.document
+        AddPageDialog(
+            defaultTemplate = doc?.defaultTemplateType ?: activeUiState.settings.quickNoteTemplate,
+            defaultPaperTint = doc?.defaultPaperTint ?: activeUiState.settings.quickNotePaperTint,
+            defaultSpacing = doc?.defaultTemplateSpacing ?: activeUiState.settings.quickNoteSpacing,
+            recentTemplates = activeUiState.settings.recentTemplates,
+            selectedExternalPdfUri = externalAddPdfUri,
+            selectedExternalPdfName = externalAddPdfName,
+            selectedExternalPdfPageCount = externalAddPdfCount,
+            onPickExternalPdf = { pickExternalPdfForInsertLauncher.launch(arrayOf("application/pdf")) },
+            onAddTemplatePage = activeViewModel::addTemplatePage,
+            onImportExternalPdfPages = activeViewModel::importPagesFromAnotherPdf,
+            onDismiss = activeViewModel::dismissPopovers,
+        )
+    }
+
+    // Change Template (Current Page Only)
+    if (activeUiState.activePopover == ActivePopover.CHANGE_TEMPLATE) {
+        activeUiState.currentPage?.let { activePage ->
+            ChangeTemplateDialog(
+                title = "Change Template (This Page)",
+                subtitle = "Updates only page ${activeUiState.currentPageIndex + 1}. Your strokes remain untouched.",
+                initialTemplate = activePage.templateType,
+                initialTint = activePage.paperTint,
+                initialSpacing = activePage.templateSpacing,
+                onApply = activeViewModel::changeCurrentPageTemplate,
+                onDismiss = activeViewModel::dismissPopovers,
+            )
+        }
+    }
+
+    // Change New Page Template (Document Default)
+    if (activeUiState.activePopover == ActivePopover.CHANGE_DEFAULT_TEMPLATE) {
+        activeUiState.document?.let { doc ->
+            ChangeTemplateDialog(
+                title = "Change New Page Template",
+                subtitle = "Sets the default vector template and paper tint for newly appended pages in this document.",
+                initialTemplate = doc.defaultTemplateType,
+                initialTint = doc.defaultPaperTint,
+                initialSpacing = doc.defaultTemplateSpacing,
+                onApply = activeViewModel::changeDefaultNewPageTemplate,
+                onDismiss = activeViewModel::dismissPopovers,
+            )
+        }
+    }
+
+    // Jump to Page Dialog
+    if (activeUiState.activePopover == ActivePopover.JUMP_TO_PAGE && isMultiPageDoc) {
+        JumpToPageDialog(
+            currentPageNumber = (activeUiState.currentPageIndex + 1).coerceIn(1, activeUiState.pages.size.coerceAtLeast(1)),
+            totalPages = activeUiState.pages.size.coerceAtLeast(1),
+            onJump = activeViewModel::jumpToPage,
+            onOpenOverview = { activeViewModel.openPopover(ActivePopover.DOCUMENT_OVERVIEW) },
+            onDismiss = activeViewModel::dismissPopovers,
+        )
+    }
+
+    // Export Dialog
+    if (activeUiState.activePopover == ActivePopover.EXPORT) {
+        ExportDialog(
+            isPdfDocument = isMultiPageDoc,
+            currentPageNumber = (activeUiState.currentPageIndex + 1).coerceIn(1, activeUiState.pages.size.coerceAtLeast(1)),
+            totalPages = activeUiState.pages.size.coerceAtLeast(1),
+            isExporting = activeUiState.isExporting,
+            progressText = activeUiState.exportProgressText,
+            exportResult = activeUiState.lastExportResult,
+            onExportFullPdf = activeViewModel::exportFullPdf,
+            onExportRangePdf = activeViewModel::exportRangePdf,
+            onExportCurrentImage = activeViewModel::exportCurrentPageImage,
+            onSaveToStorage = { exported ->
+                pendingSaveExport = exported
+                when (exported.mimeType) {
+                    "application/pdf" -> savePdfExportLauncher.launch(exported.suggestedFileName)
+                    "image/png" -> savePngExportLauncher.launch(exported.suggestedFileName)
+                    else -> saveJpgExportLauncher.launch(exported.suggestedFileName)
+                }
+            },
+            onShareToPdfLab = { exported ->
+                val contentUri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    exported.file,
+                )
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = exported.mimeType
+                    putExtra(Intent.EXTRA_STREAM, contentUri)
+                    putExtra(Intent.EXTRA_SUBJECT, exported.suggestedFileName)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(shareIntent, "Share / Open in PdfLab"))
+            },
+            onDismiss = activeViewModel::dismissPopovers,
+            initialPageRange = activeUiState.exportInitialPageRange,
+        )
+    }
+
+    // Preset Editor Dialog
+    activeUiState.editingPreset?.let { preset ->
+        val idx = activeUiState.presets.indexOfFirst { it.id == preset.id }
+        PresetEditorDialog(
+            preset = preset,
+            isCreating = activeUiState.isCreatingPreset,
+            canDelete = activeUiState.presets.size > 1,
+            canMoveBackward = idx > 0,
+            canMoveForward = idx >= 0 && idx < activeUiState.presets.lastIndex,
+            recentColors = activeUiState.settings.recentColors,
+            favoriteColors = activeUiState.settings.favoriteColors,
+            onToggleFavoriteColor = activeViewModel::toggleFavoriteColor,
+            onRecordRecentColor = activeViewModel::recordRecentColor,
+            onSave = activeViewModel::savePreset,
+            onDelete = activeViewModel::deletePreset,
+            onMove = activeViewModel::movePreset,
+            onDismiss = activeViewModel::cancelPresetEditor,
+        )
+    }
+
+    // Document Rename Dialog
+    if (showRenameDialog) {
+        AlertDialog(
+            onDismissRequest = { showRenameDialog = false },
+            title = { Text("Rename Document") },
+            text = {
+                OutlinedTextField(
+                    value = renameDraft,
+                    onValueChange = { renameDraft = it },
+                    label = { Text("Title") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        activeViewModel.renameCurrentDocument(renameDraft)
+                        showRenameDialog = false
+                    },
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRenameDialog = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+}
+
+/**
+ * Virtualized single document pane hosting one [NoteCanvasView] + its per-pane overlays
+ * (PDF Search Bar, Missing PDF Banner, Lasso Selection/Paste Bar, and Slide Crop Overlay).
+ * On dispose (tab switch or Split Screen close), flushes snapshots and immediately releases
+ * all tile caches, PdfRenderer handles, and offscreen bitmaps.
+ */
+@Composable
+private fun EditorPaneHost(
+    pane: WorkspacePane,
+    documentId: String,
+    viewModel: EditorViewModel,
+    uiState: EditorUiState,
+    isSplitScreen: Boolean,
+    isFocused: Boolean,
+    wristGuardRect: ScreenRect?,
+    safeBottomInsetPx: Float,
+    clipboardHasContent: Boolean,
+    hasSystemClipboardText: Boolean,
+    cropSession: CropSession?,
+    onCanvasRefChanged: (NoteCanvasView?) -> Unit,
+    onPaneFocused: () -> Unit,
+    onRelinkPdf: () -> Unit,
+    onOpenTextEditor: (String, TextElement) -> Unit,
+    onOpenStickyNote: (String, StickyNoteElement) -> Unit,
+    onStartRecropSelectedImage: (ScreenRect) -> Unit,
+    onCancelCrop: () -> Unit,
+    onPasteSystemText: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var canvasViewRef by remember(pane, documentId) { mutableStateOf<NoteCanvasView?>(null) }
+    var lastAppliedLoadVersion by remember(pane, documentId) { mutableIntStateOf(0) }
+    var lastAppliedLayoutVersion by remember(pane, documentId) { mutableIntStateOf(0) }
+    var lastAppliedJumpEventId by remember(pane, documentId) { mutableIntStateOf(0) }
+
+    val latestOnPaneFocused by rememberUpdatedState(onPaneFocused)
+    val latestOnOpenTextEditor by rememberUpdatedState(onOpenTextEditor)
+    val latestOnOpenStickyNote by rememberUpdatedState(onOpenStickyNote)
+
+    // Strict Tab Virtualization: flush WAL/snapshot & release ALL tiles/bitmaps on pane dispose
+    DisposableEffect(pane, documentId) {
+        onDispose {
+            viewModel.flushAllSnapshotsNow()
+            canvasViewRef?.releaseResources()
+            canvasViewRef = null
+            onCanvasRefChanged(null)
+        }
+    }
+
+    // Sync pane-local Wrist Guard rect
+    LaunchedEffect(wristGuardRect, canvasViewRef) {
+        canvasViewRef?.setWristGuardRect(wristGuardRect)
+    }
+
+    // Push tool changes imperatively (zero Compose recomposition during ACTION_MOVE)
     LaunchedEffect(uiState.toolState, canvasViewRef) {
         val view = canvasViewRef ?: return@LaunchedEffect
         val ts = uiState.toolState
@@ -251,20 +1383,17 @@ fun EditorScreen(
         )
     }
 
-    // Push user settings imperatively to NoteCanvasView
+    // Push user settings imperatively
     LaunchedEffect(uiState.settings, canvasViewRef) {
-        val view = canvasViewRef ?: return@LaunchedEffect
-        view.updateUserSettings(uiState.settings)
+        canvasViewRef?.updateUserSettings(uiState.settings)
     }
 
     // Push Smart Dark Mode imperatively
     LaunchedEffect(uiState.document?.smartDarkMode, canvasViewRef) {
-        val view = canvasViewRef ?: return@LaunchedEffect
-        val dark = uiState.document?.smartDarkMode ?: false
-        view.updateSmartDarkMode(dark)
+        canvasViewRef?.updateSmartDarkMode(uiState.document?.smartDarkMode ?: false)
     }
 
-    // Load document or update multi-page layout into NoteCanvasView
+    // Load document or update multi-page layout
     LaunchedEffect(uiState.loadVersion, uiState.layoutVersion, canvasViewRef) {
         val view = canvasViewRef ?: return@LaunchedEffect
         val doc = uiState.document ?: return@LaunchedEffect
@@ -315,719 +1444,420 @@ fun EditorScreen(
         }
     }
 
-    // Auto-dismiss transient status banner
-    LaunchedEffect(uiState.statusMessage, uiState.lastSoftDeletedPageIds) {
-        if (uiState.statusMessage != null) {
-            delay(if (uiState.hasUndoableDeletedPages) 4_500L else 2_500L)
-            viewModel.setStatusMessage(null)
-        }
-    }
+    BoxWithConstraints(modifier = modifier.clipToBounds()) {
+        val density = LocalDensity.current
+        val paneWidthPx = with(density) { maxWidth.toPx() }
+        val paneHeightPx = with(density) { maxHeight.toPx() }
 
-    val isPdfDoc = uiState.document?.mode == DocumentMode.PDF
-    val isMultiPageDoc = uiState.document?.mode != DocumentMode.INFINITE_CANVAS
-    val toolbarEdge = uiState.settings.toolbarEdge
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                NoteCanvasView(ctx).apply {
+                    attachDependencies(
+                        memoryGovernor = viewModel.memoryGovernor,
+                        performanceMonitor = viewModel.performanceMonitor,
+                        pdfController = viewModel.pdfController,
+                        pageStorage = viewModel.noteRepository.pageStorage,
+                        imageBitmapCache = viewModel.imageBitmapCache,
+                        listener = object : NoteCanvasView.EngineListener {
+                            override fun onWalEvent(pageId: String, record: WalRecord) {
+                                viewModel.onWalEvent(pageId, record)
+                            }
 
-    val toolbarContent: @Composable () -> Unit = {
-        MainToolbar(
-            title = uiState.document?.title ?: "Untitled Canvas",
-            isMultiPageDocument = isMultiPageDoc,
-            isPdfDocument = isPdfDoc,
-            isCurrentPagePdfBacked = uiState.currentPage?.isPdfPage == true,
-            currentPageNumber = (uiState.currentPageIndex + 1).coerceIn(1, uiState.pages.size.coerceAtLeast(1)),
-            totalPageCount = uiState.pages.size.coerceAtLeast(1),
-            deletedPagesCount = uiState.deletedPages.size,
-            isCurrentPageBookmarked = uiState.currentPage?.isBookmarked == true,
-            browsingMode = uiState.document?.browsingMode ?: BrowsingMode.VERTICAL_CONTINUOUS,
-            smartDarkMode = uiState.document?.smartDarkMode == true,
-            toolState = uiState.toolState,
-            canUndo = uiState.canUndo,
-            canRedo = uiState.canRedo,
-            wristGuardEnabled = uiState.settings.wristGuardEnabled,
-            floatingDockVisible = uiState.settings.showFloatingPenDock,
-            layersPanelOpen = uiState.layersPanelOpen,
-            hasSystemClipboardText = !systemClipboardText.isNullOrBlank(),
-            dockEdge = toolbarEdge,
-            onBack = {
-                viewModel.flushAllSnapshotsNow()
-                onBack()
-            },
-            onTitleClick = {
-                renameDraft = uiState.document?.title ?: ""
-                showRenameDialog = true
-            },
-            onUndo = { canvasViewRef?.undo() },
-            onRedo = { canvasViewRef?.redo() },
-            onToolTap = viewModel::onToolTapped,
-            onToggleLayersPanel = {
-                canvasViewRef?.getCurrentPageLayers()?.let { (layers, activeId) ->
-                    viewModel.onLayersChanged(layers, activeId)
+                            override fun onHistoryStateChanged(canUndo: Boolean, canRedo: Boolean) {
+                                viewModel.onHistoryStateChanged(canUndo, canRedo)
+                            }
+
+                            override fun onViewportCommitted(
+                                pageIndex: Int,
+                                viewportX: Float,
+                                viewportY: Float,
+                                zoom: Float,
+                            ) {
+                                viewModel.onViewportCommitted(pageIndex, viewportX, viewportY, zoom)
+                            }
+
+                            override fun onActivePageChanged(pageIndex: Int, pageId: String) {
+                                viewModel.onActivePageChanged(pageIndex)
+                            }
+
+                            override fun onPdfSourceMissing(sourceUriOrPath: String) {
+                                viewModel.onPdfSourceMissing()
+                            }
+
+                            override fun onAutoAppendNewPage() {
+                                viewModel.autoAppendNewPage()
+                            }
+
+                            override fun onLayersChanged(
+                                pageId: String,
+                                layers: List<Layer>,
+                                activeLayerId: String,
+                            ) {
+                                viewModel.onLayersChanged(layers, activeLayerId)
+                            }
+
+                            override fun onLassoSelectionChanged(
+                                selectedCount: Int,
+                                screenBounds: ScreenRect?,
+                                isGrouped: Boolean,
+                                editableText: TextElement?,
+                                editableImage: ImageElement?,
+                                editableStickyNote: StickyNoteElement?,
+                            ) {
+                                viewModel.onLassoSelectionChanged(
+                                    selectedCount = selectedCount,
+                                    screenBounds = screenBounds,
+                                    isGrouped = isGrouped,
+                                    editableText = editableText,
+                                    editableImage = editableImage,
+                                    editableStickyNote = editableStickyNote,
+                                )
+                            }
+
+                            override fun onOpenTextEditor(pageId: String, textElement: TextElement) {
+                                latestOnOpenTextEditor(pageId, textElement)
+                            }
+
+                            override fun onOpenStickyNote(pageId: String, stickyNote: StickyNoteElement) {
+                                latestOnOpenStickyNote(pageId, stickyNote)
+                            }
+
+                            override fun onPaneFocused() {
+                                latestOnPaneFocused()
+                            }
+
+                            override fun onBlockedByLayerState(message: String) {
+                                viewModel.setStatusMessage(message)
+                            }
+                        },
+                    )
+                    canvasViewRef = this
+                    onCanvasRefChanged(this)
                 }
-                viewModel.toggleLayersPanel()
             },
-            onToggleZoomLock = viewModel::toggleZoomLock,
-            onToggleWristGuard = viewModel::toggleWristGuard,
-            onToggleFloatingDock = viewModel::toggleFloatingPenDock,
-            onPasteSystemText = pasteSystemTextAction,
-            onOpenSettings = { viewModel.openPopover(ActivePopover.SETTINGS) },
-            onOpenJumpToPage = { viewModel.openPopover(ActivePopover.JUMP_TO_PAGE) },
-            onOpenOverview = { viewModel.openPopover(ActivePopover.DOCUMENT_OVERVIEW) },
-            onOpenPageMargins = { viewModel.openPopover(ActivePopover.PAGE_MARGINS) },
-            onOpenAddPage = {
-                externalAddPdfUri = null
-                externalAddPdfName = null
-                externalAddPdfCount = 0
-                viewModel.openPopover(ActivePopover.ADD_PAGE)
-            },
-            onOpenChangeTemplate = { viewModel.openPopover(ActivePopover.CHANGE_TEMPLATE) },
-            onOpenChangeDefaultTemplate = { viewModel.openPopover(ActivePopover.CHANGE_DEFAULT_TEMPLATE) },
-            onOpenDeletedPages = { viewModel.openPopover(ActivePopover.DELETED_PAGES) },
-            onToggleBookmark = {
-                uiState.currentPage?.let { viewModel.toggleBookmark(it.id) }
-            },
-            onSelectBrowsingMode = viewModel::setBrowsingMode,
-            onToggleSmartDarkMode = viewModel::toggleSmartDarkMode,
-            onOpenExport = { viewModel.openPopover(ActivePopover.EXPORT) },
         )
-    }
 
-    val canvasArea: @Composable (Modifier) -> Unit = { areaModifier ->
-        BoxWithConstraints(
-            modifier = areaModifier
-                .clipToBounds()
-                .zIndex(0f),
-        ) {
-            val density = LocalDensity.current
-            val containerWidthPx = with(density) { maxWidth.toPx() }
-            val containerHeightPx = with(density) { maxHeight.toPx() }
-
-            // Compute safe insets inside canvasArea depending on toolbar edge and immersive mode
-            val statusTopPx = if (toolbarEdge == DockEdge.TOP) 0f else WindowInsets.statusBars.getTop(density).toFloat()
-            val navBottomPx = if (hideSystemNavBars || toolbarEdge == DockEdge.BOTTOM) {
-                0f
-            } else {
-                WindowInsets.navigationBars.getBottom(density).toFloat()
-            }
-
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    NoteCanvasView(ctx).apply {
-                        attachDependencies(
-                            memoryGovernor = viewModel.memoryGovernor,
-                            performanceMonitor = viewModel.performanceMonitor,
-                            pdfController = viewModel.pdfController,
-                            pageStorage = viewModel.noteRepository.pageStorage,
-                            listener = object : NoteCanvasView.EngineListener {
-                                override fun onWalEvent(pageId: String, record: WalRecord) {
-                                    viewModel.onWalEvent(pageId, record)
-                                }
-
-                                override fun onHistoryStateChanged(canUndo: Boolean, canRedo: Boolean) {
-                                    viewModel.onHistoryStateChanged(canUndo, canRedo)
-                                }
-
-                                override fun onViewportCommitted(
-                                    pageIndex: Int,
-                                    viewportX: Float,
-                                    viewportY: Float,
-                                    zoom: Float,
-                                ) {
-                                    viewModel.onViewportCommitted(pageIndex, viewportX, viewportY, zoom)
-                                }
-
-                                override fun onActivePageChanged(pageIndex: Int, pageId: String) {
-                                    viewModel.onActivePageChanged(pageIndex)
-                                }
-
-                                override fun onPdfSourceMissing(sourceUriOrPath: String) {
-                                    viewModel.onPdfSourceMissing()
-                                }
-
-                                override fun onAutoAppendNewPage() {
-                                    viewModel.autoAppendNewPage()
-                                }
-
-                                override fun onLayersChanged(
-                                    pageId: String,
-                                    layers: List<com.bodybth.notelab.core.model.Layer>,
-                                    activeLayerId: String,
-                                ) {
-                                    viewModel.onLayersChanged(layers, activeLayerId)
-                                }
-
-                                override fun onLassoSelectionChanged(
-                                    selectedCount: Int,
-                                    screenBounds: com.bodybth.notelab.core.engine.ScreenRect?,
-                                    isGrouped: Boolean,
-                                    editableText: com.bodybth.notelab.core.model.TextElement?,
-                                ) {
-                                    viewModel.onLassoSelectionChanged(
-                                        selectedCount = selectedCount,
-                                        screenBounds = screenBounds,
-                                        isGrouped = isGrouped,
-                                        editableText = editableText,
-                                    )
-                                }
-
-                                override fun onBlockedByLayerState(message: String) {
-                                    viewModel.setStatusMessage(message)
-                                }
-                            },
-                        )
-                        canvasViewRef = this
-                    }
-                },
+        // Subtle active pane indicator in Split Screen mode
+        if (isSplitScreen) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .height(if (isFocused) 3.dp else 1.dp)
+                    .background(
+                        if (isFocused) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.outlineVariant
+                        },
+                    )
+                    .zIndex(9f),
             )
+        }
 
-            // Non-destructive "PDF Source Missing" Banner with Relink PDF button
-            if (uiState.isPdfSourceMissing) {
-                Surface(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .padding(12.dp)
-                        .zIndex(7f),
-                    shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    shadowElevation = 4.dp,
+        // On-Demand PDF Search Bar overlay (zero cost when closed)
+        if (uiState.searchOpen && uiState.document?.mode == DocumentMode.PDF) {
+            PdfSearchBar(
+                query = uiState.searchQuery,
+                isSearching = uiState.isSearching,
+                indexProgress = uiState.searchIndexProgress,
+                matches = uiState.searchMatches,
+                activeMatchIndex = uiState.activeSearchMatchIndex,
+                errorMessage = uiState.searchError,
+                onQueryChange = viewModel::updateSearchQuery,
+                onSubmitSearch = viewModel::submitPdfSearch,
+                onPreviousMatch = viewModel::previousSearchMatch,
+                onNextMatch = viewModel::nextSearchMatch,
+                onSelectMatch = viewModel::selectSearchMatch,
+                onClose = viewModel::closePdfSearch,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 10.dp, start = 10.dp, end = 10.dp)
+                    .zIndex(10f),
+            )
+        }
+
+        // Non-destructive "PDF Source Missing" Banner with Relink PDF button
+        if (uiState.isPdfSourceMissing) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .padding(12.dp)
+                    .zIndex(7f),
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.errorContainer,
+                shadowElevation = 4.dp,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Icon(
-                            Icons.Filled.Warning,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                    Icon(
+                        Icons.Filled.Warning,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Original linked PDF unavailable",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
                         )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Original linked PDF unavailable",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onErrorContainer,
-                            )
-                            Text(
-                                text = "All your annotations are safe. Relink the PDF to restore pages.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onErrorContainer,
-                            )
-                        }
-                        Button(onClick = { relinkPdfLauncher.launch(arrayOf("application/pdf")) }) {
-                            Text("Relink PDF")
-                        }
+                        Text(
+                            text = "All your annotations are safe. Relink the PDF to restore pages.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                    }
+                    Button(onClick = onRelinkPdf) {
+                        Text("Relink PDF")
                     }
                 }
             }
-
-            if (uiState.isLoading) {
-                CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
-            }
-
-            // Capacitive Wrist Guard Shield (docked flush against physical edge)
-            if (uiState.settings.wristGuardEnabled) {
-                WristGuardOverlay(
-                    edge = uiState.settings.wristGuardEdge,
-                    sizeDp = uiState.settings.wristGuardSizeDp,
-                    opacity = uiState.settings.wristGuardOpacity,
-                    containerWidthPx = containerWidthPx,
-                    containerHeightPx = containerHeightPx,
-                    onBoundsChanged = { rect -> liveWristGuardRect = rect },
-                    onSizeCommitted = viewModel::updateWristGuardSizeDp,
-                )
-            }
-
-            // Smooth 1:1 Draggable & Auto-Orienting Floating Pen Dock
-            if (uiState.settings.showFloatingPenDock) {
-                FloatingPenDock(
-                    presets = uiState.presets,
-                    activePresetId = uiState.toolState.activePresetId,
-                    persistedOrientation = uiState.settings.floatingDockOrientation,
-                    initialNormX = uiState.settings.floatingDockNormX,
-                    initialNormY = uiState.settings.floatingDockNormY,
-                    containerWidthPx = containerWidthPx,
-                    containerHeightPx = containerHeightPx,
-                    safeInsetTopPx = statusTopPx,
-                    safeInsetBottomPx = navBottomPx,
-                    safeInsetLeftPx = 0f,
-                    safeInsetRightPx = 0f,
-                    onSelectPreset = viewModel::selectPreset,
-                    onEditPreset = viewModel::startEditPreset,
-                    onAddPreset = viewModel::startCreatePreset,
-                    onDockStateCommitted = viewModel::commitFloatingDockState,
-                )
-            }
-
-            // Floating Lasso Selection Bar
-            val lassoBounds = uiState.lassoScreenBounds
-            if (uiState.lassoSelectedCount > 0 && lassoBounds != null) {
-                LassoSelectionBar(
-                    selectedCount = uiState.lassoSelectedCount,
-                    isGrouped = uiState.lassoIsGrouped,
-                    hasEditableText = uiState.lassoEditableText != null,
-                    screenBounds = lassoBounds,
-                    containerWidthPx = containerWidthPx,
-                    containerHeightPx = containerHeightPx,
-                    safeBottomInsetPx = navBottomPx,
-                    layers = uiState.activePageLayers,
-                    onOpenStyle = { viewModel.openPopover(ActivePopover.LASSO_STYLE) },
-                    onEditText = {
-                        uiState.lassoEditableText?.let { textEl ->
-                            editTextDraft = textEl.text
-                            showEditTextDialog = true
-                        }
-                    },
-                    onGroup = {
-                        canvasViewRef?.lassoGroup()
-                        viewModel.setStatusMessage("Grouped ${uiState.lassoSelectedCount} items")
-                    },
-                    onUngroup = {
-                        canvasViewRef?.lassoUngroup()
-                        viewModel.setStatusMessage("Ungrouped selection")
-                    },
-                    onCopy = {
-                        canvasViewRef?.lassoCopy()
-                        viewModel.setStatusMessage("Copied ${uiState.lassoSelectedCount} item(s)")
-                    },
-                    onCut = {
-                        canvasViewRef?.lassoCut()
-                        viewModel.setStatusMessage("Cut selection to clipboard")
-                    },
-                    onDuplicate = { canvasViewRef?.lassoDuplicate() },
-                    onMoveToLayer = { targetId -> canvasViewRef?.lassoMoveToLayer(targetId) },
-                    onDelete = { canvasViewRef?.lassoDelete() },
-                    onClearSelection = { canvasViewRef?.clearLassoSelection() },
-                    modifier = Modifier.zIndex(7f),
-                )
-            } else if (
-                uiState.toolState.toolType == ToolType.LASSO &&
-                (clipboardHasContent || !systemClipboardText.isNullOrBlank())
-            ) {
-                LassoPastePill(
-                    internalItemCount = if (clipboardHasContent) com.bodybth.notelab.core.engine.NoteLabClipboard.itemCount else 0,
-                    hasSystemText = !systemClipboardText.isNullOrBlank(),
-                    onPasteInternal = { canvasViewRef?.lassoPaste() },
-                    onPasteSystemText = pasteSystemTextAction,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .zIndex(7f),
-                )
-            }
-
-            // StarNote-Style Floating Layers Panel (top-right corner)
-            if (uiState.layersPanelOpen) {
-                LayersPanel(
-                    layers = uiState.activePageLayers,
-                    activeLayerId = uiState.activeLayerId,
-                    refreshTick = uiState.layersRefreshTick,
-                    renderThumbnails = {
-                        canvasViewRef?.renderCurrentPageLayerThumbnails(sizePx = 96) ?: emptyMap()
-                    },
-                    onSelectLayer = { id -> canvasViewRef?.selectActiveLayer(id) },
-                    onAddLayer = { canvasViewRef?.addLayer() },
-                    onRenameLayer = { id, name -> canvasViewRef?.renameLayer(id, name) },
-                    onToggleVisibility = { id -> canvasViewRef?.toggleLayerVisibility(id) },
-                    onToggleLock = { id -> canvasViewRef?.toggleLayerLock(id) },
-                    onSetOpacity = { id, op -> canvasViewRef?.setLayerOpacity(id, op) },
-                    onMoveLayer = { id, delta -> canvasViewRef?.moveLayer(id, delta) },
-                    onClearLayer = { id -> canvasViewRef?.clearLayer(id) },
-                    onMergeDown = { id -> canvasViewRef?.mergeLayerDown(id) },
-                    onDeleteLayer = { id -> canvasViewRef?.deleteLayer(id) },
-                    onDismiss = viewModel::closeLayersPanel,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(top = 12.dp, end = 12.dp)
-                        .zIndex(9f),
-                )
-            }
-
-            // Tool Options Popover
-            if (uiState.activePopover == ActivePopover.TOOL_OPTIONS) {
-                ToolOptionsPopover(
-                    toolState = uiState.toolState,
-                    recentColors = uiState.settings.recentColors,
-                    autoShapeSnapEnabled = uiState.settings.autoShapeSnapEnabled,
-                    clipboardHasContent = clipboardHasContent,
-                    clipboardItemCount = com.bodybth.notelab.core.engine.NoteLabClipboard.itemCount,
-                    hasSystemClipboardText = !systemClipboardText.isNullOrBlank(),
-                    onUpdateBrush = viewModel::updateActiveBrush,
-                    onSelectQuickColor = viewModel::applyColorToActiveTool,
-                    onOpenColorPalette = { viewModel.openPopover(ActivePopover.COLOR_PALETTE) },
-                    onToggleAutoShapeSnap = viewModel::setAutoShapeSnapEnabled,
-                    onUpdateEraserRadius = viewModel::updateEraserRadius,
-                    onSelectEraserMode = viewModel::setEraserMode,
-                    onToggleEraserHighlighterOnly = viewModel::setEraserHighlighterOnly,
-                    onSelectShapeType = viewModel::setShapeType,
-                    onUpdateShapeWidth = viewModel::updateShapeWidth,
-                    onUpdateShapeOpacity = viewModel::updateShapeOpacity,
-                    onToggleShapeFill = viewModel::setShapeFillEnabled,
-                    onSelectLaserMode = viewModel::setLaserMode,
-                    onSelectLaserColor = viewModel::setLaserColor,
-                    onLassoPaste = { canvasViewRef?.lassoPaste() },
-                    onPasteSystemText = pasteSystemTextAction,
-                    onClearPage = { canvasViewRef?.clearCurrentPage() },
-                    onDismiss = viewModel::dismissPopovers,
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 12.dp)
-                        .zIndex(8f),
-                )
-            }
-
-            // Lasso Style Popover (recolor / resize selection in place)
-            if (uiState.activePopover == ActivePopover.LASSO_STYLE && uiState.lassoSelectedCount > 0) {
-                LassoStylePopover(
-                    recentColors = uiState.settings.recentColors,
-                    onApplyColor = { color ->
-                        canvasViewRef?.lassoUpdateStyle(newColorArgb = color)
-                        viewModel.recordRecentColor(color)
-                    },
-                    onApplyWidthPx = { w ->
-                        canvasViewRef?.lassoUpdateStyle(newWidthWorld = w)
-                    },
-                    onDismiss = viewModel::dismissPopovers,
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 12.dp)
-                        .zIndex(9f),
-                )
-            }
-
-            // Rich Color Palette Popover
-            if (uiState.activePopover == ActivePopover.COLOR_PALETTE) {
-                ColorPalettePopover(
-                    currentColorArgb = uiState.toolState.activeBrush.colorArgb,
-                    currentOpacity = uiState.toolState.activeBrush.opacity,
-                    recentColors = uiState.settings.recentColors,
-                    favoriteColors = uiState.settings.favoriteColors,
-                    onSelectColor = viewModel::applyColorToActiveTool,
-                    onOpacityChange = viewModel::updateActiveToolOpacity,
-                    onToggleFavorite = viewModel::toggleFavoriteColor,
-                    onDismiss = viewModel::dismissPopovers,
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 12.dp)
-                        .zIndex(8f),
-                )
-            }
-
-            // Toggleable Performance Measurement HUD
-            if (uiState.settings.showPerformanceOverlay) {
-                PerformanceOverlayHud(
-                    snapshot = perfSnapshot,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(12.dp)
-                        .zIndex(6f),
-                )
-            }
-        }
-    }
-
-    Box(modifier = Modifier.fillMaxSize()) {
-        when (toolbarEdge) {
-            DockEdge.TOP -> Column(modifier = Modifier.fillMaxSize()) {
-                toolbarContent()
-                canvasArea(Modifier.weight(1f).fillMaxWidth())
-            }
-            DockEdge.BOTTOM -> Column(modifier = Modifier.fillMaxSize()) {
-                canvasArea(Modifier.weight(1f).fillMaxWidth())
-                toolbarContent()
-            }
-            DockEdge.LEFT -> Row(modifier = Modifier.fillMaxSize()) {
-                toolbarContent()
-                canvasArea(Modifier.weight(1f).fillMaxSize())
-            }
-            DockEdge.RIGHT -> Row(modifier = Modifier.fillMaxSize()) {
-                canvasArea(Modifier.weight(1f).fillMaxSize())
-                toolbarContent()
-            }
         }
 
-        // Document Overview Grid Overlay (PDF & Traditional Notebook)
-        if (uiState.activePopover == ActivePopover.DOCUMENT_OVERVIEW && isMultiPageDoc) {
-            DocumentOverviewScreen(
-                pages = uiState.pages,
-                currentPageIndex = uiState.currentPageIndex,
-                primaryPdfSource = uiState.document?.pdfSourceUri,
-                pdfController = viewModel.pdfController,
-                onJumpToPage = viewModel::jumpToPage,
-                onReorderPage = viewModel::reorderPage,
-                onRotatePage = { pid ->
-                    viewModel.rotatePage(pid) { canvasViewRef?.invalidatePdfPageTiles(it) }
+        if (uiState.isLoading) {
+            CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+        }
+
+        // Per-pane Floating Lasso Selection Bar (supports Text Edit, Image Crop, Sticky Edit, Group, Copy/Paste)
+        val lassoBounds = uiState.lassoScreenBounds
+        if (uiState.lassoSelectedCount > 0 && lassoBounds != null && cropSession == null) {
+            LassoSelectionBar(
+                selectedCount = uiState.lassoSelectedCount,
+                isGrouped = uiState.lassoIsGrouped,
+                hasEditableText = uiState.lassoEditableText != null,
+                hasEditableImage = uiState.lassoEditableImage != null,
+                hasEditableStickyNote = uiState.lassoEditableStickyNote != null,
+                screenBounds = lassoBounds,
+                containerWidthPx = paneWidthPx,
+                containerHeightPx = paneHeightPx,
+                safeBottomInsetPx = safeBottomInsetPx,
+                layers = uiState.activePageLayers,
+                onOpenStyle = {
+                    onPaneFocused()
+                    viewModel.openPopover(ActivePopover.LASSO_STYLE)
                 },
-                onDuplicatePage = viewModel::duplicatePage,
-                onDeletePage = viewModel::softDeletePage,
-                onBatchRotatePages = { ids ->
-                    viewModel.rotatePagesBatch(ids) { canvasViewRef?.invalidatePdfPageTiles(it) }
+                onEditText = {
+                    uiState.lassoEditableText?.let { textEl ->
+                        val pageId = canvasViewRef?.getCurrentPageId().orEmpty()
+                        if (pageId.isNotEmpty()) onOpenTextEditor(pageId, textEl)
+                    }
                 },
-                onBatchDuplicatePages = viewModel::duplicatePagesBatch,
-                onBatchDeletePages = viewModel::softDeletePagesBatch,
-                onBatchExportPages = viewModel::openExportWithPageRange,
-                onToggleBookmark = viewModel::toggleBookmark,
-                onAddPage = {
-                    externalAddPdfUri = null
-                    externalAddPdfName = null
-                    externalAddPdfCount = 0
-                    viewModel.openPopover(ActivePopover.ADD_PAGE)
+                onCropImage = {
+                    onStartRecropSelectedImage(lassoBounds)
                 },
-                onClose = viewModel::dismissPopovers,
+                onEditStickyNote = {
+                    uiState.lassoEditableStickyNote?.let { note ->
+                        val pageId = canvasViewRef?.getCurrentPageId().orEmpty()
+                        if (pageId.isNotEmpty()) onOpenStickyNote(pageId, note)
+                    }
+                },
+                onGroup = {
+                    canvasViewRef?.lassoGroup()
+                    viewModel.setStatusMessage("Grouped ${uiState.lassoSelectedCount} items")
+                },
+                onUngroup = {
+                    canvasViewRef?.lassoUngroup()
+                    viewModel.setStatusMessage("Ungrouped selection")
+                },
+                onCopy = {
+                    canvasViewRef?.lassoCopy()
+                    viewModel.setStatusMessage("Copied ${uiState.lassoSelectedCount} item(s)")
+                },
+                onCut = {
+                    canvasViewRef?.lassoCut()
+                    viewModel.setStatusMessage("Cut selection to clipboard")
+                },
+                onDuplicate = { canvasViewRef?.lassoDuplicate() },
+                onMoveToLayer = { targetId -> canvasViewRef?.lassoMoveToLayer(targetId) },
+                onDelete = { canvasViewRef?.lassoDelete() },
+                onClearSelection = { canvasViewRef?.clearLassoSelection() },
+                modifier = Modifier.zIndex(7f),
             )
-        }
-
-        // Deleted Pages Trash Bin Overlay
-        if (uiState.activePopover == ActivePopover.DELETED_PAGES && isMultiPageDoc) {
-            DeletedPagesScreen(
-                deletedPages = uiState.deletedPages,
-                primaryPdfSource = uiState.document?.pdfSourceUri,
-                pdfController = viewModel.pdfController,
-                onRestorePage = viewModel::restoreDeletedPage,
-                onPermanentDeletePage = viewModel::permanentlyDeleteTrashedPage,
-                onEmptyTrash = viewModel::emptyDeletedPagesTrash,
-                onClose = viewModel::dismissPopovers,
-            )
-        }
-
-        // Split-Pane Settings Overlay
-        if (uiState.activePopover == ActivePopover.SETTINGS) {
-            var memoryRefreshTick by remember { mutableIntStateOf(0) }
-            val memorySnapshot = remember(memoryRefreshTick) { viewModel.memoryGovernor.snapshot() }
-            SettingsScreen(
-                settings = uiState.settings,
-                memorySnapshot = memorySnapshot,
-                onUpdateSettings = viewModel::updateSettings,
-                onRunStressTest = {
-                    val total = canvasViewRef?.generateStressTestStrokes(5_000) ?: 0
-                    viewModel.flushAllSnapshotsNow()
-                    viewModel.dismissPopovers()
-                    viewModel.setStatusMessage("Stress test added 5,000 strokes (total: $total)")
-                },
-                onClearTileCache = {
-                    canvasViewRef?.clearTileCache()
-                    viewModel.pdfController.clearThumbnails()
-                    memoryRefreshTick++
-                    viewModel.setStatusMessage("Ink & PDF tile caches cleared")
-                },
-                onClose = viewModel::dismissPopovers,
-            )
-        }
-
-        // Status snackbar (with safe bottom clearance above system nav buttons)
-        uiState.statusMessage?.let { msg ->
-            Snackbar(
+        } else if (
+            cropSession == null &&
+            isFocused &&
+            uiState.toolState.toolType == ToolType.LASSO &&
+            (clipboardHasContent || hasSystemClipboardText)
+        ) {
+            LassoPastePill(
+                internalItemCount = if (clipboardHasContent) NoteLabClipboard.itemCount else 0,
+                hasSystemText = hasSystemClipboardText,
+                onPasteInternal = { canvasViewRef?.lassoPaste() },
+                onPasteSystemText = onPasteSystemText,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 24.dp)
-                    .zIndex(25f),
-                action = if (uiState.hasUndoableDeletedPages) {
-                    {
-                        TextButton(onClick = viewModel::undoSoftDeletePage) {
-                            Text("UNDO")
+                    .zIndex(7f),
+            )
+        }
+
+        // Slide Crop & Paste ("Slide Snip") OR Non-Destructive Image Re-Crop Overlay
+        if (cropSession != null) {
+            SlideCropOverlay(
+                containerWidthPx = paneWidthPx,
+                containerHeightPx = paneHeightPx,
+                isRecroppingExistingImage = cropSession.isRecroppingExistingImage,
+                initialRect = cropSession.initialRect,
+                onCopySnip = { rect ->
+                    val bmp = canvasViewRef?.captureScreenCropBitmap(rect)
+                    onCancelCrop()
+                    if (bmp != null) {
+                        viewModel.saveCroppedBitmapAsset(bmp) { asset ->
+                            val aspect = (asset.heightPx.coerceAtLeast(1).toFloat() / asset.widthPx.coerceAtLeast(1).toFloat())
+                                .coerceIn(0.15f, 6f)
+                            val worldW = 280f
+                            val worldH = (worldW * aspect).coerceIn(60f, 520f)
+                            val clipImage = ImageElement(
+                                id = UUID.randomUUID().toString(),
+                                layerId = "",
+                                assetId = asset.assetId,
+                                x = 0f,
+                                y = 0f,
+                                widthWorld = worldW,
+                                heightWorld = worldH,
+                                opacity = 1f,
+                            )
+                            NoteLabClipboard.copy(listOf(clipImage))
+                            viewModel.selectTool(ToolType.LASSO)
+                            viewModel.setStatusMessage("Snip copied — tap Paste in any note or split pane")
                         }
                     }
-                } else {
-                    null
                 },
-            ) {
-                Text(msg)
+                onInsertHere = { rect ->
+                    val bmp = canvasViewRef?.captureScreenCropBitmap(rect)
+                    onCancelCrop()
+                    if (bmp != null) {
+                        viewModel.saveCroppedBitmapAsset(bmp) { asset ->
+                            viewModel.selectTool(ToolType.LASSO)
+                            val inserted = canvasViewRef?.insertImageAsset(asset.assetId, asset.widthPx, asset.heightPx) == true
+                            if (inserted) {
+                                viewModel.setStatusMessage("Slide snip inserted")
+                            }
+                        }
+                    }
+                },
+                onApplyImageCrop = { rect ->
+                    val ok = canvasViewRef?.cropSelectedImageElement(rect) == true
+                    onCancelCrop()
+                    if (ok) {
+                        viewModel.setStatusMessage("Image cropped")
+                    }
+                },
+                onCancel = onCancelCrop,
+            )
+        }
+    }
+}
+
+/**
+ * Draggable Split Screen center divider with double-tap 50/50 reset and compact Swap / Pick / Close controls.
+ */
+@Composable
+private fun SplitScreenDivider(
+    onDragDeltaPx: (Float) -> Unit,
+    onResetRatio: () -> Unit,
+    onSwapPanes: () -> Unit,
+    onPickSecondaryDoc: () -> Unit,
+    onCloseSplit: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val latestOnDrag by rememberUpdatedState(onDragDeltaPx)
+    val latestOnReset by rememberUpdatedState(onResetRatio)
+
+    Box(
+        modifier = modifier
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .pointerInput(Unit) {
+                detectTapGestures(onDoubleTap = { latestOnReset() })
             }
-        }
-    }
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures { change, dragAmount ->
+                    change.consume()
+                    latestOnDrag(dragAmount)
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        // Slim vertical grab handle pill in the center
+        Box(
+            modifier = Modifier
+                .width(4.dp)
+                .height(44.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)),
+        )
 
-    // Page Margins Dialog
-    if (uiState.activePopover == ActivePopover.PAGE_MARGINS) {
-        uiState.currentPage?.let { activePage ->
-            PageMarginsDialog(
-                page = activePage,
-                onApply = viewModel::updatePageMargins,
-                onDismiss = viewModel::dismissPopovers,
+        // Compact Swap / Pick / Close buttons neatly stacked near the top of the divider
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            DividerMiniButton(
+                icon = Icons.Filled.SwapHoriz,
+                contentDescription = "Swap Left/Right",
+                onClick = onSwapPanes,
+            )
+            DividerMiniButton(
+                icon = Icons.Filled.FolderOpen,
+                contentDescription = "Pick Note for Right Pane",
+                onClick = onPickSecondaryDoc,
+            )
+            DividerMiniButton(
+                icon = Icons.Filled.Close,
+                contentDescription = "Close Split Screen",
+                onClick = onCloseSplit,
             )
         }
     }
+}
 
-    // Add Page Dialog (5 Vector Templates + Recently Used + Import External PDF)
-    if (uiState.activePopover == ActivePopover.ADD_PAGE) {
-        val doc = uiState.document
-        AddPageDialog(
-            defaultTemplate = doc?.defaultTemplateType ?: uiState.settings.quickNoteTemplate,
-            defaultPaperTint = doc?.defaultPaperTint ?: uiState.settings.quickNotePaperTint,
-            defaultSpacing = doc?.defaultTemplateSpacing ?: uiState.settings.quickNoteSpacing,
-            recentTemplates = uiState.settings.recentTemplates,
-            selectedExternalPdfUri = externalAddPdfUri,
-            selectedExternalPdfName = externalAddPdfName,
-            selectedExternalPdfPageCount = externalAddPdfCount,
-            onPickExternalPdf = { pickExternalPdfForInsertLauncher.launch(arrayOf("application/pdf")) },
-            onAddTemplatePage = viewModel::addTemplatePage,
-            onImportExternalPdfPages = viewModel::importPagesFromAnotherPdf,
-            onDismiss = viewModel::dismissPopovers,
-        )
-    }
-
-    // Change Template (Current Page Only)
-    if (uiState.activePopover == ActivePopover.CHANGE_TEMPLATE) {
-        uiState.currentPage?.let { activePage ->
-            ChangeTemplateDialog(
-                title = "Change Template (This Page)",
-                subtitle = "Updates only page ${uiState.currentPageIndex + 1}. Your strokes remain untouched.",
-                initialTemplate = activePage.templateType,
-                initialTint = activePage.paperTint,
-                initialSpacing = activePage.templateSpacing,
-                onApply = viewModel::changeCurrentPageTemplate,
-                onDismiss = viewModel::dismissPopovers,
+@Composable
+private fun DividerMiniButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier
+            .size(22.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick),
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 2.dp,
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(14.dp),
             )
         }
     }
+}
 
-    // Change New Page Template (Document Default)
-    if (uiState.activePopover == ActivePopover.CHANGE_DEFAULT_TEMPLATE) {
-        uiState.document?.let { doc ->
-            ChangeTemplateDialog(
-                title = "Change New Page Template",
-                subtitle = "Sets the default vector template and paper tint for newly appended pages in this document.",
-                initialTemplate = doc.defaultTemplateType,
-                initialTint = doc.defaultPaperTint,
-                initialSpacing = doc.defaultTemplateSpacing,
-                onApply = viewModel::changeDefaultNewPageTemplate,
-                onDismiss = viewModel::dismissPopovers,
-            )
-        }
-    }
-
-    // Jump to Page Dialog
-    if (uiState.activePopover == ActivePopover.JUMP_TO_PAGE && isMultiPageDoc) {
-        JumpToPageDialog(
-            currentPageNumber = (uiState.currentPageIndex + 1).coerceIn(1, uiState.pages.size.coerceAtLeast(1)),
-            totalPages = uiState.pages.size.coerceAtLeast(1),
-            onJump = viewModel::jumpToPage,
-            onOpenOverview = { viewModel.openPopover(ActivePopover.DOCUMENT_OVERVIEW) },
-            onDismiss = viewModel::dismissPopovers,
-        )
-    }
-
-    // Export Dialog (Vector PDF + Page Image + Save to Storage + Share to PdfLab)
-    if (uiState.activePopover == ActivePopover.EXPORT) {
-        ExportDialog(
-            isPdfDocument = isMultiPageDoc,
-            currentPageNumber = (uiState.currentPageIndex + 1).coerceIn(1, uiState.pages.size.coerceAtLeast(1)),
-            totalPages = uiState.pages.size.coerceAtLeast(1),
-            isExporting = uiState.isExporting,
-            progressText = uiState.exportProgressText,
-            exportResult = uiState.lastExportResult,
-            onExportFullPdf = viewModel::exportFullPdf,
-            onExportRangePdf = viewModel::exportRangePdf,
-            onExportCurrentImage = viewModel::exportCurrentPageImage,
-            onSaveToStorage = { exported ->
-                pendingSaveExport = exported
-                when (exported.mimeType) {
-                    "application/pdf" -> savePdfExportLauncher.launch(exported.suggestedFileName)
-                    "image/png" -> savePngExportLauncher.launch(exported.suggestedFileName)
-                    else -> saveJpgExportLauncher.launch(exported.suggestedFileName)
-                }
-            },
-            onShareToPdfLab = { exported ->
-                val contentUri = FileProvider.getUriForFile(
-                    context,
-                    "${context.packageName}.fileprovider",
-                    exported.file,
-                )
-                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = exported.mimeType
-                    putExtra(Intent.EXTRA_STREAM, contentUri)
-                    putExtra(Intent.EXTRA_SUBJECT, exported.suggestedFileName)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                context.startActivity(Intent.createChooser(shareIntent, "Share / Open in PdfLab"))
-            },
-            onDismiss = viewModel::dismissPopovers,
-            initialPageRange = uiState.exportInitialPageRange,
-        )
-    }
-
-    // Preset Editor Dialog
-    uiState.editingPreset?.let { preset ->
-        val idx = uiState.presets.indexOfFirst { it.id == preset.id }
-        PresetEditorDialog(
-            preset = preset,
-            isCreating = uiState.isCreatingPreset,
-            canDelete = uiState.presets.size > 1,
-            canMoveBackward = idx > 0,
-            canMoveForward = idx >= 0 && idx < uiState.presets.lastIndex,
-            recentColors = uiState.settings.recentColors,
-            favoriteColors = uiState.settings.favoriteColors,
-            onToggleFavoriteColor = viewModel::toggleFavoriteColor,
-            onRecordRecentColor = viewModel::recordRecentColor,
-            onSave = viewModel::savePreset,
-            onDelete = viewModel::deletePreset,
-            onMove = viewModel::movePreset,
-            onDismiss = viewModel::cancelPresetEditor,
-        )
-    }
-
-    // Document Rename Dialog
-    if (showRenameDialog) {
-        AlertDialog(
-            onDismissRequest = { showRenameDialog = false },
-            title = { Text("Rename Document") },
-            text = {
-                OutlinedTextField(
-                    value = renameDraft,
-                    onValueChange = { renameDraft = it },
-                    label = { Text("Title") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        viewModel.renameCurrentDocument(renameDraft)
-                        showRenameDialog = false
-                    },
-                ) {
-                    Text("Save")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showRenameDialog = false }) {
-                    Text("Cancel")
-                }
-            },
-        )
-    }
-
-    // Selected TextElement Edit Dialog
-    if (showEditTextDialog) {
-        AlertDialog(
-            onDismissRequest = { showEditTextDialog = false },
-            title = { Text("Edit Text") },
-            text = {
-                OutlinedTextField(
-                    value = editTextDraft,
-                    onValueChange = { editTextDraft = it },
-                    label = { Text("Text") },
-                    minLines = 2,
-                    maxLines = 8,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        canvasViewRef?.updateSelectedTextElement(editTextDraft)
-                        showEditTextDialog = false
-                    },
-                ) {
-                    Text("Apply")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showEditTextDialog = false }) {
-                    Text("Cancel")
-                }
-            },
-        )
-    }
+private fun intersectAndTranslateRect(
+    rect: ScreenRect?,
+    paneLeftPx: Float,
+    paneRightPx: Float,
+): ScreenRect? {
+    if (rect == null) return null
+    val l = maxOf(rect.left, paneLeftPx)
+    val r = minOf(rect.right, paneRightPx)
+    if (r <= l) return null
+    return ScreenRect(
+        left = l - paneLeftPx,
+        top = rect.top,
+        right = r - paneLeftPx,
+        bottom = rect.bottom,
+    )
 }
 
 private fun readSystemClipboardText(context: Context): String? {

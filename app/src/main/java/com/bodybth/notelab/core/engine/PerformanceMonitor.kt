@@ -26,6 +26,9 @@ data class PerformanceSnapshot(
     val pdfTileUsedMb: Float = 0f,
     val pdfTileBudgetMb: Float = 0f,
     val pdfBitmapConfig: String = "ARGB_8888",
+    val activePaneCount: Int = 1,
+    val imageCacheUsedMb: Float = 0f,
+    val imageCacheBudgetMb: Float = 0f,
 )
 
 /**
@@ -136,6 +139,9 @@ class PerformanceMonitor(
             pdfTileUsedMb = mem.pdfTileUsedMb,
             pdfTileBudgetMb = mem.pdfTileBudgetMb,
             pdfBitmapConfig = mem.pdfBitmapConfig,
+            activePaneCount = mem.activePaneCount,
+            imageCacheUsedMb = mem.imageCacheUsedMb,
+            imageCacheBudgetMb = mem.imageCacheBudgetMb,
         )
     }
 

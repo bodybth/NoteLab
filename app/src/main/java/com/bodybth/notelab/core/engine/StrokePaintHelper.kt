@@ -8,13 +8,20 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.Build
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import com.bodybth.notelab.core.model.Element
+import com.bodybth.notelab.core.model.ImageElement
 import com.bodybth.notelab.core.model.ShapeElement
 import com.bodybth.notelab.core.model.ShapeType
+import com.bodybth.notelab.core.model.StickyNoteElement
 import com.bodybth.notelab.core.model.StrokeElement
+import com.bodybth.notelab.core.model.TextAlignment
 import com.bodybth.notelab.core.model.TextElement
 import com.bodybth.notelab.core.model.ToolType
 import kotlin.math.abs
@@ -24,10 +31,13 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
- * Reusable [Paint] registry for zero-allocation stroke, vector shape, and vector text drawing
- * across the static TileCache, multi-page PDF/Notebook overlay, and HW active layer.
+ * Reusable [Paint] registry for zero-allocation stroke, vector shape, rich text (Arabic/English),
+ * image asset, and collapsible sticky-note drawing across static TileCache, multi-page overlays,
+ * and HW active layer.
  */
-class StrokePaintHelper {
+class StrokePaintHelper(
+    var imageBitmapCache: ImageBitmapCache? = null,
+) {
     private val penPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
@@ -40,10 +50,19 @@ class StrokePaintHelper {
         isDither = true
     }
 
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val richTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         typeface = Typeface.SANS_SERIF
         isSubpixelText = true
+    }
+
+    private val imagePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val imageSrcRect = Rect()
+    private val imageDstRectF = RectF()
+    private val stickyFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val stickyStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.2f
     }
 
     private val shapePath = Path()
@@ -114,6 +133,12 @@ class StrokePaintHelper {
             }
             is TextElement -> {
                 drawText(canvas, element, layerOpacity)
+            }
+            is ImageElement -> {
+                drawImage(canvas, element, layerOpacity)
+            }
+            is StickyNoteElement -> {
+                drawStickyNote(canvas, element, layerOpacity)
             }
         }
     }
@@ -256,30 +281,193 @@ class StrokePaintHelper {
     ) {
         val effOpacity = (textEl.opacity * layerOpacity).coerceIn(0.01f, 1f)
         val baseRgb = textEl.colorArgb and 0x00FFFFFF
-        textPaint.color = baseRgb or (toAlphaInt(effOpacity) shl 24)
-        textPaint.textSize = textEl.fontSizeWorld.coerceAtLeast(6f)
+        richTextPaint.color = baseRgb or (toAlphaInt(effOpacity) shl 24)
+        richTextPaint.textSize = textEl.fontSizeWorld.coerceAtLeast(6f)
+        val styleBits = (if (textEl.isBold) Typeface.BOLD else 0) or (if (textEl.isItalic) Typeface.ITALIC else 0)
+        richTextPaint.typeface = Typeface.create(Typeface.SANS_SERIF, styleBits)
 
-        val lines = TextElement.wrapLines(textEl.text, textEl.widthWorld, textEl.fontSizeWorld)
-        val lineHeight = textEl.fontSizeWorld.coerceAtLeast(6f) * TextElement.LINE_HEIGHT_MULTIPLIER
-        val unrotH = TextElement.computeUnrotatedHeight(textEl.text, textEl.widthWorld, textEl.fontSizeWorld)
+        val boxW = textEl.widthWorld.coerceAtLeast(40f)
+        val widthInt = boxW.roundToInt().coerceAtLeast(40)
+        val layoutAlign = when (textEl.alignment) {
+            TextAlignment.LEFT -> Layout.Alignment.ALIGN_NORMAL
+            TextAlignment.CENTER -> Layout.Alignment.ALIGN_CENTER
+            TextAlignment.RIGHT -> Layout.Alignment.ALIGN_OPPOSITE
+        }
+        val staticLayout = StaticLayout.Builder
+            .obtain(textEl.text, 0, textEl.text.length, richTextPaint, widthInt)
+            .setAlignment(layoutAlign)
+            .setLineSpacing(0f, 1.15f)
+            .setIncludePad(false)
+            .build()
+
+        val unrotH = max(
+            staticLayout.height.toFloat(),
+            TextElement.computeUnrotatedHeight(textEl.text, boxW, textEl.fontSizeWorld),
+        )
         val hasRot = abs(textEl.rotationDeg) >= 0.01f
 
+        canvas.save()
         if (hasRot) {
-            canvas.save()
-            canvas.rotate(textEl.rotationDeg, textEl.x + textEl.widthWorld * 0.5f, textEl.y + unrotH * 0.5f)
+            canvas.rotate(textEl.rotationDeg, textEl.x + boxW * 0.5f, textEl.y + unrotH * 0.5f)
         }
 
-        var baselineY = textEl.y + textEl.fontSizeWorld
-        for (line in lines) {
-            if (line.isNotEmpty()) {
-                canvas.drawText(line, textEl.x, baselineY, textPaint)
+        if (textEl.backgroundColorArgb != 0) {
+            val bgAlpha = (((textEl.backgroundColorArgb ushr 24) and 0xFF) / 255f) * effOpacity
+            val bgRgb = textEl.backgroundColorArgb and 0x00FFFFFF
+            shapeFillPaint.color = bgRgb or (toAlphaInt(bgAlpha) shl 24)
+            shapeRectF.set(textEl.x - 6f, textEl.y - 4f, textEl.x + boxW + 6f, textEl.y + unrotH + 4f)
+            canvas.drawRoundRect(shapeRectF, 6f, 6f, shapeFillPaint)
+        }
+
+        canvas.translate(textEl.x, textEl.y)
+        staticLayout.draw(canvas)
+        canvas.restore()
+    }
+
+    fun drawImage(
+        canvas: Canvas,
+        image: ImageElement,
+        layerOpacity: Float = 1f,
+    ) {
+        val effOpacity = (image.opacity * layerOpacity).coerceIn(0.01f, 1f)
+        val w = image.widthWorld.coerceAtLeast(8f)
+        val h = image.heightWorld.coerceAtLeast(8f)
+        val hasRot = abs(image.rotationDeg) >= 0.01f
+
+        canvas.save()
+        if (hasRot) {
+            canvas.rotate(image.rotationDeg, image.x + w * 0.5f, image.y + h * 0.5f)
+        }
+
+        val bitmap = imageBitmapCache?.getOrLoad(image.assetId)
+        imageDstRectF.set(image.x, image.y, image.x + w, image.y + h)
+        if (bitmap != null && !bitmap.isRecycled) {
+            val crop = image.cropRect?.clamped()
+            if (crop != null && !crop.isFullImage) {
+                val sl = (crop.left * bitmap.width).roundToInt().coerceIn(0, bitmap.width - 1)
+                val st = (crop.top * bitmap.height).roundToInt().coerceIn(0, bitmap.height - 1)
+                val sr = (crop.right * bitmap.width).roundToInt().coerceIn(sl + 1, bitmap.width)
+                val sb = (crop.bottom * bitmap.height).roundToInt().coerceIn(st + 1, bitmap.height)
+                imageSrcRect.set(sl, st, sr, sb)
+            } else {
+                imageSrcRect.set(0, 0, bitmap.width, bitmap.height)
             }
-            baselineY += lineHeight
+            imagePaint.alpha = toAlphaInt(effOpacity)
+            canvas.drawBitmap(bitmap, imageSrcRect, imageDstRectF, imagePaint)
+        } else {
+            // Subtle placeholder frame if asset file is missing or still unavailable
+            stickyFillPaint.color = (0xFFE2E8F0.toInt() and 0x00FFFFFF) or (toAlphaInt(effOpacity * 0.65f) shl 24)
+            canvas.drawRoundRect(imageDstRectF, 6f, 6f, stickyFillPaint)
+            stickyStrokePaint.color = (0xFF94A3B8.toInt() and 0x00FFFFFF) or (toAlphaInt(effOpacity) shl 24)
+            canvas.drawRoundRect(imageDstRectF, 6f, 6f, stickyStrokePaint)
+        }
+        canvas.restore()
+    }
+
+    fun drawStickyNote(
+        canvas: Canvas,
+        note: StickyNoteElement,
+        layerOpacity: Float = 1f,
+    ) {
+        val effOpacity = (note.opacity * layerOpacity).coerceIn(0.01f, 1f)
+        val alphaInt = toAlphaInt(effOpacity)
+        val baseRgb = note.noteColorArgb and 0x00FFFFFF
+        val borderRgb = darkenRgb(baseRgb, 0.25f)
+        val headerRgb = darkenRgb(baseRgb, 0.12f)
+
+        if (note.isCollapsed) {
+            val s = StickyNoteElement.COLLAPSED_BADGE_SIZE
+            shapeRectF.set(note.x, note.y, note.x + s, note.y + s)
+            stickyFillPaint.color = baseRgb or (alphaInt shl 24)
+            canvas.drawRoundRect(shapeRectF, 7f, 7f, stickyFillPaint)
+
+            // Folded dog-ear triangle in bottom-right corner
+            val fold = s * 0.28f
+            shapePath.reset()
+            shapePath.moveTo(note.x + s - fold, note.y + s)
+            shapePath.lineTo(note.x + s, note.y + s - fold)
+            shapePath.lineTo(note.x + s - fold, note.y + s - fold)
+            shapePath.close()
+            stickyFillPaint.color = borderRgb or (alphaInt shl 24)
+            canvas.drawPath(shapePath, stickyFillPaint)
+
+            stickyStrokePaint.color = borderRgb or (alphaInt shl 24)
+            stickyStrokePaint.strokeWidth = 1.4f
+            canvas.drawRoundRect(shapeRectF, 7f, 7f, stickyStrokePaint)
+
+            // Three miniature note lines inside the badge
+            val lineX0 = note.x + 8f
+            val lineX1 = note.x + s - 8f
+            val lineXShort = note.x + s - 14f
+            stickyStrokePaint.color = 0xFF334155.toInt() and 0x00FFFFFF or (toAlphaInt(effOpacity * 0.72f) shl 24)
+            stickyStrokePaint.strokeWidth = 1.8f
+            canvas.drawLine(lineX0, note.y + 12f, lineX1, note.y + 12f, stickyStrokePaint)
+            canvas.drawLine(lineX0, note.y + 19f, lineX1, note.y + 19f, stickyStrokePaint)
+            canvas.drawLine(lineX0, note.y + 26f, lineXShort, note.y + 26f, stickyStrokePaint)
+            return
         }
 
-        if (hasRot) {
+        // Expanded sticky note card
+        val w = note.widthWorld.coerceAtLeast(120f)
+        val h = note.heightWorld.coerceAtLeast(90f)
+        val headerH = 26f
+
+        shapeRectF.set(note.x, note.y, note.x + w, note.y + h)
+        stickyFillPaint.color = baseRgb or (alphaInt shl 24)
+        canvas.drawRoundRect(shapeRectF, 8f, 8f, stickyFillPaint)
+
+        // Header bar
+        shapeRectF.set(note.x, note.y, note.x + w, note.y + headerH)
+        stickyFillPaint.color = headerRgb or (alphaInt shl 24)
+        canvas.drawRoundRect(shapeRectF, 8f, 8f, stickyFillPaint)
+
+        // Border
+        shapeRectF.set(note.x, note.y, note.x + w, note.y + h)
+        stickyStrokePaint.color = borderRgb or (alphaInt shl 24)
+        stickyStrokePaint.strokeWidth = 1.3f
+        canvas.drawRoundRect(shapeRectF, 8f, 8f, stickyStrokePaint)
+
+        val textPad = 8f
+        val innerW = (w - textPad * 2f).roundToInt().coerceAtLeast(32)
+
+        // Title in header
+        richTextPaint.color = (0xFF1E293B.toInt() and 0x00FFFFFF) or (alphaInt shl 24)
+        richTextPaint.textSize = 12.5f
+        richTextPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        val titleText = note.title.ifBlank { "Note" }
+        val titleLayout = StaticLayout.Builder
+            .obtain(titleText, 0, titleText.length, richTextPaint, innerW)
+            .setMaxLines(1)
+            .setIncludePad(false)
+            .build()
+        canvas.save()
+        canvas.translate(note.x + textPad, note.y + 5f)
+        titleLayout.draw(canvas)
+        canvas.restore()
+
+        // Body wrapped cleanly inside card clip
+        if (note.body.isNotBlank()) {
+            richTextPaint.textSize = 12f
+            richTextPaint.typeface = Typeface.SANS_SERIF
+            val bodyLayout = StaticLayout.Builder
+                .obtain(note.body, 0, note.body.length, richTextPaint, innerW)
+                .setLineSpacing(0f, 1.15f)
+                .setIncludePad(false)
+                .build()
+            canvas.save()
+            canvas.clipRect(note.x + textPad, note.y + headerH + 4f, note.x + w - textPad, note.y + h - 6f)
+            canvas.translate(note.x + textPad, note.y + headerH + 5f)
+            bodyLayout.draw(canvas)
             canvas.restore()
         }
+    }
+
+    private fun darkenRgb(rgb: Int, factor: Float): Int {
+        val scale = (1f - factor).coerceIn(0f, 1f)
+        val r = (((rgb shr 16) and 0xFF) * scale).roundToInt().coerceIn(0, 255)
+        val g = (((rgb shr 8) and 0xFF) * scale).roundToInt().coerceIn(0, 255)
+        val b = ((rgb and 0xFF) * scale).roundToInt().coerceIn(0, 255)
+        return (r shl 16) or (g shl 8) or b
     }
 
     private fun buildTrianglePath(minX: Float, minY: Float, maxX: Float, maxY: Float) {
@@ -380,7 +568,7 @@ class StrokePaintHelper {
                 canvas.drawPath(path, hlPaint)
             }
 
-            ToolType.ERASER, ToolType.HAND, ToolType.SHAPES, ToolType.LASSO, ToolType.LASER -> Unit
+            ToolType.ERASER, ToolType.HAND, ToolType.SHAPES, ToolType.LASSO, ToolType.LASER, ToolType.TEXT -> Unit
         }
     }
 

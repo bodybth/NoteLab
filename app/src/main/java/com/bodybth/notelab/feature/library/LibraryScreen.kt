@@ -49,6 +49,8 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.LocalOffer
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PictureAsPdf
@@ -95,11 +97,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.bodybth.notelab.R
 import com.bodybth.notelab.core.model.Document
 import com.bodybth.notelab.core.model.DocumentMode
 import com.bodybth.notelab.core.model.Folder
@@ -109,12 +113,27 @@ import com.bodybth.notelab.core.model.LibrarySortOrder
 import com.bodybth.notelab.core.model.LibraryViewMode
 import com.bodybth.notelab.core.model.Tag
 import com.bodybth.notelab.core.pdf.ExportResult
+import com.bodybth.notelab.core.security.BiometricUnlockHelper
 import com.bodybth.notelab.feature.editor.ExportDialog
+import com.bodybth.notelab.feature.security.PinDialogMode
+import com.bodybth.notelab.feature.security.PinLockDialog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+private enum class LockedDocAction {
+    OPEN,
+    EXPORT,
+    SHARE,
+    UNLOCK_DOC,
+}
+
+private data class PendingLockedAction(
+    val doc: Document,
+    val action: LockedDocAction,
+)
 
 @Composable
 fun LibraryScreen(
@@ -122,6 +141,8 @@ fun LibraryScreen(
     onOpenDocument: (String) -> Unit,
     onRequestImportPdf: (targetFolderId: String?) -> Unit,
     onOpenSettings: () -> Unit,
+    unlockedDocIds: Set<String> = emptySet(),
+    onDocumentUnlocked: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -148,6 +169,61 @@ fun LibraryScreen(
 
     var showCreateMenu by remember { mutableStateOf(false) }
     var showSortMenu by remember { mutableStateOf(false) }
+
+    // Phase 6: Document Lock states
+    var pendingLockedAction by remember { mutableStateOf<PendingLockedAction?>(null) }
+    var pendingSetupPinForDoc by remember { mutableStateOf<Document?>(null) }
+    val fragmentActivity = remember(context) { BiometricUnlockHelper.findFragmentActivity(context) }
+    val biometricReady = remember(fragmentActivity, uiState.settings.biometricUnlockEnabled) {
+        uiState.settings.biometricUnlockEnabled &&
+            fragmentActivity != null &&
+            BiometricUnlockHelper.canUseBiometrics(fragmentActivity)
+    }
+
+    fun executeAction(doc: Document, action: LockedDocAction) {
+        when (action) {
+            LockedDocAction.OPEN -> onOpenDocument(doc.id)
+            LockedDocAction.EXPORT -> viewModel.openExportForDocument(doc)
+            LockedDocAction.SHARE -> viewModel.quickShareDocument(doc)
+            LockedDocAction.UNLOCK_DOC -> viewModel.setDocumentLocked(doc.id, false)
+        }
+    }
+
+    fun requestProtectedAction(doc: Document, action: LockedDocAction) {
+        val hasPin = !uiState.settings.pinHash.isNullOrBlank()
+        val alreadyUnlocked = action != LockedDocAction.UNLOCK_DOC && doc.id in unlockedDocIds
+        if (!doc.isLocked || !hasPin || alreadyUnlocked) {
+            executeAction(doc, action)
+            return
+        }
+        if (biometricReady && fragmentActivity != null) {
+            BiometricUnlockHelper.authenticate(
+                activity = fragmentActivity,
+                title = context.getString(R.string.lock_title_unlock),
+                subtitle = context.getString(R.string.lock_subtitle_unlock, doc.title),
+                negativeButtonText = context.getString(R.string.action_cancel),
+                onSuccess = {
+                    onDocumentUnlocked(doc.id)
+                    executeAction(doc, action)
+                },
+                onFallbackToPin = {
+                    pendingLockedAction = PendingLockedAction(doc, action)
+                },
+            )
+        } else {
+            pendingLockedAction = PendingLockedAction(doc, action)
+        }
+    }
+
+    fun requestToggleLock(doc: Document) {
+        if (doc.isLocked) {
+            requestProtectedAction(doc, LockedDocAction.UNLOCK_DOC)
+        } else if (uiState.settings.pinHash.isNullOrBlank()) {
+            pendingSetupPinForDoc = doc
+        } else {
+            viewModel.setDocumentLocked(doc.id, true)
+        }
+    }
 
     // SAF Save launchers for direct Library Export
     var pendingSaveExport by remember { mutableStateOf<ExportResult?>(null) }
@@ -254,7 +330,7 @@ fun LibraryScreen(
                             onDismissRequest = { showCreateMenu = false },
                         ) {
                             DropdownMenuItem(
-                                text = { Text("New Notebook") },
+                                text = { Text(stringResource(R.string.library_new_notebook)) },
                                 leadingIcon = { Icon(Icons.AutoMirrored.Filled.LibraryBooks, contentDescription = null) },
                                 onClick = {
                                     showCreateMenu = false
@@ -262,7 +338,7 @@ fun LibraryScreen(
                                 },
                             )
                             DropdownMenuItem(
-                                text = { Text("New Infinite Canvas") },
+                                text = { Text(stringResource(R.string.library_new_canvas)) },
                                 leadingIcon = { Icon(Icons.Filled.AllInclusive, contentDescription = null) },
                                 onClick = {
                                     showCreateMenu = false
@@ -271,7 +347,7 @@ fun LibraryScreen(
                                 },
                             )
                             DropdownMenuItem(
-                                text = { Text("Import PDF") },
+                                text = { Text(stringResource(R.string.library_import_pdf)) },
                                 leadingIcon = { Icon(Icons.Filled.PictureAsPdf, contentDescription = null) },
                                 onClick = {
                                     showCreateMenu = false
@@ -324,10 +400,10 @@ fun LibraryScreen(
                                     onDismissRequest = { showSortMenu = false },
                                 ) {
                                     listOf(
-                                        LibrarySortOrder.LAST_MODIFIED to "Last Modified",
-                                        LibrarySortOrder.NAME_ASC to "Name (A–Z)",
-                                        LibrarySortOrder.DATE_CREATED to "Date Created",
-                                        LibrarySortOrder.TYPE to "Type (Infinite / Notebook / PDF)",
+                                        LibrarySortOrder.LAST_MODIFIED to stringResource(R.string.library_sort_last_modified),
+                                        LibrarySortOrder.NAME_ASC to stringResource(R.string.library_sort_name),
+                                        LibrarySortOrder.DATE_CREATED to stringResource(R.string.library_sort_created),
+                                        LibrarySortOrder.TYPE to stringResource(R.string.library_sort_type),
                                     ).forEach { (order, label) ->
                                         DropdownMenuItem(
                                             text = {
@@ -353,7 +429,7 @@ fun LibraryScreen(
                             }
                             if (showMenuButton) {
                                 IconButton(onClick = onOpenSettings) {
-                                    Icon(Icons.Filled.Settings, contentDescription = "Settings")
+                                    Icon(Icons.Filled.Settings, contentDescription = stringResource(R.string.settings_title))
                                 }
                             }
                         }
@@ -362,12 +438,12 @@ fun LibraryScreen(
                         OutlinedTextField(
                             value = uiState.searchQuery,
                             onValueChange = viewModel::updateSearchQuery,
-                            placeholder = { Text("Search notes, folders, or tags…") },
+                            placeholder = { Text(stringResource(R.string.library_search_hint)) },
                             leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                             trailingIcon = if (uiState.searchQuery.isNotEmpty()) {
                                 {
                                     IconButton(onClick = { viewModel.updateSearchQuery("") }) {
-                                        Icon(Icons.Filled.Close, contentDescription = "Clear Search")
+                                        Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.action_close))
                                     }
                                 }
                             } else {
@@ -396,7 +472,7 @@ fun LibraryScreen(
                                             onClick = { viewModel.selectFilter(LibraryFilter.AllNotes) },
                                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                                         ) {
-                                            Text("All Notes")
+                                            Text(stringResource(R.string.library_all_notes))
                                         }
                                         uiState.breadcrumbs.forEach { crumb ->
                                             Icon(
@@ -430,7 +506,7 @@ fun LibraryScreen(
                                     Icon(Icons.Filled.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(6.dp))
                                     Text(
-                                        if (uiState.currentFolderId != null) "New Subfolder" else "New Folder",
+                                        if (uiState.currentFolderId != null) "New Subfolder" else stringResource(R.string.library_new_folder),
                                         style = MaterialTheme.typography.labelMedium,
                                     )
                                 }
@@ -482,13 +558,13 @@ fun LibraryScreen(
                                         text = if (uiState.searchQuery.isNotBlank()) {
                                             "No notes match \"${uiState.searchQuery}\""
                                         } else {
-                                            "No notes here yet"
+                                            stringResource(R.string.library_empty_title)
                                         },
                                         style = MaterialTheme.typography.titleMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                     Text(
-                                        text = "Tap + to create a Notebook, Infinite Canvas, or import a PDF.",
+                                        text = stringResource(R.string.library_empty_subtitle),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -508,8 +584,9 @@ fun LibraryScreen(
                                         tags = tagsByDocId[doc.id].orEmpty(),
                                         formattedDate = dateFormat.format(Date(doc.updatedAt)),
                                         isListStyle = false,
-                                        onOpen = { onOpenDocument(doc.id) },
+                                        onOpen = { requestProtectedAction(doc, LockedDocAction.OPEN) },
                                         onToggleFavorite = { viewModel.toggleFavorite(doc) },
+                                        onToggleLock = { requestToggleLock(doc) },
                                         onManageTags = { manageTagsDocTarget = doc },
                                         onMoveToFolder = { moveFolderDocTarget = doc },
                                         onRename = {
@@ -517,8 +594,8 @@ fun LibraryScreen(
                                             renameDocDraft = doc.title
                                         },
                                         onDuplicate = { viewModel.duplicateDocument(doc.id) },
-                                        onExport = { viewModel.openExportForDocument(doc) },
-                                        onShare = { viewModel.quickShareDocument(doc) },
+                                        onExport = { requestProtectedAction(doc, LockedDocAction.EXPORT) },
+                                        onShare = { requestProtectedAction(doc, LockedDocAction.SHARE) },
                                         onDelete = { deleteDocTarget = doc },
                                     )
                                 }
@@ -535,8 +612,9 @@ fun LibraryScreen(
                                         tags = tagsByDocId[doc.id].orEmpty(),
                                         formattedDate = dateFormat.format(Date(doc.updatedAt)),
                                         isListStyle = true,
-                                        onOpen = { onOpenDocument(doc.id) },
+                                        onOpen = { requestProtectedAction(doc, LockedDocAction.OPEN) },
                                         onToggleFavorite = { viewModel.toggleFavorite(doc) },
+                                        onToggleLock = { requestToggleLock(doc) },
                                         onManageTags = { manageTagsDocTarget = doc },
                                         onMoveToFolder = { moveFolderDocTarget = doc },
                                         onRename = {
@@ -544,8 +622,8 @@ fun LibraryScreen(
                                             renameDocDraft = doc.title
                                         },
                                         onDuplicate = { viewModel.duplicateDocument(doc.id) },
-                                        onExport = { viewModel.openExportForDocument(doc) },
-                                        onShare = { viewModel.quickShareDocument(doc) },
+                                        onExport = { requestProtectedAction(doc, LockedDocAction.EXPORT) },
+                                        onShare = { requestProtectedAction(doc, LockedDocAction.SHARE) },
                                         onDelete = { deleteDocTarget = doc },
                                     )
                                 }
@@ -837,6 +915,60 @@ fun LibraryScreen(
             onDismiss = viewModel::dismissExportDialog,
         )
     }
+
+    // Phase 6: PIN Verification Dialog (when opening/exporting/sharing/unlocking a locked document)
+    pendingLockedAction?.let { pending ->
+        PinLockDialog(
+            mode = PinDialogMode.VERIFY_UNLOCK,
+            storedPinHash = uiState.settings.pinHash,
+            biometricAvailable = biometricReady,
+            title = stringResource(R.string.lock_title_unlock),
+            subtitle = stringResource(R.string.lock_subtitle_unlock, pending.doc.title),
+            onRequestBiometric = if (biometricReady && fragmentActivity != null) {
+                {
+                    BiometricUnlockHelper.authenticate(
+                        activity = fragmentActivity,
+                        title = context.getString(R.string.lock_title_unlock),
+                        subtitle = context.getString(R.string.lock_subtitle_unlock, pending.doc.title),
+                        negativeButtonText = context.getString(R.string.action_cancel),
+                        onSuccess = {
+                            val target = pending
+                            pendingLockedAction = null
+                            onDocumentUnlocked(target.doc.id)
+                            executeAction(target.doc, target.action)
+                        },
+                        onFallbackToPin = {},
+                    )
+                }
+            } else {
+                null
+            },
+            onUnlocked = {
+                val target = pending
+                pendingLockedAction = null
+                onDocumentUnlocked(target.doc.id)
+                executeAction(target.doc, target.action)
+            },
+            onDismiss = { pendingLockedAction = null },
+        )
+    }
+
+    // Phase 6: First-time PIN Setup Dialog when locking a document before any PIN is configured
+    pendingSetupPinForDoc?.let { targetDoc ->
+        PinLockDialog(
+            mode = PinDialogMode.SETUP_NEW,
+            storedPinHash = null,
+            biometricAvailable = false,
+            title = stringResource(R.string.lock_title_setup),
+            subtitle = stringResource(R.string.lock_subtitle_unlock, targetDoc.title),
+            onPinSaved = { hash ->
+                viewModel.savePinHash(hash)
+                viewModel.setDocumentLocked(targetDoc.id, true)
+                pendingSetupPinForDoc = null
+            },
+            onDismiss = { pendingSetupPinForDoc = null },
+        )
+    }
 }
 
 @Composable
@@ -868,7 +1000,7 @@ private fun LibrarySidebarContent(
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Text(
-            text = "NoteLab",
+            text = stringResource(R.string.app_name),
             style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
             color = MaterialTheme.colorScheme.primary,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
@@ -876,14 +1008,14 @@ private fun LibrarySidebarContent(
 
         SidebarNavRow(
             icon = Icons.AutoMirrored.Filled.LibraryBooks,
-            label = "All Notes",
+            label = stringResource(R.string.library_all_notes),
             count = uiState.allDocuments.size,
             selected = uiState.filter == LibraryFilter.AllNotes,
             onClick = { onSelectFilter(LibraryFilter.AllNotes) },
         )
         SidebarNavRow(
             icon = Icons.Filled.Star,
-            label = "Favorites",
+            label = stringResource(R.string.library_favorites),
             count = uiState.favoritesCount,
             selected = uiState.filter == LibraryFilter.Favorites,
             onClick = { onSelectFilter(LibraryFilter.Favorites) },
@@ -900,12 +1032,12 @@ private fun LibrarySidebarContent(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                "Folders",
+                stringResource(R.string.library_folders),
                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             IconButton(onClick = onCreateRootFolder, modifier = Modifier.size(28.dp)) {
-                Icon(Icons.Filled.Add, contentDescription = "New Folder", modifier = Modifier.size(18.dp))
+                Icon(Icons.Filled.Add, contentDescription = stringResource(R.string.library_new_folder), modifier = Modifier.size(18.dp))
             }
         }
         if (flattenedFolders.isEmpty()) {
@@ -963,12 +1095,12 @@ private fun LibrarySidebarContent(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                "Tags",
+                stringResource(R.string.library_tags),
                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             IconButton(onClick = onCreateTag, modifier = Modifier.size(28.dp)) {
-                Icon(Icons.Filled.Add, contentDescription = "New Tag", modifier = Modifier.size(18.dp))
+                Icon(Icons.Filled.Add, contentDescription = stringResource(R.string.library_new_tag), modifier = Modifier.size(18.dp))
             }
         }
         if (uiState.tags.isEmpty()) {
@@ -1030,7 +1162,7 @@ private fun LibrarySidebarContent(
 
         SidebarNavRow(
             icon = Icons.Filled.Settings,
-            label = "Settings & Backup",
+            label = stringResource(R.string.settings_title),
             count = null,
             selected = false,
             onClick = onOpenSettings,
@@ -1124,7 +1256,7 @@ private fun FolderChipCard(
                 }
                 DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
                     DropdownMenuItem(
-                        text = { Text("Rename") },
+                        text = { Text(stringResource(R.string.action_rename)) },
                         leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
                         onClick = {
                             menuExpanded = false
@@ -1132,7 +1264,7 @@ private fun FolderChipCard(
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text("Delete Folder") },
+                        text = { Text(stringResource(R.string.action_delete)) },
                         leadingIcon = { Icon(Icons.Filled.Delete, contentDescription = null) },
                         onClick = {
                             menuExpanded = false
@@ -1153,6 +1285,7 @@ private fun LibraryDocumentCard(
     isListStyle: Boolean,
     onOpen: () -> Unit,
     onToggleFavorite: () -> Unit,
+    onToggleLock: () -> Unit,
     onManageTags: () -> Unit,
     onMoveToFolder: () -> Unit,
     onRename: () -> Unit,
@@ -1164,9 +1297,9 @@ private fun LibraryDocumentCard(
     var menuExpanded by remember { mutableStateOf(false) }
 
     val (modeLabel, modeIcon, modeColor) = when (document.mode) {
-        DocumentMode.PDF -> Triple("PDF", Icons.Filled.PictureAsPdf, Color(0xFFDC2626))
-        DocumentMode.NOTEBOOK -> Triple("Notebook", Icons.Filled.Description, Color(0xFF2563EB))
-        DocumentMode.INFINITE_CANVAS -> Triple("Infinite", Icons.Filled.AllInclusive, Color(0xFF059669))
+        DocumentMode.PDF -> Triple(stringResource(R.string.library_mode_pdf), Icons.Filled.PictureAsPdf, Color(0xFFDC2626))
+        DocumentMode.NOTEBOOK -> Triple(stringResource(R.string.library_mode_notebook), Icons.Filled.Description, Color(0xFF2563EB))
+        DocumentMode.INFINITE_CANVAS -> Triple(stringResource(R.string.library_mode_canvas), Icons.Filled.AllInclusive, Color(0xFF059669))
     }
 
     val overflowMenu: @Composable () -> Unit = {
@@ -1176,7 +1309,13 @@ private fun LibraryDocumentCard(
             }
             DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
                 DropdownMenuItem(
-                    text = { Text(if (document.isFavorite) "Unfavorite" else "Favorite") },
+                    text = {
+                        Text(
+                            stringResource(
+                                if (document.isFavorite) R.string.library_unfavorite else R.string.library_favorite,
+                            ),
+                        )
+                    },
                     leadingIcon = {
                         Icon(
                             if (document.isFavorite) Icons.Filled.Star else Icons.Filled.StarBorder,
@@ -1189,7 +1328,26 @@ private fun LibraryDocumentCard(
                     },
                 )
                 DropdownMenuItem(
-                    text = { Text("Manage Tags") },
+                    text = {
+                        Text(
+                            stringResource(
+                                if (document.isLocked) R.string.action_unlock_doc else R.string.action_lock,
+                            ),
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            if (document.isLocked) Icons.Filled.LockOpen else Icons.Filled.Lock,
+                            contentDescription = null,
+                        )
+                    },
+                    onClick = {
+                        menuExpanded = false
+                        onToggleLock()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.library_manage_tags)) },
                     leadingIcon = { Icon(Icons.Filled.LocalOffer, contentDescription = null) },
                     onClick = {
                         menuExpanded = false
@@ -1197,7 +1355,7 @@ private fun LibraryDocumentCard(
                     },
                 )
                 DropdownMenuItem(
-                    text = { Text("Move to Folder") },
+                    text = { Text(stringResource(R.string.library_move_to_folder)) },
                     leadingIcon = { Icon(Icons.AutoMirrored.Filled.DriveFileMove, contentDescription = null) },
                     onClick = {
                         menuExpanded = false
@@ -1205,7 +1363,7 @@ private fun LibraryDocumentCard(
                     },
                 )
                 DropdownMenuItem(
-                    text = { Text("Rename") },
+                    text = { Text(stringResource(R.string.action_rename)) },
                     leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
                     onClick = {
                         menuExpanded = false
@@ -1213,7 +1371,7 @@ private fun LibraryDocumentCard(
                     },
                 )
                 DropdownMenuItem(
-                    text = { Text("Duplicate") },
+                    text = { Text(stringResource(R.string.action_duplicate)) },
                     leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null) },
                     onClick = {
                         menuExpanded = false
@@ -1222,7 +1380,7 @@ private fun LibraryDocumentCard(
                 )
                 HorizontalDivider()
                 DropdownMenuItem(
-                    text = { Text("Export") },
+                    text = { Text(stringResource(R.string.action_export)) },
                     leadingIcon = { Icon(Icons.Filled.IosShare, contentDescription = null) },
                     onClick = {
                         menuExpanded = false
@@ -1230,7 +1388,7 @@ private fun LibraryDocumentCard(
                     },
                 )
                 DropdownMenuItem(
-                    text = { Text("Share") },
+                    text = { Text(stringResource(R.string.action_share)) },
                     leadingIcon = { Icon(Icons.Filled.Share, contentDescription = null) },
                     onClick = {
                         menuExpanded = false
@@ -1239,7 +1397,7 @@ private fun LibraryDocumentCard(
                 )
                 HorizontalDivider()
                 DropdownMenuItem(
-                    text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                    text = { Text(stringResource(R.string.action_delete), color = MaterialTheme.colorScheme.error) },
                     leadingIcon = {
                         Icon(Icons.Filled.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error)
                     },
@@ -1271,10 +1429,21 @@ private fun LibraryDocumentCard(
                     modifier = Modifier
                         .size(42.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(modeColor.copy(alpha = 0.14f)),
+                        .background(
+                            if (document.isLocked) {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            } else {
+                                modeColor.copy(alpha = 0.14f)
+                            },
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(modeIcon, contentDescription = null, tint = modeColor, modifier = Modifier.size(22.dp))
+                    Icon(
+                        imageVector = if (document.isLocked) Icons.Filled.Lock else modeIcon,
+                        contentDescription = null,
+                        tint = if (document.isLocked) MaterialTheme.colorScheme.onSecondaryContainer else modeColor,
+                        modifier = Modifier.size(22.dp),
+                    )
                 }
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1285,23 +1454,39 @@ private fun LibraryDocumentCard(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
                         )
+                        if (document.isLocked) {
+                            Icon(
+                                Icons.Filled.Lock,
+                                contentDescription = stringResource(R.string.library_locked_badge),
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
                         if (document.isFavorite) {
                             Icon(
                                 Icons.Filled.Star,
-                                contentDescription = "Favorite",
+                                contentDescription = stringResource(R.string.library_favorite),
                                 tint = Color(0xFFF59E0B),
                                 modifier = Modifier.size(15.dp),
                             )
                         }
                     }
                     Text(
-                        text = "$modeLabel • ${
-                            if (document.mode == DocumentMode.INFINITE_CANVAS) "Infinite" else "${document.pageCount} page(s)"
-                        } • $formattedDate",
+                        text = if (document.isLocked) {
+                            "${stringResource(R.string.library_locked_preview_hidden)} • $formattedDate"
+                        } else {
+                            "$modeLabel • ${
+                                if (document.mode == DocumentMode.INFINITE_CANVAS) {
+                                    modeLabel
+                                } else {
+                                    stringResource(R.string.library_pages_count, document.pageCount)
+                                }
+                            } • $formattedDate"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    if (tags.isNotEmpty()) {
+                    if (!document.isLocked && tags.isNotEmpty()) {
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             tags.take(3).forEach { tag -> TagMiniChip(tag) }
                         }
@@ -1314,15 +1499,16 @@ private fun LibraryDocumentCard(
                 modifier = Modifier.padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                // Visual preview header reflecting mode & notebook paper tint
-                val headerBg = when (document.mode) {
-                    DocumentMode.NOTEBOOK -> Color(document.defaultPaperTint.backgroundArgb)
+                // Visual preview header: hides document content preview when locked
+                val headerBg = when {
+                    document.isLocked -> MaterialTheme.colorScheme.surfaceVariant
+                    document.mode == DocumentMode.NOTEBOOK -> Color(document.defaultPaperTint.backgroundArgb)
                     else -> modeColor.copy(alpha = 0.10f)
                 }
-                val headerFg = if (document.mode == DocumentMode.NOTEBOOK && document.defaultPaperTint.isDark) {
-                    Color(0xFFE2E8F0)
-                } else {
-                    modeColor
+                val headerFg = when {
+                    document.isLocked -> MaterialTheme.colorScheme.onSurfaceVariant
+                    document.mode == DocumentMode.NOTEBOOK && document.defaultPaperTint.isDark -> Color(0xFFE2E8F0)
+                    else -> modeColor
                 }
                 Box(
                     modifier = Modifier
@@ -1332,26 +1518,48 @@ private fun LibraryDocumentCard(
                         .background(headerBg)
                         .padding(8.dp),
                 ) {
-                    Icon(
-                        imageVector = modeIcon,
-                        contentDescription = null,
-                        tint = headerFg,
-                        modifier = Modifier
-                            .size(30.dp)
-                            .align(Alignment.Center),
-                    )
+                    if (document.isLocked) {
+                        Column(
+                            modifier = Modifier.align(Alignment.Center),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Lock,
+                                contentDescription = stringResource(R.string.library_locked_badge),
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(26.dp),
+                            )
+                            Text(
+                                text = stringResource(R.string.library_locked_preview_hidden),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    } else {
+                        Icon(
+                            imageVector = modeIcon,
+                            contentDescription = null,
+                            tint = headerFg,
+                            modifier = Modifier
+                                .size(30.dp)
+                                .align(Alignment.Center),
+                        )
+                    }
                     Surface(
                         modifier = Modifier.align(Alignment.TopStart),
                         shape = RoundedCornerShape(6.dp),
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
                     ) {
                         Text(
-                            text = if (document.mode == DocumentMode.NOTEBOOK) {
+                            text = if (document.isLocked) {
+                                stringResource(R.string.library_locked_badge)
+                            } else if (document.mode == DocumentMode.NOTEBOOK) {
                                 "${document.defaultTemplateType.displayName} • ${document.pageCount}p"
                             } else if (document.mode == DocumentMode.PDF) {
                                 "PDF • ${document.pageCount}p"
                             } else {
-                                "Infinite"
+                                modeLabel
                             },
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -1365,7 +1573,7 @@ private fun LibraryDocumentCard(
                     ) {
                         Icon(
                             imageVector = if (document.isFavorite) Icons.Filled.Star else Icons.Filled.StarBorder,
-                            contentDescription = "Favorite",
+                            contentDescription = stringResource(R.string.library_favorite),
                             tint = if (document.isFavorite) Color(0xFFF59E0B) else headerFg.copy(alpha = 0.7f),
                             modifier = Modifier.size(18.dp),
                         )
@@ -1392,7 +1600,7 @@ private fun LibraryDocumentCard(
                     overflowMenu()
                 }
 
-                if (tags.isNotEmpty()) {
+                if (!document.isLocked && tags.isNotEmpty()) {
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1420,9 +1628,10 @@ private fun TagMiniChip(tag: Tag) {
     }
 }
 
+@Composable
 private fun sectionHeading(uiState: LibraryUiState): String = when (val f = uiState.filter) {
-    LibraryFilter.AllNotes -> "All Notes"
-    LibraryFilter.Favorites -> "Favorites"
+    LibraryFilter.AllNotes -> stringResource(R.string.library_all_notes)
+    LibraryFilter.Favorites -> stringResource(R.string.library_favorites)
     is LibraryFilter.ByTag -> "#${uiState.tags.firstOrNull { it.id == f.tagId }?.name ?: "Tag"}"
     is LibraryFilter.ByFolder -> uiState.folders.firstOrNull { it.id == f.folderId }?.name ?: "Folder"
 }

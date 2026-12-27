@@ -175,6 +175,48 @@ enum class PdfRenderQuality {
     MEMORY_SAVER_RGB_565,
 }
 
+enum class TwoFingerTapAction {
+    UNDO,
+    REDO,
+    TOGGLE_HAND_MODE,
+    DISABLED,
+}
+
+enum class ThreeFingerTapAction {
+    REDO,
+    TOGGLE_WRIST_GUARD,
+    TOGGLE_FULLSCREEN,
+    DISABLED,
+}
+
+enum class HandDoubleTapAction {
+    FIT_PAGE_WIDTH,
+    RESET_ZOOM_100,
+    DISABLED,
+}
+
+enum class ToolbarShortcut {
+    SHAPES,
+    TEXT,
+    PDF_SELECT,
+    LASER,
+    INSERT_IMAGE,
+    ZOOM_LOCK,
+    WRIST_GUARD,
+    TIMER,
+    FULLSCREEN_FOCUS;
+
+    companion object {
+        fun defaultVisible(): Set<ToolbarShortcut> = entries.toSet()
+    }
+}
+
+enum class AppLanguage(val tag: String?) {
+    SYSTEM(null),
+    ENGLISH("en"),
+    ARABIC("ar"),
+}
+
 data class UserSettings(
     val antiPalmGraceMs: Long = 80L,
     val antiPalmDistanceDp: Float = 12f,
@@ -196,6 +238,7 @@ data class UserSettings(
     val maxZoom: Float = 8.0f,
     val showPerformanceOverlay: Boolean = false,
     val pdfRenderQuality: PdfRenderQuality = PdfRenderQuality.HIGH_ARGB_8888,
+    val useFrontBufferedRenderer: Boolean = false,
     val quickNotePaperSize: PaperSize = PaperSize.A4_PORTRAIT,
     val quickNoteTemplate: PageTemplateType = PageTemplateType.LINED,
     val quickNotePaperTint: PaperTint = PaperTint.WARM_CREAM,
@@ -209,6 +252,15 @@ data class UserSettings(
     ),
     val librarySortOrder: LibrarySortOrder = LibrarySortOrder.LAST_MODIFIED,
     val libraryViewMode: LibraryViewMode = LibraryViewMode.GRID,
+    // Phase 6: Document Lock, Custom Gestures, Custom Toolbar Shortcuts & Language
+    val pinHash: String? = null,
+    val biometricUnlockEnabled: Boolean = true,
+    val autoRelockOnBackground: Boolean = true,
+    val twoFingerTapAction: TwoFingerTapAction = TwoFingerTapAction.UNDO,
+    val threeFingerTapAction: ThreeFingerTapAction = ThreeFingerTapAction.REDO,
+    val handDoubleTapAction: HandDoubleTapAction = HandDoubleTapAction.FIT_PAGE_WIDTH,
+    val visibleToolbarShortcuts: Set<ToolbarShortcut> = ToolbarShortcut.defaultVisible(),
+    val appLanguage: AppLanguage = AppLanguage.SYSTEM,
     val penConfig: BrushConfig = BrushConfig(
         toolType = ToolType.PEN,
         colorArgb = 0xFF1A1C1E.toInt(),

@@ -57,6 +57,9 @@ class TouchInputController(
         )
         fun onViewportFling(velocityScreenX: Float, velocityScreenY: Float)
         fun onViewportGestureEnd()
+        fun onTwoFingerTap() {}
+        fun onThreeFingerTap() {}
+        fun onHandDoubleTap(screenX: Float, screenY: Float) {}
     }
 
     private enum class Mode {
@@ -73,6 +76,8 @@ class TouchInputController(
     var zoomLockBlocksPan: Boolean = false
     var antiPalmGraceMs: Long = 80L
     var antiPalmDistancePx: Float = 24f
+    var multiFingerTapSlopPx: Float = 28f
+    var multiFingerTapTimeoutMs: Long = 320L
 
     /**
      * Safety buffer (~16dp) expanding the Wrist Guard boundary for secondary contacts
@@ -99,6 +104,16 @@ class TouchInputController(
     // Pre-allocated primitive array tracking pointers rejected by wristGuardRect or mid-stroke palm
     private val ignoredGuardPointerIds = IntArray(MAX_IGNORED_GUARD_POINTERS)
     private var ignoredGuardPointerCount: Int = 0
+
+    // Zero-allocation Phase 6 multi-finger tap & Hand double-tap tracking (strictly excludes guard pointers)
+    private var tapMaxNonGuardPointers: Int = 0
+    private var tapGestureStartMs: Long = 0L
+    private var tapTotalTravelPx: Float = 0f
+    private var tapDisqualified: Boolean = false
+    private var thirdTapPointerId: Int = INVALID_POINTER_ID
+    private var lastHandTapTimeMs: Long = 0L
+    private var lastHandTapX: Float = 0f
+    private var lastHandTapY: Float = 0f
 
     private var downTimeMs: Long = 0L
     private var downX: Float = 0f
@@ -358,7 +373,16 @@ class TouchInputController(
             }
 
             Mode.TWO_FINGER_NAV -> {
-                addIgnoredGuardPointer(newPointerId)
+                if (!tapDisqualified &&
+                    thirdTapPointerId == INVALID_POINTER_ID &&
+                    eventTime - tapGestureStartMs <= multiFingerTapTimeoutMs
+                ) {
+                    thirdTapPointerId = newPointerId
+                    tapMaxNonGuardPointers = 3
+                } else {
+                    tapDisqualified = true
+                    addIgnoredGuardPointer(newPointerId)
+                }
                 true
             }
         }
@@ -401,10 +425,13 @@ class TouchInputController(
                 if (isAnomalousTeleportSpike(x, y, eventTime)) {
                     return true
                 }
+                val distFromDown = hypot((x - downX).toDouble(), (y - downY).toDouble()).toFloat()
+                if (distFromDown > multiFingerTapSlopPx) {
+                    tapDisqualified = true
+                }
                 if (mode == Mode.PENDING_GRACE) {
                     val elapsed = eventTime - downTimeMs
-                    val dist = hypot((x - downX).toDouble(), (y - downY).toDouble()).toFloat()
-                    if (elapsed > antiPalmGraceMs || dist > antiPalmDistancePx) {
+                    if (elapsed > antiPalmGraceMs || distFromDown > antiPalmDistancePx) {
                         mode = if (activeTool == ToolType.ERASER) Mode.ERASING else Mode.COMMITTED_DRAW
                     }
                 }
@@ -421,6 +448,7 @@ class TouchInputController(
                 if (isAnomalousTeleportSpike(x, y, eventTime)) {
                     return true
                 }
+                tapDisqualified = true
                 recordAcceptedSample(x, y, eventTime)
                 callbacks.onEraseMove(x, y, eventTime)
                 true
@@ -431,6 +459,8 @@ class TouchInputController(
                 if (rawEvent != null) velocityTracker?.addMovement(rawEvent)
                 val dx = x - lastPanX
                 val dy = y - lastPanY
+                tapTotalTravelPx += hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                if (tapTotalTravelPx > multiFingerTapSlopPx) tapDisqualified = true
                 lastPanX = x
                 lastPanY = y
                 callbacks.onPanBy(dx, dy, eventTime)
@@ -466,6 +496,11 @@ class TouchInputController(
 
         val panDx = focusX - prevFocusX
         val panDy = focusY - prevFocusY
+        val spanDelta = kotlin.math.abs(span - prevSpan)
+        tapTotalTravelPx += hypot(panDx.toDouble(), panDy.toDouble()).toFloat() + spanDelta * 0.5f
+        if (tapTotalTravelPx > multiFingerTapSlopPx) {
+            tapDisqualified = true
+        }
 
         prevFocusX = focusX
         prevFocusY = focusY
@@ -494,6 +529,11 @@ class TouchInputController(
             return true
         }
 
+        if (upPointerId == thirdTapPointerId) {
+            thirdTapPointerId = INVALID_POINTER_ID
+            return true
+        }
+
         if (mode == Mode.COMMITTED_DRAW || mode == Mode.PENDING_GRACE || mode == Mode.ERASING) {
             if (upPointerId == activeDrawingPointerId) {
                 finishActiveAction(eventTime, allowFling = false)
@@ -505,16 +545,34 @@ class TouchInputController(
         if (mode == Mode.TWO_FINGER_NAV &&
             (upPointerId == activeDrawingPointerId || upPointerId == secondaryPointerId)
         ) {
+            val tapFired = tryFireMultiFingerTap(eventTime)
+            if (tapFired) {
+                callbacks.onViewportGestureEnd()
+                resetActiveGestureOnly()
+                return true
+            }
             if (activeTool == ToolType.HAND && remainingX != null && remainingY != null) {
                 val remainingId = if (upPointerId == activeDrawingPointerId) secondaryPointerId else activeDrawingPointerId
                 activeDrawingPointerId = remainingId
                 secondaryPointerId = INVALID_POINTER_ID
                 lastPanX = remainingX
                 lastPanY = remainingY
+                tapDisqualified = true
                 mode = Mode.HAND_PAN
                 return true
             }
             dispatchFlingOrEnd()
+            resetActiveGestureOnly()
+            return true
+        }
+
+        if (mode == Mode.HAND_PAN && upPointerId == activeDrawingPointerId) {
+            val doubleTapped = tryFireHandDoubleTap(eventTime)
+            if (doubleTapped) {
+                callbacks.onViewportGestureEnd()
+            } else {
+                dispatchFlingOrEnd()
+            }
             resetActiveGestureOnly()
             return true
         }
@@ -526,7 +584,16 @@ class TouchInputController(
         if (!wasBlocked && mode != Mode.IDLE &&
             (upPointerId == activeDrawingPointerId || upPointerId == secondaryPointerId || upPointerId == INVALID_POINTER_ID)
         ) {
-            finishActiveAction(eventTime, allowFling = true)
+            val tapFired = when (mode) {
+                Mode.TWO_FINGER_NAV -> tryFireMultiFingerTap(eventTime)
+                Mode.HAND_PAN -> tryFireHandDoubleTap(eventTime)
+                else -> false
+            }
+            if (tapFired) {
+                callbacks.onViewportGestureEnd()
+            } else {
+                finishActiveAction(eventTime, allowFling = true)
+            }
         }
         resetAllState()
         return true
@@ -547,6 +614,43 @@ class TouchInputController(
         }
         resetAllState()
         return true
+    }
+
+    private fun tryFireMultiFingerTap(eventTime: Long): Boolean {
+        if (tapDisqualified) return false
+        val dt = eventTime - tapGestureStartMs
+        if (dt !in 0L..multiFingerTapTimeoutMs || tapTotalTravelPx > multiFingerTapSlopPx) return false
+        return when (tapMaxNonGuardPointers) {
+            3 -> {
+                tapDisqualified = true
+                callbacks.onThreeFingerTap()
+                true
+            }
+            2 -> {
+                tapDisqualified = true
+                callbacks.onTwoFingerTap()
+                true
+            }
+            else -> false
+        }
+    }
+
+    private fun tryFireHandDoubleTap(eventTime: Long): Boolean {
+        if (activeTool != ToolType.HAND || tapDisqualified || tapMaxNonGuardPointers != 1) return false
+        val dt = eventTime - tapGestureStartMs
+        if (dt !in 0L..multiFingerTapTimeoutMs || tapTotalTravelPx > multiFingerTapSlopPx) return false
+        val sinceLast = eventTime - lastHandTapTimeMs
+        val distToLast = hypot((downX - lastHandTapX).toDouble(), (downY - lastHandTapY).toDouble()).toFloat()
+        return if (lastHandTapTimeMs > 0L && sinceLast in 1L..340L && distToLast <= multiFingerTapSlopPx * 2.5f) {
+            lastHandTapTimeMs = 0L
+            callbacks.onHandDoubleTap(downX, downY)
+            true
+        } else {
+            lastHandTapTimeMs = eventTime
+            lastHandTapX = downX
+            lastHandTapY = downY
+            false
+        }
     }
 
     private fun isAnomalousTeleportSpike(x: Float, y: Float, eventTime: Long): Boolean {
@@ -580,6 +684,11 @@ class TouchInputController(
         callbacks.onTouchStartStopFling()
         activeDrawingPointerId = pointerId
         secondaryPointerId = INVALID_POINTER_ID
+        thirdTapPointerId = INVALID_POINTER_ID
+        tapMaxNonGuardPointers = 1
+        tapGestureStartMs = eventTime
+        tapTotalTravelPx = 0f
+        tapDisqualified = false
         downTimeMs = eventTime
         downX = x
         downY = y
@@ -621,6 +730,9 @@ class TouchInputController(
         y2: Float,
     ) {
         secondaryPointerId = newPointerId
+        if (tapMaxNonGuardPointers < 2) {
+            tapMaxNonGuardPointers = 2
+        }
         prevFocusX = (x1 + x2) * 0.5f
         prevFocusY = (y1 + y2) * 0.5f
         prevSpan = hypot((x2 - x1).toDouble(), (y2 - y1).toDouble()).toFloat()
@@ -662,6 +774,10 @@ class TouchInputController(
         mode = Mode.IDLE
         activeDrawingPointerId = INVALID_POINTER_ID
         secondaryPointerId = INVALID_POINTER_ID
+        thirdTapPointerId = INVALID_POINTER_ID
+        tapMaxNonGuardPointers = 0
+        tapTotalTravelPx = 0f
+        tapDisqualified = false
         hasLastAcceptedSample = false
         prevSpan = 0f
         velocityTracker?.recycle()

@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -44,6 +45,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -61,6 +63,8 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
@@ -464,7 +468,21 @@ fun WorkspaceScreen(
     val isPdfDoc = activeUiState.document?.mode == DocumentMode.PDF
     val isMultiPageDoc = activeUiState.document?.mode != DocumentMode.INFINITE_CANVAS
     val toolbarEdge = activeUiState.settings.toolbarEdge
-    val showTabBar = workspaceState.tabs.size > 1 || workspaceState.splitEnabled || tabBarExpandedManually
+    var isFullscreenFocus by remember { mutableStateOf(false) }
+    var timerState by remember { mutableStateOf(StudyTimerState()) }
+    var showTimerSetupDialog by remember { mutableStateOf(false) }
+    var showCustomizeToolbarDialog by remember { mutableStateOf(false) }
+    var showPinSetupForLock by remember { mutableStateOf(false) }
+
+    // 1-second tick loop ONLY when Study Timer is actively running
+    LaunchedEffect(timerState.isRunning) {
+        while (timerState.isRunning) {
+            delay(1_000L)
+            timerState = timerState.tickOneSecond()
+        }
+    }
+
+    val showTabBar = !isFullscreenFocus && (workspaceState.tabs.size > 1 || workspaceState.splitEnabled || tabBarExpandedManually)
 
     val tabBarContent: @Composable () -> Unit = {
         if (showTabBar) {
@@ -501,7 +519,7 @@ fun WorkspaceScreen(
     }
 
     val toolbarContent: @Composable () -> Unit = {
-        MainToolbar(
+        if (!isFullscreenFocus) MainToolbar(
             title = activeUiState.document?.title ?: "Untitled Canvas",
             isMultiPageDocument = isMultiPageDoc,
             isPdfDocument = isPdfDoc,
@@ -588,6 +606,29 @@ fun WorkspaceScreen(
             onSelectBrowsingMode = activeViewModel::setBrowsingMode,
             onToggleSmartDarkMode = activeViewModel::toggleSmartDarkMode,
             onOpenExport = { activeViewModel.openPopover(ActivePopover.EXPORT) },
+            visibleShortcuts = activeUiState.settings.visibleToolbarShortcuts,
+            isDocumentLocked = activeUiState.document?.isLocked == true,
+            isTimerVisible = timerState.isVisible,
+            isFullscreenFocus = isFullscreenFocus,
+            onToggleTimer = {
+                if (timerState.isVisible) {
+                    timerState = timerState.copy(isVisible = false, isRunning = false)
+                } else {
+                    showTimerSetupDialog = true
+                }
+            },
+            onToggleFullscreenFocus = { isFullscreenFocus = !isFullscreenFocus },
+            onOpenCustomizeToolbar = { showCustomizeToolbarDialog = true },
+            onToggleDocumentLock = {
+                val currentlyLocked = activeUiState.document?.isLocked == true
+                if (currentlyLocked) {
+                    activeViewModel.setCurrentDocumentLocked(false)
+                } else if (activeUiState.settings.pinHash.isNullOrBlank()) {
+                    showPinSetupForLock = true
+                } else {
+                    activeViewModel.setCurrentDocumentLocked(true)
+                }
+            },
         )
     }
 
@@ -677,6 +718,7 @@ fun WorkspaceScreen(
                             activeCropSession = CropSession(pane = WorkspacePane.PRIMARY, isRecroppingExistingImage = false)
                         },
                         onPasteSystemText = { pasteSystemTextForPane(WorkspacePane.PRIMARY) },
+                        onToggleFullscreenFocus = { isFullscreenFocus = !isFullscreenFocus },
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -684,178 +726,190 @@ fun WorkspaceScreen(
                 val latestWorkspace by rememberUpdatedState(workspaceState)
                 val latestTotalW by rememberUpdatedState(containerWidthPx.coerceAtLeast(1f))
 
-                Row(modifier = Modifier.fillMaxSize()) {
-                    key("pane_left_${workspaceState.primarySlotId}_${primaryDocId}_${workspaceState.swapGeneration}") {
-                        EditorPaneHost(
-                            pane = WorkspacePane.PRIMARY,
-                            documentId = primaryDocId,
-                            viewModel = primaryViewModel,
-                            uiState = primaryUiState,
-                            isSplitScreen = true,
-                            isFocused = activePane == WorkspacePane.PRIMARY,
-                            wristGuardRect = primaryGuardRect,
-                            safeBottomInsetPx = navBottomPx,
-                            clipboardHasContent = clipboardHasContent,
-                            hasSystemClipboardText = !systemClipboardText.isNullOrBlank(),
-                            cropSession = activeCropSession?.takeIf { it.pane == WorkspacePane.PRIMARY },
-                            onCanvasRefAttached = { primaryCanvasRef = it },
-                            onCanvasRefDetached = { detached ->
-                                if (primaryCanvasRef === detached) primaryCanvasRef = null
-                            },
-                            onPaneFocused = {
-                                if (latestWorkspace.activePane != WorkspacePane.PRIMARY) {
+                // Keep physical left/right Split Screen pane geometry LTR so Wrist Guard rects &
+                // divider drag deltas match screen pixels 1:1 in Arabic RTL mode.
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        key("pane_left_${workspaceState.primarySlotId}_${primaryDocId}_${workspaceState.swapGeneration}") {
+                            EditorPaneHost(
+                                pane = WorkspacePane.PRIMARY,
+                                documentId = primaryDocId,
+                                viewModel = primaryViewModel,
+                                uiState = primaryUiState,
+                                isSplitScreen = true,
+                                isFocused = activePane == WorkspacePane.PRIMARY,
+                                wristGuardRect = primaryGuardRect,
+                                safeBottomInsetPx = navBottomPx,
+                                clipboardHasContent = clipboardHasContent,
+                                hasSystemClipboardText = !systemClipboardText.isNullOrBlank(),
+                                cropSession = activeCropSession?.takeIf { it.pane == WorkspacePane.PRIMARY },
+                                onCanvasRefAttached = { primaryCanvasRef = it },
+                                onCanvasRefDetached = { detached ->
+                                    if (primaryCanvasRef === detached) primaryCanvasRef = null
+                                },
+                                onPaneFocused = {
+                                    if (latestWorkspace.activePane != WorkspacePane.PRIMARY) {
+                                        onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.PRIMARY))
+                                    }
+                                },
+                                onRelinkPdf = {
                                     onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.PRIMARY))
-                                }
+                                    relinkPdfLauncher.launch(arrayOf("application/pdf"))
+                                },
+                                onOpenTextEditor = { pageId, textEl ->
+                                    onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.PRIMARY))
+                                    activeTextSession = TextEditSession(WorkspacePane.PRIMARY, pageId, textEl)
+                                },
+                                onOpenStickyNote = { pageId, note ->
+                                    onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.PRIMARY))
+                                    activeStickySession = StickyNoteSession(WorkspacePane.PRIMARY, pageId, note)
+                                },
+                                onStartRecropSelectedImage = { bounds ->
+                                    onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.PRIMARY))
+                                    activeCropSession = CropSession(
+                                        pane = WorkspacePane.PRIMARY,
+                                        isRecroppingExistingImage = true,
+                                        initialRect = bounds,
+                                    )
+                                },
+                                onCancelCrop = { activeCropSession = null },
+                                onFallbackToRegionSelect = {
+                                    primaryViewModel.setPdfSelectSubMode(PdfSelectSubMode.SELECT_REGION)
+                                    primaryViewModel.setStatusMessage("No selectable text on this page — switched to Region Select")
+                                    activeCropSession = CropSession(pane = WorkspacePane.PRIMARY, isRecroppingExistingImage = false)
+                                },
+                                onPasteSystemText = { pasteSystemTextForPane(WorkspacePane.PRIMARY) },
+                                onToggleFullscreenFocus = { isFullscreenFocus = !isFullscreenFocus },
+                                modifier = Modifier
+                                    .weight(workspaceState.splitRatio)
+                                    .fillMaxHeight(),
+                            )
+                        }
+
+                        // Draggable Split Screen Divider (30%..70%, double-tap resets 50/50)
+                        SplitScreenDivider(
+                            onDragDeltaPx = { deltaPx ->
+                                val nextRatio = latestWorkspace.splitRatio + (deltaPx / latestTotalW)
+                                onUpdateWorkspace(TabWorkspaceController.updateSplitRatio(latestWorkspace, nextRatio))
                             },
-                            onRelinkPdf = {
-                                onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.PRIMARY))
-                                relinkPdfLauncher.launch(arrayOf("application/pdf"))
+                            onResetRatio = {
+                                onUpdateWorkspace(TabWorkspaceController.updateSplitRatio(latestWorkspace, 0.5f))
                             },
-                            onOpenTextEditor = { pageId, textEl ->
-                                onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.PRIMARY))
-                                activeTextSession = TextEditSession(WorkspacePane.PRIMARY, pageId, textEl)
+                            onSwapPanes = {
+                                primaryViewModel.flushAllSnapshotsNow()
+                                secondaryViewModel.flushAllSnapshotsNow()
+                                onUpdateWorkspace(TabWorkspaceController.swapPanes(latestWorkspace))
                             },
-                            onOpenStickyNote = { pageId, note ->
-                                onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.PRIMARY))
-                                activeStickySession = StickyNoteSession(WorkspacePane.PRIMARY, pageId, note)
+                            onPickSecondaryDoc = {
+                                documentPickerPurpose = DocumentPickerPurpose.PICK_FOR_SPLIT
                             },
-                            onStartRecropSelectedImage = { bounds ->
-                                onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.PRIMARY))
-                                activeCropSession = CropSession(
-                                    pane = WorkspacePane.PRIMARY,
-                                    isRecroppingExistingImage = true,
-                                    initialRect = bounds,
-                                )
+                            onCloseSplit = {
+                                secondaryViewModel.flushAllSnapshotsNow()
+                                onUpdateWorkspace(TabWorkspaceController.closeSplit(latestWorkspace).state)
                             },
-                            onCancelCrop = { activeCropSession = null },
-                            onFallbackToRegionSelect = {
-                                primaryViewModel.setPdfSelectSubMode(PdfSelectSubMode.SELECT_REGION)
-                                primaryViewModel.setStatusMessage("No selectable text on this page — switched to Region Select")
-                                activeCropSession = CropSession(pane = WorkspacePane.PRIMARY, isRecroppingExistingImage = false)
-                            },
-                            onPasteSystemText = { pasteSystemTextForPane(WorkspacePane.PRIMARY) },
                             modifier = Modifier
-                                .weight(workspaceState.splitRatio)
-                                .fillMaxHeight(),
+                                .width(dividerWidthDp)
+                                .fillMaxHeight()
+                                .zIndex(8f),
                         )
-                    }
 
-                    // Draggable Split Screen Divider (30%..70%, double-tap resets 50/50)
-                    SplitScreenDivider(
-                        onDragDeltaPx = { deltaPx ->
-                            val nextRatio = latestWorkspace.splitRatio + (deltaPx / latestTotalW)
-                            onUpdateWorkspace(TabWorkspaceController.updateSplitRatio(latestWorkspace, nextRatio))
-                        },
-                        onResetRatio = {
-                            onUpdateWorkspace(TabWorkspaceController.updateSplitRatio(latestWorkspace, 0.5f))
-                        },
-                        onSwapPanes = {
-                            primaryViewModel.flushAllSnapshotsNow()
-                            secondaryViewModel.flushAllSnapshotsNow()
-                            onUpdateWorkspace(TabWorkspaceController.swapPanes(latestWorkspace))
-                        },
-                        onPickSecondaryDoc = {
-                            documentPickerPurpose = DocumentPickerPurpose.PICK_FOR_SPLIT
-                        },
-                        onCloseSplit = {
-                            secondaryViewModel.flushAllSnapshotsNow()
-                            onUpdateWorkspace(TabWorkspaceController.closeSplit(latestWorkspace).state)
-                        },
-                        modifier = Modifier
-                            .width(dividerWidthDp)
-                            .fillMaxHeight()
-                            .zIndex(8f),
-                    )
-
-                    key("pane_right_${workspaceState.secondarySlotId}_${secondaryDocId}_${workspaceState.swapGeneration}") {
-                        EditorPaneHost(
-                            pane = WorkspacePane.SECONDARY,
-                            documentId = secondaryDocId!!,
-                            viewModel = secondaryViewModel,
-                            uiState = secondaryUiState,
-                            isSplitScreen = true,
-                            isFocused = activePane == WorkspacePane.SECONDARY,
-                            wristGuardRect = secondaryGuardRect,
-                            safeBottomInsetPx = navBottomPx,
-                            clipboardHasContent = clipboardHasContent,
-                            hasSystemClipboardText = !systemClipboardText.isNullOrBlank(),
-                            cropSession = activeCropSession?.takeIf { it.pane == WorkspacePane.SECONDARY },
-                            onCanvasRefAttached = { secondaryCanvasRef = it },
-                            onCanvasRefDetached = { detached ->
-                                if (secondaryCanvasRef === detached) secondaryCanvasRef = null
-                            },
-                            onPaneFocused = {
-                                if (latestWorkspace.activePane != WorkspacePane.SECONDARY) {
+                        key("pane_right_${workspaceState.secondarySlotId}_${secondaryDocId}_${workspaceState.swapGeneration}") {
+                            EditorPaneHost(
+                                pane = WorkspacePane.SECONDARY,
+                                documentId = secondaryDocId!!,
+                                viewModel = secondaryViewModel,
+                                uiState = secondaryUiState,
+                                isSplitScreen = true,
+                                isFocused = activePane == WorkspacePane.SECONDARY,
+                                wristGuardRect = secondaryGuardRect,
+                                safeBottomInsetPx = navBottomPx,
+                                clipboardHasContent = clipboardHasContent,
+                                hasSystemClipboardText = !systemClipboardText.isNullOrBlank(),
+                                cropSession = activeCropSession?.takeIf { it.pane == WorkspacePane.SECONDARY },
+                                onCanvasRefAttached = { secondaryCanvasRef = it },
+                                onCanvasRefDetached = { detached ->
+                                    if (secondaryCanvasRef === detached) secondaryCanvasRef = null
+                                },
+                                onPaneFocused = {
+                                    if (latestWorkspace.activePane != WorkspacePane.SECONDARY) {
+                                        onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.SECONDARY))
+                                    }
+                                },
+                                onRelinkPdf = {
                                     onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.SECONDARY))
-                                }
-                            },
-                            onRelinkPdf = {
-                                onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.SECONDARY))
-                                relinkPdfLauncher.launch(arrayOf("application/pdf"))
-                            },
-                            onOpenTextEditor = { pageId, textEl ->
-                                onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.SECONDARY))
-                                activeTextSession = TextEditSession(WorkspacePane.SECONDARY, pageId, textEl)
-                            },
-                            onOpenStickyNote = { pageId, note ->
-                                onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.SECONDARY))
-                                activeStickySession = StickyNoteSession(WorkspacePane.SECONDARY, pageId, note)
-                            },
-                            onStartRecropSelectedImage = { bounds ->
-                                onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.SECONDARY))
-                                activeCropSession = CropSession(
-                                    pane = WorkspacePane.SECONDARY,
-                                    isRecroppingExistingImage = true,
-                                    initialRect = bounds,
-                                )
-                            },
-                            onCancelCrop = { activeCropSession = null },
-                            onFallbackToRegionSelect = {
-                                secondaryViewModel.setPdfSelectSubMode(PdfSelectSubMode.SELECT_REGION)
-                                secondaryViewModel.setStatusMessage("No selectable text on this page — switched to Region Select")
-                                activeCropSession = CropSession(pane = WorkspacePane.SECONDARY, isRecroppingExistingImage = false)
-                            },
-                            onPasteSystemText = { pasteSystemTextForPane(WorkspacePane.SECONDARY) },
-                            modifier = Modifier
-                                .weight(1f - workspaceState.splitRatio)
-                                .fillMaxHeight(),
-                        )
+                                    relinkPdfLauncher.launch(arrayOf("application/pdf"))
+                                },
+                                onOpenTextEditor = { pageId, textEl ->
+                                    onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.SECONDARY))
+                                    activeTextSession = TextEditSession(WorkspacePane.SECONDARY, pageId, textEl)
+                                },
+                                onOpenStickyNote = { pageId, note ->
+                                    onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.SECONDARY))
+                                    activeStickySession = StickyNoteSession(WorkspacePane.SECONDARY, pageId, note)
+                                },
+                                onStartRecropSelectedImage = { bounds ->
+                                    onUpdateWorkspace(latestWorkspace.copy(activePane = WorkspacePane.SECONDARY))
+                                    activeCropSession = CropSession(
+                                        pane = WorkspacePane.SECONDARY,
+                                        isRecroppingExistingImage = true,
+                                        initialRect = bounds,
+                                    )
+                                },
+                                onCancelCrop = { activeCropSession = null },
+                                onFallbackToRegionSelect = {
+                                    secondaryViewModel.setPdfSelectSubMode(PdfSelectSubMode.SELECT_REGION)
+                                    secondaryViewModel.setStatusMessage("No selectable text on this page — switched to Region Select")
+                                    activeCropSession = CropSession(pane = WorkspacePane.SECONDARY, isRecroppingExistingImage = false)
+                                },
+                                onPasteSystemText = { pasteSystemTextForPane(WorkspacePane.SECONDARY) },
+                                onToggleFullscreenFocus = { isFullscreenFocus = !isFullscreenFocus },
+                                modifier = Modifier
+                                    .weight(1f - workspaceState.splitRatio)
+                                    .fillMaxHeight(),
+                            )
+                        }
                     }
                 }
             }
 
-            // Shared Capacitive Wrist Guard Shield
-            if (activeUiState.settings.wristGuardEnabled) {
-                WristGuardOverlay(
-                    edge = activeUiState.settings.wristGuardEdge,
-                    sizeDp = activeUiState.settings.wristGuardSizeDp,
-                    opacity = activeUiState.settings.wristGuardOpacity,
-                    containerWidthPx = containerWidthPx,
-                    containerHeightPx = containerHeightPx,
-                    onBoundsChanged = { rect -> liveWristGuardRect = rect },
-                    onSizeCommitted = activeViewModel::updateWristGuardSizeDp,
-                )
-            }
+            // Physical-screen-coordinate overlays (Wrist Guard & Floating Pen Dock) stay in LTR
+            // coordinate space so Arabic RTL never mirrors raw screen-pixel dragging or palm rect math.
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    // Shared Capacitive Wrist Guard Shield
+                    if (activeUiState.settings.wristGuardEnabled) {
+                        WristGuardOverlay(
+                            edge = activeUiState.settings.wristGuardEdge,
+                            sizeDp = activeUiState.settings.wristGuardSizeDp,
+                            opacity = activeUiState.settings.wristGuardOpacity,
+                            containerWidthPx = containerWidthPx,
+                            containerHeightPx = containerHeightPx,
+                            onBoundsChanged = { rect -> liveWristGuardRect = rect },
+                            onSizeCommitted = activeViewModel::updateWristGuardSizeDp,
+                        )
+                    }
 
-            // Shared Smooth 1:1 Draggable Floating Pen Dock
-            if (activeUiState.settings.showFloatingPenDock) {
-                FloatingPenDock(
-                    presets = activeUiState.presets,
-                    activePresetId = activeUiState.toolState.activePresetId,
-                    persistedOrientation = activeUiState.settings.floatingDockOrientation,
-                    initialNormX = activeUiState.settings.floatingDockNormX,
-                    initialNormY = activeUiState.settings.floatingDockNormY,
-                    containerWidthPx = containerWidthPx,
-                    containerHeightPx = containerHeightPx,
-                    safeInsetTopPx = statusTopPx,
-                    safeInsetBottomPx = navBottomPx,
-                    safeInsetLeftPx = 0f,
-                    safeInsetRightPx = 0f,
-                    onSelectPreset = activeViewModel::selectPreset,
-                    onEditPreset = activeViewModel::startEditPreset,
-                    onAddPreset = activeViewModel::startCreatePreset,
-                    onDockStateCommitted = activeViewModel::commitFloatingDockState,
-                )
+                    // Shared Smooth 1:1 Draggable Floating Pen Dock
+                    if (activeUiState.settings.showFloatingPenDock) {
+                        FloatingPenDock(
+                            presets = activeUiState.presets,
+                            activePresetId = activeUiState.toolState.activePresetId,
+                            persistedOrientation = activeUiState.settings.floatingDockOrientation,
+                            initialNormX = activeUiState.settings.floatingDockNormX,
+                            initialNormY = activeUiState.settings.floatingDockNormY,
+                            containerWidthPx = containerWidthPx,
+                            containerHeightPx = containerHeightPx,
+                            safeInsetTopPx = statusTopPx,
+                            safeInsetBottomPx = navBottomPx,
+                            safeInsetLeftPx = 0f,
+                            safeInsetRightPx = 0f,
+                            onSelectPreset = activeViewModel::selectPreset,
+                            onEditPreset = activeViewModel::startEditPreset,
+                            onAddPreset = activeViewModel::startCreatePreset,
+                            onDockStateCommitted = activeViewModel::commitFloatingDockState,
+                        )
+                    }
+                }
             }
 
             // Shared StarNote-Style Floating Layers Panel (targets focused pane)
@@ -1103,7 +1157,99 @@ fun WorkspaceScreen(
                         .zIndex(10f),
                 )
             }
+
+            // Phase 6: Draggable translucent Study Timer Pill
+            if (timerState.isVisible) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    Box(modifier = Modifier.fillMaxSize().zIndex(13f)) {
+                        StudyTimerPill(
+                            state = timerState,
+                            containerWidthPx = containerWidthPx,
+                            containerHeightPx = containerHeightPx,
+                            onTogglePlayPause = {
+                                timerState = timerState.copy(
+                                    isRunning = !timerState.isRunning,
+                                    hasCompleted = false,
+                                )
+                            },
+                            onReset = { timerState = timerState.reset() },
+                            onConfigure = { showTimerSetupDialog = true },
+                            onDismiss = { timerState = timerState.copy(isVisible = false, isRunning = false) },
+                        )
+                    }
+                }
+            }
+
+            // Phase 6: Tiny translucent corner Exit Focus pill when in Fullscreen Focus Mode
+            if (isFullscreenFocus) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .statusBarsPadding()
+                        .padding(top = 10.dp, end = 12.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .clickable { isFullscreenFocus = false }
+                        .zIndex(14f),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.78f),
+                    tonalElevation = 4.dp,
+                    shadowElevation = 4.dp,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "Exit Focus",
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.tool_exit_fullscreen),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+            }
         }
+    }
+
+    if (showTimerSetupDialog) {
+        StudyTimerSetupDialog(
+            initialState = timerState,
+            onStartTimer = { started ->
+                timerState = started
+                showTimerSetupDialog = false
+            },
+            onDismiss = { showTimerSetupDialog = false },
+        )
+    }
+
+    if (showCustomizeToolbarDialog) {
+        CustomizeToolbarDialog(
+            visibleShortcuts = activeUiState.settings.visibleToolbarShortcuts,
+            onToggleShortcut = activeViewModel::toggleToolbarShortcut,
+            onResetDefaults = activeViewModel::resetToolbarShortcuts,
+            onDismiss = { showCustomizeToolbarDialog = false },
+        )
+    }
+
+    if (showPinSetupForLock) {
+        com.bodybth.notelab.feature.security.PinLockDialog(
+            mode = com.bodybth.notelab.feature.security.PinDialogMode.SETUP_NEW,
+            storedPinHash = activeUiState.settings.pinHash,
+            biometricAvailable = false,
+            title = androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.lock_title_setup),
+            subtitle = androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.lock_subtitle_verify),
+            onPinSaved = { hash ->
+                activeViewModel.savePinHash(hash)
+                activeViewModel.setCurrentDocumentLocked(true)
+                showPinSetupForLock = false
+            },
+            onDismiss = { showPinSetupForLock = false },
+        )
     }
 
     // Root Scaffold respecting Toolbar Edge + Top Document Tabs Bar
@@ -1510,6 +1656,7 @@ private fun EditorPaneHost(
     onCancelCrop: () -> Unit,
     onFallbackToRegionSelect: () -> Unit,
     onPasteSystemText: () -> Unit,
+    onToggleFullscreenFocus: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -1522,6 +1669,7 @@ private fun EditorPaneHost(
     val latestOnOpenTextEditor by rememberUpdatedState(onOpenTextEditor)
     val latestOnOpenStickyNote by rememberUpdatedState(onOpenStickyNote)
     val latestOnFallbackToRegionSelect by rememberUpdatedState(onFallbackToRegionSelect)
+    val latestOnToggleFullscreen by rememberUpdatedState(onToggleFullscreenFocus)
 
     // Strict Tab Virtualization: flush WAL/snapshot & release ALL tiles/bitmaps on pane dispose
     DisposableEffect(pane, documentId) {
@@ -1712,6 +1860,39 @@ private fun EditorPaneHost(
 
                             override fun onPdfPageHasNoSelectableText() {
                                 latestOnFallbackToRegionSelect()
+                            }
+
+                            override fun onTwoFingerTap() {
+                                when (viewModel.uiState.value.settings.twoFingerTapAction) {
+                                    com.bodybth.notelab.core.model.TwoFingerTapAction.UNDO -> this@apply.undo()
+                                    com.bodybth.notelab.core.model.TwoFingerTapAction.REDO -> this@apply.redo()
+                                    com.bodybth.notelab.core.model.TwoFingerTapAction.TOGGLE_HAND_MODE -> {
+                                        val cur = viewModel.uiState.value.toolState.toolType
+                                        viewModel.onToolTapped(if (cur == ToolType.HAND) ToolType.PEN else ToolType.HAND)
+                                    }
+                                    com.bodybth.notelab.core.model.TwoFingerTapAction.DISABLED -> Unit
+                                }
+                            }
+
+                            override fun onThreeFingerTap() {
+                                when (viewModel.uiState.value.settings.threeFingerTapAction) {
+                                    com.bodybth.notelab.core.model.ThreeFingerTapAction.REDO -> this@apply.redo()
+                                    com.bodybth.notelab.core.model.ThreeFingerTapAction.TOGGLE_WRIST_GUARD ->
+                                        viewModel.toggleWristGuard()
+                                    com.bodybth.notelab.core.model.ThreeFingerTapAction.TOGGLE_FULLSCREEN ->
+                                        latestOnToggleFullscreen()
+                                    com.bodybth.notelab.core.model.ThreeFingerTapAction.DISABLED -> Unit
+                                }
+                            }
+
+                            override fun onHandDoubleTap() {
+                                when (viewModel.uiState.value.settings.handDoubleTapAction) {
+                                    com.bodybth.notelab.core.model.HandDoubleTapAction.FIT_PAGE_WIDTH ->
+                                        this@apply.fitCurrentPageToWidth()
+                                    com.bodybth.notelab.core.model.HandDoubleTapAction.RESET_ZOOM_100 ->
+                                        this@apply.resetZoomTo100()
+                                    com.bodybth.notelab.core.model.HandDoubleTapAction.DISABLED -> Unit
+                                }
                             }
 
                             override fun onPaneFocused() {

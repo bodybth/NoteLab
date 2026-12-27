@@ -32,6 +32,9 @@ import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DashboardCustomize
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Gesture
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Speed
@@ -42,6 +45,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -69,23 +73,34 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import com.bodybth.notelab.R
 import com.bodybth.notelab.core.engine.MemorySnapshot
+import com.bodybth.notelab.core.model.AppLanguage
 import com.bodybth.notelab.core.model.DockEdge
+import com.bodybth.notelab.core.model.HandDoubleTapAction
 import com.bodybth.notelab.core.model.PageTemplateType
 import com.bodybth.notelab.core.model.PaperSize
 import com.bodybth.notelab.core.model.PaperTint
 import com.bodybth.notelab.core.model.PdfRenderQuality
 import com.bodybth.notelab.core.model.TemplateSpacing
+import com.bodybth.notelab.core.model.ThreeFingerTapAction
+import com.bodybth.notelab.core.model.ToolbarShortcut
+import com.bodybth.notelab.core.model.TwoFingerTapAction
 import com.bodybth.notelab.core.model.UserSettings
 import com.bodybth.notelab.core.model.WristGuardEdge
+import com.bodybth.notelab.core.security.BiometricUnlockHelper
 import com.bodybth.notelab.core.storage.backup.BackupInspection
 import com.bodybth.notelab.core.storage.backup.BackupProgress
 import com.bodybth.notelab.core.storage.backup.LocalBackupEngine
 import com.bodybth.notelab.core.storage.backup.LocalBackupManager
 import com.bodybth.notelab.core.storage.backup.RestoreMode
+import com.bodybth.notelab.feature.security.PinDialogMode
+import com.bodybth.notelab.feature.security.PinLockDialog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -95,14 +110,17 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 private enum class SettingsSection(
-    val title: String,
+    val titleRes: Int,
     val icon: ImageVector,
 ) {
-    TOUCH_STYLUS("Touch & Stylus", Icons.Filled.TouchApp),
-    TOOLBAR_LAYOUT("Toolbar & Layout", Icons.Filled.DashboardCustomize),
-    DOCUMENT("Document", Icons.Filled.Description),
-    LOCAL_BACKUP("Local Backup", Icons.Filled.Backup),
-    PERFORMANCE_DEBUG("Performance & Debug", Icons.Filled.Speed),
+    TOUCH_STYLUS(R.string.settings_section_touch, Icons.Filled.TouchApp),
+    GESTURES_SHORTCUTS(R.string.settings_section_gestures, Icons.Filled.Gesture),
+    TOOLBAR_LAYOUT(R.string.settings_section_tools, Icons.Filled.DashboardCustomize),
+    DOCUMENT(R.string.settings_section_document, Icons.Filled.Description),
+    PRIVACY_SECURITY(R.string.settings_section_security, Icons.Filled.Lock),
+    LANGUAGE(R.string.settings_section_language, Icons.Filled.Language),
+    LOCAL_BACKUP(R.string.settings_section_backup, Icons.Filled.Backup),
+    PERFORMANCE_DEBUG(R.string.settings_section_perf, Icons.Filled.Speed),
 }
 
 /**
@@ -134,6 +152,8 @@ fun SettingsScreen(
     var pendingRestoreUri by remember { mutableStateOf<Uri?>(null) }
     var pendingRestoreInspection by remember { mutableStateOf<BackupInspection?>(null) }
     var selectedRestoreMode by remember { mutableStateOf(RestoreMode.MERGE) }
+    var pinDialogMode by remember { mutableStateOf<PinDialogMode?>(null) }
+    var pendingDisablePinVerify by remember { mutableStateOf(false) }
 
     val createBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/zip"),
@@ -213,11 +233,11 @@ fun SettingsScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = "Settings",
+                    text = stringResource(R.string.settings_title),
                     style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
                 )
                 IconButton(onClick = onClose) {
-                    Icon(Icons.Filled.Close, contentDescription = "Close Settings")
+                    Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.action_close))
                 }
             }
             HorizontalDivider()
@@ -249,6 +269,18 @@ fun SettingsScreen(
                             backupProgress = null
                             backupStatusMessage = "Operation cancelled"
                         },
+                        onRequestSetPin = {
+                            pendingDisablePinVerify = false
+                            pinDialogMode = PinDialogMode.SETUP_NEW
+                        },
+                        onRequestChangePin = {
+                            pendingDisablePinVerify = false
+                            pinDialogMode = PinDialogMode.CHANGE_PIN
+                        },
+                        onRequestDisablePin = {
+                            pendingDisablePinVerify = true
+                            pinDialogMode = PinDialogMode.VERIFY_UNLOCK
+                        },
                         onRunStressTest = onRunStressTest,
                         onClearTileCache = onClearTileCache,
                     )
@@ -260,6 +292,7 @@ fun SettingsScreen(
                             modifier = Modifier
                                 .width(220.dp)
                                 .fillMaxHeight()
+                                .verticalScroll(rememberScrollState())
                                 .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
                                 .padding(10.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -290,7 +323,7 @@ fun SettingsScreen(
                                         modifier = Modifier.size(20.dp),
                                     )
                                     Text(
-                                        text = section.title,
+                                        text = stringResource(section.titleRes),
                                         style = MaterialTheme.typography.bodyMedium.copy(
                                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                         ),
@@ -326,7 +359,7 @@ fun SettingsScreen(
                                 Tab(
                                     selected = section == activeSection,
                                     onClick = { activeSection = section },
-                                    text = { Text(section.title) },
+                                    text = { Text(stringResource(section.titleRes)) },
                                 )
                             }
                         }
@@ -495,8 +528,39 @@ fun SettingsScreen(
                         pendingRestoreInspection = null
                     },
                 ) {
-                    Text("Cancel")
+                    Text(stringResource(R.string.action_cancel))
                 }
+            },
+        )
+    }
+
+    pinDialogMode?.let { activePinMode ->
+        PinLockDialog(
+            mode = activePinMode,
+            storedPinHash = settings.pinHash,
+            biometricAvailable = false,
+            title = when {
+                pendingDisablePinVerify -> stringResource(R.string.lock_disable_pin)
+                activePinMode == PinDialogMode.SETUP_NEW -> stringResource(R.string.lock_title_setup)
+                activePinMode == PinDialogMode.CHANGE_PIN -> stringResource(R.string.lock_title_change)
+                else -> stringResource(R.string.lock_title_unlock)
+            },
+            subtitle = stringResource(R.string.lock_subtitle_verify),
+            onUnlocked = {
+                if (pendingDisablePinVerify) {
+                    onUpdateSettings { it.copy(pinHash = null) }
+                }
+                pendingDisablePinVerify = false
+                pinDialogMode = null
+            },
+            onPinSaved = { newHash ->
+                onUpdateSettings { it.copy(pinHash = newHash) }
+                pendingDisablePinVerify = false
+                pinDialogMode = null
+            },
+            onDismiss = {
+                pendingDisablePinVerify = false
+                pinDialogMode = null
             },
         )
     }
@@ -518,19 +582,244 @@ private fun SettingsDetailPane(
     onCreateBackup: () -> Unit,
     onRestoreBackup: () -> Unit,
     onCancelBackupJob: () -> Unit,
+    onRequestSetPin: () -> Unit,
+    onRequestChangePin: () -> Unit,
+    onRequestDisablePin: () -> Unit,
     onRunStressTest: (() -> Unit)?,
     onClearTileCache: (() -> Unit)?,
 ) {
+    val context = LocalContext.current
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Text(
-            text = section.title,
+            text = stringResource(section.titleRes),
             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
         )
 
         when (section) {
+            SettingsSection.GESTURES_SHORTCUTS -> {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = stringResource(R.string.gesture_two_finger_tap),
+                        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        TwoFingerTapAction.entries.forEach { action ->
+                            val labelRes = when (action) {
+                                TwoFingerTapAction.UNDO -> R.string.gesture_action_undo
+                                TwoFingerTapAction.REDO -> R.string.gesture_action_redo
+                                TwoFingerTapAction.TOGGLE_HAND_MODE -> R.string.gesture_action_hand
+                                TwoFingerTapAction.DISABLED -> R.string.gesture_action_disabled
+                            }
+                            FilterChip(
+                                selected = settings.twoFingerTapAction == action,
+                                onClick = { onUpdateSettings { it.copy(twoFingerTapAction = action) } },
+                                label = { Text(stringResource(labelRes)) },
+                            )
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = stringResource(R.string.gesture_three_finger_tap),
+                        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        ThreeFingerTapAction.entries.forEach { action ->
+                            val labelRes = when (action) {
+                                ThreeFingerTapAction.REDO -> R.string.gesture_action_redo
+                                ThreeFingerTapAction.TOGGLE_WRIST_GUARD -> R.string.gesture_action_wrist_guard
+                                ThreeFingerTapAction.TOGGLE_FULLSCREEN -> R.string.gesture_action_fullscreen
+                                ThreeFingerTapAction.DISABLED -> R.string.gesture_action_disabled
+                            }
+                            FilterChip(
+                                selected = settings.threeFingerTapAction == action,
+                                onClick = { onUpdateSettings { it.copy(threeFingerTapAction = action) } },
+                                label = { Text(stringResource(labelRes)) },
+                            )
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = stringResource(R.string.gesture_hand_double_tap),
+                        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        HandDoubleTapAction.entries.forEach { action ->
+                            val labelRes = when (action) {
+                                HandDoubleTapAction.FIT_PAGE_WIDTH -> R.string.gesture_action_fit_width
+                                HandDoubleTapAction.RESET_ZOOM_100 -> R.string.gesture_action_reset_zoom
+                                HandDoubleTapAction.DISABLED -> R.string.gesture_action_disabled
+                            }
+                            FilterChip(
+                                selected = settings.handDoubleTapAction == action,
+                                onClick = { onUpdateSettings { it.copy(handDoubleTapAction = action) } },
+                                label = { Text(stringResource(labelRes)) },
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider()
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = stringResource(R.string.tool_customize_toolbar),
+                        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                    )
+                    ToolbarShortcut.entries.forEach { shortcut ->
+                        val labelRes = when (shortcut) {
+                            ToolbarShortcut.SHAPES -> R.string.tool_shapes
+                            ToolbarShortcut.TEXT -> R.string.tool_text
+                            ToolbarShortcut.PDF_SELECT -> R.string.tool_pdf_select
+                            ToolbarShortcut.LASER -> R.string.tool_laser
+                            ToolbarShortcut.INSERT_IMAGE -> R.string.tool_insert_image
+                            ToolbarShortcut.ZOOM_LOCK -> R.string.tool_zoom_lock
+                            ToolbarShortcut.WRIST_GUARD -> R.string.tool_wrist_guard
+                            ToolbarShortcut.TIMER -> R.string.tool_timer
+                            ToolbarShortcut.FULLSCREEN_FOCUS -> R.string.tool_fullscreen
+                        }
+                        val checked = shortcut in settings.visibleToolbarShortcuts
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    onUpdateSettings { cur ->
+                                        val next = if (shortcut in cur.visibleToolbarShortcuts) {
+                                            cur.visibleToolbarShortcuts - shortcut
+                                        } else {
+                                            cur.visibleToolbarShortcuts + shortcut
+                                        }
+                                        cur.copy(visibleToolbarShortcuts = next)
+                                    }
+                                }
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = { isChecked ->
+                                    onUpdateSettings { cur ->
+                                        val next = if (isChecked) {
+                                            cur.visibleToolbarShortcuts + shortcut
+                                        } else {
+                                            cur.visibleToolbarShortcuts - shortcut
+                                        }
+                                        cur.copy(visibleToolbarShortcuts = next)
+                                    }
+                                },
+                            )
+                            Text(stringResource(labelRes), style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
+            }
+
+            SettingsSection.PRIVACY_SECURITY -> {
+                val hasPin = !settings.pinHash.isNullOrBlank()
+                val biometricCapable = remember(context) { BiometricUnlockHelper.canUseBiometrics(context) }
+
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    ),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = if (hasPin) {
+                                stringResource(R.string.lock_status_enabled)
+                            } else {
+                                stringResource(R.string.lock_status_disabled)
+                            },
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (!hasPin) {
+                                Button(onClick = onRequestSetPin) {
+                                    Text(stringResource(R.string.lock_set_pin))
+                                }
+                            } else {
+                                Button(onClick = onRequestChangePin) {
+                                    Text(stringResource(R.string.lock_change_pin))
+                                }
+                                OutlinedButton(onClick = onRequestDisablePin) {
+                                    Text(stringResource(R.string.lock_disable_pin))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                SettingToggleRow(
+                    title = stringResource(R.string.lock_biometric),
+                    subtitle = if (biometricCapable) {
+                        "Use enrolled fingerprint or face unlock alongside your PIN."
+                    } else {
+                        "No biometric hardware enrolled on this device — PIN pad will be used automatically."
+                    },
+                    checked = settings.biometricUnlockEnabled && biometricCapable,
+                    onCheckedChange = { enabled ->
+                        if (biometricCapable) {
+                            onUpdateSettings { it.copy(biometricUnlockEnabled = enabled) }
+                        }
+                    },
+                )
+
+                SettingToggleRow(
+                    title = stringResource(R.string.lock_auto_relock),
+                    subtitle = "Automatically relock protected notes whenever NoteLab moves to the background.",
+                    checked = settings.autoRelockOnBackground,
+                    onCheckedChange = { enabled ->
+                        onUpdateSettings { it.copy(autoRelockOnBackground = enabled) }
+                    },
+                )
+            }
+
+            SettingsSection.LANGUAGE -> {
+                Text(
+                    text = stringResource(R.string.language_subtitle),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    AppLanguage.entries.forEach { lang ->
+                        val labelRes = when (lang) {
+                            AppLanguage.SYSTEM -> R.string.language_system
+                            AppLanguage.ENGLISH -> R.string.language_english
+                            AppLanguage.ARABIC -> R.string.language_arabic
+                        }
+                        FilterChip(
+                            selected = settings.appLanguage == lang,
+                            onClick = { onUpdateSettings { it.copy(appLanguage = lang) } },
+                            label = { Text(stringResource(labelRes)) },
+                        )
+                    }
+                }
+            }
+
             SettingsSection.TOUCH_STYLUS -> {
                 SettingSliderRow(
                     title = "Anti-Palm-Jump Grace Window",
@@ -901,6 +1190,15 @@ private fun SettingsDetailPane(
                         )
                     }
                 }
+
+                SettingToggleRow(
+                    title = stringResource(R.string.perf_front_buffered_title),
+                    subtitle = stringResource(R.string.perf_front_buffered_subtitle),
+                    checked = settings.useFrontBufferedRenderer,
+                    onCheckedChange = { enabled ->
+                        onUpdateSettings { it.copy(useFrontBufferedRenderer = enabled) }
+                    },
+                )
 
                 Card(
                     colors = CardDefaults.cardColors(

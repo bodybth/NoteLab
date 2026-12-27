@@ -236,6 +236,21 @@ class LibraryViewModel(
         }
     }
 
+    fun setDocumentLocked(documentId: String, locked: Boolean) {
+        viewModelScope.launch {
+            noteRepository.setDocumentLocked(documentId, locked)
+            _uiState.update {
+                it.copy(statusMessage = if (locked) "Document locked" else "Document unlocked")
+            }
+        }
+    }
+
+    fun savePinHash(pinHash: String) {
+        viewModelScope.launch {
+            preferencesRepository.updateSettings { it.copy(pinHash = pinHash) }
+        }
+    }
+
     // ---- Folder CRUD ----
 
     fun createFolder(name: String, parentFolderId: String?, colorArgb: Int) {

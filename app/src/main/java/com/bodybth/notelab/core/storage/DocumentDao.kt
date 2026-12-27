@@ -43,6 +43,9 @@ interface DocumentDao {
     @Query("UPDATE documents SET isFavorite = :isFavorite, updatedAt = :updatedAt WHERE id = :documentId")
     suspend fun updateFavorite(documentId: String, isFavorite: Boolean, updatedAt: Long)
 
+    @Query("UPDATE documents SET isLocked = :isLocked, updatedAt = :updatedAt WHERE id = :documentId")
+    suspend fun updateLocked(documentId: String, isLocked: Boolean, updatedAt: Long)
+
     @Query("UPDATE documents SET folderId = :folderId, updatedAt = :updatedAt WHERE id = :documentId")
     suspend fun moveToFolder(documentId: String, folderId: String?, updatedAt: Long)
 

@@ -137,6 +137,7 @@ data class Document(
     val browsingMode: BrowsingMode = BrowsingMode.VERTICAL_CONTINUOUS,
     val smartDarkMode: Boolean = false,
     val isFavorite: Boolean = false,
+    val isLocked: Boolean = false,
     val defaultTemplateType: PageTemplateType = PageTemplateType.BLANK,
     val defaultPaperTint: PaperTint = PaperTint.PURE_WHITE,
     val defaultTemplateSpacing: TemplateSpacing = TemplateSpacing.MEDIUM,

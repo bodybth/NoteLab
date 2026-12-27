@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Dock
 import androidx.compose.material.icons.filled.Flare
+import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.HighlightAlt
 import androidx.compose.material.icons.filled.IosShare
@@ -60,10 +61,14 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Tab
 import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VerticalSplit
 import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material.icons.filled.ViewCarousel
 import androidx.compose.material.icons.filled.ViewColumn
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -71,6 +76,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -82,13 +88,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import com.bodybth.notelab.R
 import com.bodybth.notelab.core.model.BrowsingMode
 import com.bodybth.notelab.core.model.DockEdge
 import com.bodybth.notelab.core.model.ToolType
+import com.bodybth.notelab.core.model.ToolbarShortcut
 
 /**
  * Always-visible, StarNote-inspired Main Toolbar supporting Top, Bottom, Left, and Right docking.
@@ -148,6 +157,14 @@ fun MainToolbar(
     onSelectBrowsingMode: (BrowsingMode) -> Unit,
     onToggleSmartDarkMode: () -> Unit,
     onOpenExport: () -> Unit,
+    visibleShortcuts: Set<ToolbarShortcut> = ToolbarShortcut.defaultVisible(),
+    isDocumentLocked: Boolean = false,
+    isTimerVisible: Boolean = false,
+    isFullscreenFocus: Boolean = false,
+    onToggleTimer: () -> Unit = {},
+    onToggleFullscreenFocus: () -> Unit = {},
+    onOpenCustomizeToolbar: () -> Unit = {},
+    onToggleDocumentLock: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val isHorizontal = dockEdge == DockEdge.TOP || dockEdge == DockEdge.BOTTOM
@@ -367,11 +384,57 @@ fun MainToolbar(
                     )
                 }
                 DropdownMenuItem(
-                    text = { Text("Export / Share to PdfLab") },
+                    text = { Text(stringResource(R.string.menu_export_pdf)) },
                     leadingIcon = { Icon(Icons.Filled.IosShare, contentDescription = null) },
                     onClick = {
                         moreMenuExpanded = false
                         onOpenExport()
+                    },
+                )
+                HorizontalDivider()
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.tool_timer)) },
+                    leadingIcon = { Icon(Icons.Filled.Timer, contentDescription = null) },
+                    onClick = {
+                        moreMenuExpanded = false
+                        onToggleTimer()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.tool_fullscreen)) },
+                    leadingIcon = { Icon(Icons.Filled.Fullscreen, contentDescription = null) },
+                    onClick = {
+                        moreMenuExpanded = false
+                        onToggleFullscreenFocus()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.tool_customize_toolbar)) },
+                    leadingIcon = { Icon(Icons.Filled.Tune, contentDescription = null) },
+                    onClick = {
+                        moreMenuExpanded = false
+                        onOpenCustomizeToolbar()
+                    },
+                )
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            if (isDocumentLocked) {
+                                stringResource(R.string.action_unlock_doc)
+                            } else {
+                                stringResource(R.string.action_lock)
+                            },
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            if (isDocumentLocked) Icons.Filled.LockOpen else Icons.Filled.Lock,
+                            contentDescription = null,
+                        )
+                    },
+                    onClick = {
+                        moreMenuExpanded = false
+                        onToggleDocumentLock()
                     },
                 )
             }
@@ -455,6 +518,7 @@ fun MainToolbar(
                     ToolbarDividerVertical()
                     ToolModeButtons(
                         toolState = toolState,
+                        visibleShortcuts = visibleShortcuts,
                         onToolTap = onToolTap,
                     )
                     ToolbarDividerVertical()
@@ -467,6 +531,9 @@ fun MainToolbar(
                         zoomLocked = toolState.zoomLocked,
                         wristGuardEnabled = wristGuardEnabled,
                         floatingDockVisible = floatingDockVisible,
+                        isTimerVisible = isTimerVisible,
+                        isFullscreenFocus = isFullscreenFocus,
+                        visibleShortcuts = visibleShortcuts,
                         insertMenuButton = insertMenuAnchor,
                         onTogglePdfSearch = onTogglePdfSearch,
                         onToggleTabBar = onToggleTabBar,
@@ -475,6 +542,8 @@ fun MainToolbar(
                         onToggleZoomLock = onToggleZoomLock,
                         onToggleWristGuard = onToggleWristGuard,
                         onToggleFloatingDock = onToggleFloatingDock,
+                        onToggleTimer = onToggleTimer,
+                        onToggleFullscreenFocus = onToggleFullscreenFocus,
                         onOpenSettings = onOpenSettings,
                         moreMenuButton = moreMenuAnchor,
                     )
@@ -503,7 +572,7 @@ fun MainToolbar(
                 ) {
                     ToolbarIconButton(
                         icon = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Back",
+                        contentDescription = stringResource(R.string.action_back),
                         onClick = onBack,
                     )
                     if (isMultiPageDocument) {
@@ -525,19 +594,20 @@ fun MainToolbar(
                     ToolbarDividerHorizontal()
                     ToolbarIconButton(
                         icon = Icons.AutoMirrored.Filled.Undo,
-                        contentDescription = "Undo",
+                        contentDescription = stringResource(R.string.tool_undo),
                         enabled = canUndo,
                         onClick = onUndo,
                     )
                     ToolbarIconButton(
                         icon = Icons.AutoMirrored.Filled.Redo,
-                        contentDescription = "Redo",
+                        contentDescription = stringResource(R.string.tool_redo),
                         enabled = canRedo,
                         onClick = onRedo,
                     )
                     ToolbarDividerHorizontal()
                     ToolModeButtons(
                         toolState = toolState,
+                        visibleShortcuts = visibleShortcuts,
                         onToolTap = onToolTap,
                     )
                     ToolbarDividerHorizontal()
@@ -550,6 +620,9 @@ fun MainToolbar(
                         zoomLocked = toolState.zoomLocked,
                         wristGuardEnabled = wristGuardEnabled,
                         floatingDockVisible = floatingDockVisible,
+                        isTimerVisible = isTimerVisible,
+                        isFullscreenFocus = isFullscreenFocus,
+                        visibleShortcuts = visibleShortcuts,
                         insertMenuButton = insertMenuAnchor,
                         onTogglePdfSearch = onTogglePdfSearch,
                         onToggleTabBar = onToggleTabBar,
@@ -558,6 +631,8 @@ fun MainToolbar(
                         onToggleZoomLock = onToggleZoomLock,
                         onToggleWristGuard = onToggleWristGuard,
                         onToggleFloatingDock = onToggleFloatingDock,
+                        onToggleTimer = onToggleTimer,
+                        onToggleFullscreenFocus = onToggleFullscreenFocus,
                         onOpenSettings = onOpenSettings,
                         moreMenuButton = moreMenuAnchor,
                     )
@@ -595,70 +670,79 @@ private fun ToolbarDividerHorizontal() {
 @Composable
 private fun ToolModeButtons(
     toolState: ActiveToolState,
+    visibleShortcuts: Set<ToolbarShortcut>,
     onToolTap: (ToolType) -> Unit,
 ) {
     ToolbarIconButton(
         icon = Icons.Filled.Create,
-        contentDescription = "Pen",
+        contentDescription = stringResource(R.string.tool_pen),
         selected = toolState.toolType == ToolType.PEN,
         accentDotColor = Color(toolState.penConfig.colorArgb),
         onClick = { onToolTap(ToolType.PEN) },
     )
     ToolbarIconButton(
         icon = Icons.Filled.Brush,
-        contentDescription = "Pencil",
+        contentDescription = stringResource(R.string.tool_pencil),
         selected = toolState.toolType == ToolType.PENCIL,
         accentDotColor = Color(toolState.pencilConfig.colorArgb),
         onClick = { onToolTap(ToolType.PENCIL) },
     )
     ToolbarIconButton(
         icon = Icons.Filled.BorderColor,
-        contentDescription = "Highlighter",
+        contentDescription = stringResource(R.string.tool_highlighter),
         selected = toolState.toolType == ToolType.HIGHLIGHTER,
         accentDotColor = Color(toolState.highlighterConfig.colorArgb),
         onClick = { onToolTap(ToolType.HIGHLIGHTER) },
     )
     ToolbarIconButton(
         icon = Icons.Filled.AutoFixNormal,
-        contentDescription = "Eraser",
+        contentDescription = stringResource(R.string.tool_eraser),
         selected = toolState.toolType == ToolType.ERASER,
         onClick = { onToolTap(ToolType.ERASER) },
     )
-    ToolbarIconButton(
-        icon = Icons.Filled.Category,
-        contentDescription = "Shapes",
-        selected = toolState.toolType == ToolType.SHAPES,
-        accentDotColor = Color(toolState.shapeColorArgb),
-        onClick = { onToolTap(ToolType.SHAPES) },
-    )
-    ToolbarIconButton(
-        icon = Icons.Filled.TextFields,
-        contentDescription = "Text Box",
-        selected = toolState.toolType == ToolType.TEXT,
-        onClick = { onToolTap(ToolType.TEXT) },
-    )
+    if (ToolbarShortcut.SHAPES in visibleShortcuts) {
+        ToolbarIconButton(
+            icon = Icons.Filled.Category,
+            contentDescription = stringResource(R.string.tool_shapes),
+            selected = toolState.toolType == ToolType.SHAPES,
+            accentDotColor = Color(toolState.shapeColorArgb),
+            onClick = { onToolTap(ToolType.SHAPES) },
+        )
+    }
+    if (ToolbarShortcut.TEXT in visibleShortcuts) {
+        ToolbarIconButton(
+            icon = Icons.Filled.TextFields,
+            contentDescription = stringResource(R.string.tool_text),
+            selected = toolState.toolType == ToolType.TEXT,
+            onClick = { onToolTap(ToolType.TEXT) },
+        )
+    }
     ToolbarIconButton(
         icon = Icons.Filled.HighlightAlt,
-        contentDescription = "Lasso",
+        contentDescription = stringResource(R.string.tool_lasso),
         selected = toolState.toolType == ToolType.LASSO,
         onClick = { onToolTap(ToolType.LASSO) },
     )
-    ToolbarIconButton(
-        icon = Icons.Filled.SelectAll,
-        contentDescription = "PDF Select",
-        selected = toolState.toolType == ToolType.PDF_SELECT,
-        onClick = { onToolTap(ToolType.PDF_SELECT) },
-    )
-    ToolbarIconButton(
-        icon = Icons.Filled.Flare,
-        contentDescription = "Laser Pointer",
-        selected = toolState.toolType == ToolType.LASER,
-        accentDotColor = Color(toolState.laserColorArgb),
-        onClick = { onToolTap(ToolType.LASER) },
-    )
+    if (ToolbarShortcut.PDF_SELECT in visibleShortcuts) {
+        ToolbarIconButton(
+            icon = Icons.Filled.SelectAll,
+            contentDescription = stringResource(R.string.tool_pdf_select),
+            selected = toolState.toolType == ToolType.PDF_SELECT,
+            onClick = { onToolTap(ToolType.PDF_SELECT) },
+        )
+    }
+    if (ToolbarShortcut.LASER in visibleShortcuts) {
+        ToolbarIconButton(
+            icon = Icons.Filled.Flare,
+            contentDescription = stringResource(R.string.tool_laser),
+            selected = toolState.toolType == ToolType.LASER,
+            accentDotColor = Color(toolState.laserColorArgb),
+            onClick = { onToolTap(ToolType.LASER) },
+        )
+    }
     ToolbarIconButton(
         icon = Icons.Filled.PanTool,
-        contentDescription = "Hand Mode",
+        contentDescription = stringResource(R.string.tool_hand),
         selected = toolState.toolType == ToolType.HAND,
         onClick = { onToolTap(ToolType.HAND) },
     )
@@ -674,6 +758,9 @@ private fun UtilityButtons(
     zoomLocked: Boolean,
     wristGuardEnabled: Boolean,
     floatingDockVisible: Boolean,
+    isTimerVisible: Boolean,
+    isFullscreenFocus: Boolean,
+    visibleShortcuts: Set<ToolbarShortcut>,
     insertMenuButton: @Composable () -> Unit,
     onTogglePdfSearch: () -> Unit,
     onToggleTabBar: () -> Unit,
@@ -682,51 +769,75 @@ private fun UtilityButtons(
     onToggleZoomLock: () -> Unit,
     onToggleWristGuard: () -> Unit,
     onToggleFloatingDock: () -> Unit,
+    onToggleTimer: () -> Unit,
+    onToggleFullscreenFocus: () -> Unit,
     onOpenSettings: () -> Unit,
     moreMenuButton: @Composable () -> Unit,
 ) {
-    insertMenuButton()
+    if (ToolbarShortcut.INSERT_IMAGE in visibleShortcuts) {
+        insertMenuButton()
+    }
     if (isPdfDocument) {
         ToolbarIconButton(
             icon = Icons.Filled.Search,
-            contentDescription = "Search PDF Text",
+            contentDescription = stringResource(R.string.tool_pdf_search),
             selected = searchOpen,
             onClick = onTogglePdfSearch,
         )
     }
     ToolbarIconButton(
         icon = Icons.Filled.Tab,
-        contentDescription = "Open Tabs ($openTabCount)",
+        contentDescription = stringResource(R.string.tool_tabs),
         selected = openTabCount > 1,
         onClick = onToggleTabBar,
     )
     ToolbarIconButton(
         icon = Icons.Filled.VerticalSplit,
-        contentDescription = "Split Screen",
+        contentDescription = stringResource(R.string.tool_split_screen),
         selected = splitScreenEnabled,
         onClick = onToggleSplitScreen,
     )
     ToolbarIconButton(
         icon = Icons.Filled.Layers,
-        contentDescription = "Layers",
+        contentDescription = stringResource(R.string.tool_layers),
         selected = layersPanelOpen,
         onClick = onToggleLayersPanel,
     )
-    ToolbarIconButton(
-        icon = if (zoomLocked) Icons.Filled.Lock else Icons.Filled.LockOpen,
-        contentDescription = "Zoom Lock",
-        selected = zoomLocked,
-        onClick = onToggleZoomLock,
-    )
-    ToolbarIconButton(
-        icon = Icons.Filled.Shield,
-        contentDescription = "Wrist Guard",
-        selected = wristGuardEnabled,
-        onClick = onToggleWristGuard,
-    )
+    if (ToolbarShortcut.ZOOM_LOCK in visibleShortcuts) {
+        ToolbarIconButton(
+            icon = if (zoomLocked) Icons.Filled.Lock else Icons.Filled.LockOpen,
+            contentDescription = stringResource(R.string.tool_zoom_lock),
+            selected = zoomLocked,
+            onClick = onToggleZoomLock,
+        )
+    }
+    if (ToolbarShortcut.WRIST_GUARD in visibleShortcuts) {
+        ToolbarIconButton(
+            icon = Icons.Filled.Shield,
+            contentDescription = stringResource(R.string.tool_wrist_guard),
+            selected = wristGuardEnabled,
+            onClick = onToggleWristGuard,
+        )
+    }
+    if (ToolbarShortcut.TIMER in visibleShortcuts) {
+        ToolbarIconButton(
+            icon = Icons.Filled.Timer,
+            contentDescription = stringResource(R.string.tool_timer),
+            selected = isTimerVisible,
+            onClick = onToggleTimer,
+        )
+    }
+    if (ToolbarShortcut.FULLSCREEN_FOCUS in visibleShortcuts) {
+        ToolbarIconButton(
+            icon = Icons.Filled.Fullscreen,
+            contentDescription = stringResource(R.string.tool_fullscreen),
+            selected = isFullscreenFocus,
+            onClick = onToggleFullscreenFocus,
+        )
+    }
     ToolbarIconButton(
         icon = Icons.Filled.Dock,
-        contentDescription = "Toggle Pen Dock",
+        contentDescription = stringResource(R.string.tool_pen_dock),
         selected = floatingDockVisible,
         onClick = onToggleFloatingDock,
     )
@@ -734,8 +845,64 @@ private fun UtilityButtons(
     Spacer(modifier = Modifier.size(2.dp))
     ToolbarIconButton(
         icon = Icons.Filled.Settings,
-        contentDescription = "Settings",
+        contentDescription = stringResource(R.string.menu_settings),
         onClick = onOpenSettings,
+    )
+}
+
+@Composable
+fun CustomizeToolbarDialog(
+    visibleShortcuts: Set<ToolbarShortcut>,
+    onToggleShortcut: (ToolbarShortcut) -> Unit,
+    onResetDefaults: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.tool_customize_toolbar)) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                ToolbarShortcut.entries.forEach { shortcut ->
+                    val labelRes = when (shortcut) {
+                        ToolbarShortcut.SHAPES -> R.string.tool_shapes
+                        ToolbarShortcut.TEXT -> R.string.tool_text
+                        ToolbarShortcut.PDF_SELECT -> R.string.tool_pdf_select
+                        ToolbarShortcut.LASER -> R.string.tool_laser
+                        ToolbarShortcut.INSERT_IMAGE -> R.string.tool_insert_image
+                        ToolbarShortcut.ZOOM_LOCK -> R.string.tool_zoom_lock
+                        ToolbarShortcut.WRIST_GUARD -> R.string.tool_wrist_guard
+                        ToolbarShortcut.TIMER -> R.string.tool_timer
+                        ToolbarShortcut.FULLSCREEN_FOCUS -> R.string.tool_fullscreen
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onToggleShortcut(shortcut) }
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = shortcut in visibleShortcuts,
+                            onCheckedChange = { onToggleShortcut(shortcut) },
+                        )
+                        Text(
+                            text = stringResource(labelRes),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_done)) }
+        },
+        dismissButton = {
+            TextButton(onClick = onResetDefaults) { Text(stringResource(R.string.action_reset)) }
+        },
     )
 }
 

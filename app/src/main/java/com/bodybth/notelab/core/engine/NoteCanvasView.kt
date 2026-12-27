@@ -79,6 +79,9 @@ class NoteCanvasView @JvmOverloads constructor(
         fun onOpenStickyNote(pageId: String, stickyNote: com.bodybth.notelab.core.model.StickyNoteElement) {}
         fun onPdfTextSelectionChanged(pageId: String?, selection: com.bodybth.notelab.core.pdf.PdfTextSelectionRange?) {}
         fun onPdfPageHasNoSelectableText() {}
+        fun onTwoFingerTap() {}
+        fun onThreeFingerTap() {}
+        fun onHandDoubleTap() {}
         fun onPaneFocused() {}
         fun onBlockedByLayerState(message: String) {}
     }
@@ -102,6 +105,8 @@ class NoteCanvasView @JvmOverloads constructor(
     )
 
     private var renderer: CanvasRenderer? = null
+    private var memoryGovernorRef: MemoryGovernor? = null
+    private var useFrontBufferedRenderer: Boolean = false
     private var pdfTileCache: PdfTileCache? = null
     private var pdfController: PdfDocumentController? = null
     private var pdfTextLayoutExtractor: com.bodybth.notelab.core.pdf.PdfTextLayoutExtractor? = null
@@ -502,6 +507,18 @@ class NoteCanvasView @JvmOverloads constructor(
                 notifyLassoSelectionScreenBounds()
                 commitViewportState()
             }
+
+            override fun onTwoFingerTap() {
+                engineListener?.onTwoFingerTap()
+            }
+
+            override fun onThreeFingerTap() {
+                engineListener?.onThreeFingerTap()
+            }
+
+            override fun onHandDoubleTap(screenX: Float, screenY: Float) {
+                engineListener?.onHandDoubleTap()
+            }
         },
     )
 
@@ -512,6 +529,7 @@ class NoteCanvasView @JvmOverloads constructor(
         touchController.guardEdgeBufferPx = 16f * density
         touchController.antiTeleportJumpPx = 110f * density
         touchController.antiTeleportWindowMs = 40L
+        touchController.multiFingerTapSlopPx = 16f * density
     }
 
     fun attachDependencies(
@@ -523,12 +541,14 @@ class NoteCanvasView @JvmOverloads constructor(
         imageBitmapCache: ImageBitmapCache? = null,
         pdfTextLayoutExtractor: com.bodybth.notelab.core.pdf.PdfTextLayoutExtractor? = null,
     ) {
+        this.memoryGovernorRef = memoryGovernor
         this.imageBitmapCache = imageBitmapCache
         this.pdfTextLayoutExtractor = pdfTextLayoutExtractor
         if (renderer == null) {
-            renderer = StandardDualLayerRenderer(
+            renderer = CanvasRendererFactory.create(
                 memoryGovernor = memoryGovernor,
                 imageBitmapCache = imageBitmapCache,
+                useFrontBuffered = useFrontBufferedRenderer,
                 onTileReady = { postInvalidateOnAnimation() },
             )
         }
@@ -775,6 +795,20 @@ class NoteCanvasView @JvmOverloads constructor(
         freeMovementOfPaper = settings.freeMovementOfPaper
         slideToAddNewPage = settings.slideToAddNewPage
         autoAddPageAtBottom = settings.autoAddPageAtBottom
+        if (useFrontBufferedRenderer != settings.useFrontBufferedRenderer) {
+            useFrontBufferedRenderer = settings.useFrontBufferedRenderer
+            val gov = memoryGovernorRef
+            if (gov != null && renderer != null) {
+                renderer?.release()
+                renderer = CanvasRendererFactory.create(
+                    memoryGovernor = gov,
+                    imageBitmapCache = imageBitmapCache,
+                    useFrontBuffered = useFrontBufferedRenderer,
+                    onTileReady = { postInvalidateOnAnimation() },
+                )
+                invalidate()
+            }
+        }
         if (freeChanged && isMultiPageMode) {
             clampMultiPageViewport()
             invalidate()
@@ -786,6 +820,28 @@ class NoteCanvasView @JvmOverloads constructor(
             renderer?.clearCache()
             invalidate()
         }
+    }
+
+    fun fitCurrentPageToWidth() {
+        if (width <= 0 || height <= 0) return
+        if (isMultiPageMode) {
+            jumpToPage(currentActivePageIndex, preserveZoom = false)
+        } else {
+            resetZoomTo100()
+        }
+    }
+
+    fun resetZoomTo100() {
+        if (width <= 0 || height <= 0) return
+        val centerDocX = viewport.screenToWorldX(width * 0.5f)
+        val centerDocY = viewport.screenToWorldY(height * 0.5f)
+        viewport.zoom = 1.0f.coerceIn(minZoom, maxZoom)
+        viewport.viewportX = centerDocX - (width * 0.5f) / viewport.zoom
+        viewport.viewportY = centerDocY - (height * 0.5f) / viewport.zoom
+        if (isMultiPageMode) clampMultiPageViewport()
+        notifyLassoSelectionScreenBounds()
+        commitViewportState()
+        invalidate()
     }
 
     private fun commitExternalElement(pageId: String, element: Element) {
@@ -942,7 +998,7 @@ class NoteCanvasView @JvmOverloads constructor(
      * Layers Panel is open. Caller MUST recycle all returned bitmaps on panel dismiss.
      */
     fun renderCurrentPageLayerThumbnails(sizePx: Int = 96): Map<String, Bitmap> {
-        val stdRenderer = renderer as? StandardDualLayerRenderer ?: return emptyMap()
+        val activeRenderer = renderer ?: return emptyMap()
         val pageId = getCurrentPageId()
         if (pageId.isEmpty()) return emptyMap()
         val layers = getLayersForPage(pageId)
@@ -955,7 +1011,14 @@ class NoteCanvasView @JvmOverloads constructor(
         val darkBg = if (isMultiPageMode) smartDarkMode else canvasBackgroundColor == DARK_CANVAS_BG
         val result = LinkedHashMap<String, Bitmap>(layers.size)
         for (layer in layers) {
-            result[layer.id] = stdRenderer.renderLayerThumbnail(layer, elements, pageBounds, sizePx, darkBg)
+            val bmp = when (activeRenderer) {
+                is StandardDualLayerRenderer -> activeRenderer.renderLayerThumbnail(layer, elements, pageBounds, sizePx, darkBg)
+                is FrontBufferedCanvasRenderer -> activeRenderer.renderLayerThumbnail(layer, elements, pageBounds, sizePx, darkBg)
+                else -> null
+            }
+            if (bmp != null) {
+                result[layer.id] = bmp
+            }
         }
         return result
     }

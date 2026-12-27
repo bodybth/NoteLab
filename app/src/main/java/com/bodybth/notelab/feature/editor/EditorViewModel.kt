@@ -245,6 +245,46 @@ class EditorViewModel(
         }
     }
 
+    fun setCurrentDocumentLocked(locked: Boolean) {
+        val doc = _uiState.value.document ?: return
+        viewModelScope.launch {
+            noteRepository.setDocumentLocked(doc.id, locked)
+            _uiState.update {
+                it.copy(
+                    document = it.document?.copy(isLocked = locked),
+                    statusMessage = if (locked) "Document locked with PIN" else "Document unlocked",
+                )
+            }
+        }
+    }
+
+    fun savePinHash(pinHash: String) {
+        viewModelScope.launch {
+            preferencesRepository.updateSettings { it.copy(pinHash = pinHash) }
+        }
+    }
+
+    fun toggleToolbarShortcut(shortcut: com.bodybth.notelab.core.model.ToolbarShortcut) {
+        viewModelScope.launch {
+            preferencesRepository.updateSettings { cur ->
+                val next = if (shortcut in cur.visibleToolbarShortcuts) {
+                    cur.visibleToolbarShortcuts - shortcut
+                } else {
+                    cur.visibleToolbarShortcuts + shortcut
+                }
+                cur.copy(visibleToolbarShortcuts = next)
+            }
+        }
+    }
+
+    fun resetToolbarShortcuts() {
+        viewModelScope.launch {
+            preferencesRepository.updateSettings {
+                it.copy(visibleToolbarShortcuts = com.bodybth.notelab.core.model.ToolbarShortcut.defaultVisible())
+            }
+        }
+    }
+
     fun selectPreset(preset: PenPreset) {
         _uiState.update { state ->
             val brush = preset.toBrushConfig()

@@ -1,4 +1,157 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">NoteLab</string>
+
+    <!-- Common Actions -->
+    <string name="action_back">Back</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_done">Done</string>
+    <string name="action_save">Save</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_rename">Rename</string>
+    <string name="action_duplicate">Duplicate</string>
+    <string name="action_export">Export</string>
+    <string name="action_share">Share</string>
+    <string name="action_close">Close</string>
+    <string name="action_reset">Reset</string>
+    <string name="action_apply">Apply</string>
+    <string name="action_start">Start</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_next">Next</string>
+    <string name="action_unlock">Unlock</string>
+    <string name="action_lock">Lock Document</string>
+    <string name="action_unlock_doc">Unlock Document</string>
+
+    <!-- Library & Organization -->
+    <string name="library_title">Library</string>
+    <string name="library_all_notes">All Notes</string>
+    <string name="library_favorites">Favorites</string>
+    <string name="library_tags">Tags</string>
+    <string name="library_folders">Folders</string>
+    <string name="library_search_hint">Search notes, folders, tags…</string>
+    <string name="library_new_notebook">New Notebook</string>
+    <string name="library_new_canvas">New Infinite Canvas</string>
+    <string name="library_import_pdf">Import PDF</string>
+    <string name="library_new_folder">New Folder</string>
+    <string name="library_new_tag">New Tag</string>
+    <string name="library_empty_title">No notes here yet</string>
+    <string name="library_empty_subtitle">Tap + to create a Notebook, Infinite Canvas, or import a PDF.</string>
+    <string name="library_mode_canvas">Infinite Canvas</string>
+    <string name="library_mode_notebook">Notebook</string>
+    <string name="library_mode_pdf">PDF</string>
+    <string name="library_pages_count">%1$d pages</string>
+    <string name="library_locked_badge">Locked</string>
+    <string name="library_locked_preview_hidden">Protected with PIN</string>
+    <string name="library_move_to_folder">Move to Folder</string>
+    <string name="library_manage_tags">Manage Tags</string>
+    <string name="library_favorite">Favorite</string>
+    <string name="library_unfavorite">Unfavorite</string>
+    <string name="library_sort_last_modified">Last Modified</string>
+    <string name="library_sort_name">Name (A–Z)</string>
+    <string name="library_sort_created">Date Created</string>
+    <string name="library_sort_type">Type</string>
+
+    <!-- Editor Toolbar & Tools -->
+    <string name="tool_undo">Undo</string>
+    <string name="tool_redo">Redo</string>
+    <string name="tool_pen">Pen</string>
+    <string name="tool_pencil">Pencil</string>
+    <string name="tool_highlighter">Highlighter</string>
+    <string name="tool_eraser">Eraser</string>
+    <string name="tool_eraser_stroke">Stroke Eraser</string>
+    <string name="tool_eraser_partial">Partial Eraser</string>
+    <string name="tool_shapes">Shapes</string>
+    <string name="tool_text">Text Box</string>
+    <string name="tool_lasso">Lasso</string>
+    <string name="tool_pdf_select">PDF Select</string>
+    <string name="tool_pdf_select_text">Select Text</string>
+    <string name="tool_pdf_select_region">Select Region</string>
+    <string name="tool_laser">Laser Pointer</string>
+    <string name="tool_hand">Hand Mode</string>
+    <string name="tool_insert_image">Insert Image</string>
+    <string name="tool_sticky_note">Sticky Note</string>
+    <string name="tool_layers">Layers</string>
+    <string name="tool_zoom_lock">Zoom Lock</string>
+    <string name="tool_wrist_guard">Wrist Guard</string>
+    <string name="tool_pen_dock">Floating Pen Dock</string>
+    <string name="tool_tabs">Document Tabs</string>
+    <string name="tool_split_screen">Split Screen</string>
+    <string name="tool_pdf_search">Search PDF</string>
+    <string name="tool_timer">Study Timer</string>
+    <string name="tool_fullscreen">Fullscreen Focus</string>
+    <string name="tool_exit_fullscreen">Exit Focus</string>
+    <string name="tool_customize_toolbar">Customize Toolbar</string>
+    <string name="tool_more">More</string>
+
+    <!-- Editor Menus & Study Features -->
+    <string name="menu_page_margins">Expand Margins</string>
+    <string name="menu_add_page">Add Page</string>
+    <string name="menu_document_overview">Document Overview</string>
+    <string name="menu_jump_to_page">Jump to Page</string>
+    <string name="menu_change_template">Change Page Template</string>
+    <string name="menu_default_template">New Page Template</string>
+    <string name="menu_deleted_pages">Deleted Pages</string>
+    <string name="menu_smart_dark_mode">Smart Dark Mode</string>
+    <string name="menu_export_pdf">Export PDF / Image</string>
+    <string name="menu_settings">Settings</string>
+
+    <!-- PDF Text Selection Bar -->
+    <string name="pdf_sel_copy">Copy Text</string>
+    <string name="pdf_sel_highlight">Highlight</string>
+    <string name="pdf_sel_underline">Underline</string>
+    <string name="pdf_sel_textbox">To Text Box</string>
+    <string name="pdf_sel_no_text_fallback">No selectable text on this page — switched to Region Select</string>
+
+    <!-- Study Timer -->
+    <string name="timer_title">Study Timer</string>
+    <string name="timer_countdown">Countdown / Pomodoro</string>
+    <string name="timer_stopwatch">Stopwatch</string>
+    <string name="timer_custom_minutes">Custom minutes (1–240)</string>
+    <string name="timer_gentle_alert">Gentle completion alert</string>
+
+    <!-- Document Lock & Privacy -->
+    <string name="lock_title_unlock">Unlock Document</string>
+    <string name="lock_title_setup">Set Document PIN</string>
+    <string name="lock_title_change">Change PIN</string>
+    <string name="lock_subtitle_unlock">Enter your PIN to access \"%1$s\"</string>
+    <string name="lock_subtitle_verify">Enter your current PIN</string>
+    <string name="lock_set_pin">Set PIN</string>
+    <string name="lock_change_pin">Change PIN</string>
+    <string name="lock_disable_pin">Disable PIN</string>
+    <string name="lock_biometric">Use Biometrics (Fingerprint / Face)</string>
+    <string name="lock_auto_relock">Auto-Relock in Background</string>
+    <string name="lock_status_enabled">PIN protection is active</string>
+    <string name="lock_status_disabled">No PIN configured yet</string>
+
+    <!-- Settings Sections -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_section_touch">Touch &amp; Stylus</string>
+    <string name="settings_section_gestures">Gestures &amp; Shortcuts</string>
+    <string name="settings_section_tools">Tools</string>
+    <string name="settings_section_document">Document</string>
+    <string name="settings_section_security">Privacy &amp; Security</string>
+    <string name="settings_section_language">Language</string>
+    <string name="settings_section_backup">Local Backup</string>
+    <string name="settings_section_perf">Performance &amp; Debug</string>
+
+    <!-- Gestures & Renderer & Language Options -->
+    <string name="gesture_two_finger_tap">Two-Finger Tap</string>
+    <string name="gesture_three_finger_tap">Three-Finger Tap</string>
+    <string name="gesture_hand_double_tap">Hand Mode Double-Tap</string>
+    <string name="gesture_action_undo">Undo</string>
+    <string name="gesture_action_redo">Redo</string>
+    <string name="gesture_action_hand">Toggle Hand Mode</string>
+    <string name="gesture_action_wrist_guard">Toggle Wrist Guard</string>
+    <string name="gesture_action_fullscreen">Toggle Fullscreen Focus</string>
+    <string name="gesture_action_fit_width">Fit Page to Width</string>
+    <string name="gesture_action_reset_zoom">Reset 100% Zoom</string>
+    <string name="gesture_action_disabled">Disabled</string>
+    <string name="perf_front_buffered_title">Experimental Front-Buffered Renderer</string>
+    <string name="perf_front_buffered_subtitle">Low-latency GPU active stroke path (API 29+, safe automatic fallback).</string>
+    <string name="language_system">System Default</string>
+    <string name="language_english">English</string>
+    <string name="language_arabic">العربية</string>
+    <string name="language_subtitle">Applies immediately with full Arabic RTL mirroring while keeping canvas geometry unchanged.</string>
+    <string name="backup_create">Create Local Backup (.zip)</string>
+    <string name="backup_restore">Restore Local Backup</string>
 </resources>

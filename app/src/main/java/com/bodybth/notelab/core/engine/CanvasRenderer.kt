@@ -673,6 +673,13 @@ class StandardDualLayerRenderer(
         statsOut.hasPendingTiles = false
     }
 
+    internal fun drawActiveStrokeDirect(
+        canvas: Canvas,
+        viewport: ViewportState,
+        activeStroke: ActiveStrokeState,
+        darkPdfMode: Boolean,
+    ) = drawActiveStroke(canvas, viewport, activeStroke, darkPdfMode)
+
     private fun drawActiveStroke(
         canvas: Canvas,
         viewport: ViewportState,

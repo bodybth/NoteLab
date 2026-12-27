@@ -21,7 +21,7 @@ import com.bodybth.notelab.core.pdf.search.PdfTextPageFtsEntity
         PdfTextPageFtsEntity::class,
         PdfSearchIndexMetaEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class NoteLabDatabase : RoomDatabase() {
@@ -141,13 +141,22 @@ abstract class NoteLabDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Preserves all Phase 1-5 data when upgrading to Phase 6 (Document Lock).
+         */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE documents ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun create(context: Context): NoteLabDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
                 NoteLabDatabase::class.java,
                 DB_NAME,
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .build()
     }
 }

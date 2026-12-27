@@ -73,6 +73,7 @@ object BackupManifestCodec {
                         w.field("browsingMode", d.browsingMode.code)
                         w.field("smartDarkMode", d.smartDarkMode)
                         w.field("isFavorite", d.isFavorite)
+                        w.field("isLocked", d.isLocked)
                         w.field("defaultTemplateType", d.defaultTemplateType.code)
                         w.field("defaultPaperTint", d.defaultPaperTint.code)
                         w.field("defaultTemplateSpacing", d.defaultTemplateSpacing.code)
@@ -210,6 +211,7 @@ object BackupManifestCodec {
                 browsingMode = BrowsingMode.fromCode(o.optInt("browsingMode", 0)),
                 smartDarkMode = o.optBool("smartDarkMode", false),
                 isFavorite = o.optBool("isFavorite", false),
+                isLocked = o.optBool("isLocked", false),
                 defaultTemplateType = PageTemplateType.fromCode(o.optInt("defaultTemplateType", 0)),
                 defaultPaperTint = PaperTint.fromCode(o.optInt("defaultPaperTint", 0)),
                 defaultTemplateSpacing = TemplateSpacing.fromCode(o.optInt("defaultTemplateSpacing", 1)),

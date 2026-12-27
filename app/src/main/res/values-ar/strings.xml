@@ -1,0 +1,157 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NoteLab</string>
+
+    <!-- Common Actions -->
+    <string name="action_back">رجوع</string>
+    <string name="action_cancel">إلغاء</string>
+    <string name="action_done">تم</string>
+    <string name="action_save">حفظ</string>
+    <string name="action_delete">حذف</string>
+    <string name="action_rename">إعادة تسمية</string>
+    <string name="action_duplicate">تكرار</string>
+    <string name="action_export">تصدير</string>
+    <string name="action_share">مشاركة</string>
+    <string name="action_close">إغلاق</string>
+    <string name="action_reset">إعادة ضبط</string>
+    <string name="action_apply">تطبيق</string>
+    <string name="action_start">بدء</string>
+    <string name="action_pause">إيقاف مؤقت</string>
+    <string name="action_next">التالي</string>
+    <string name="action_unlock">فتح القفل</string>
+    <string name="action_lock">قفل المستند</string>
+    <string name="action_unlock_doc">إلغاء قفل المستند</string>
+
+    <!-- Library & Organization -->
+    <string name="library_title">المكتبة</string>
+    <string name="library_all_notes">كل الملاحظات</string>
+    <string name="library_favorites">المفضلة</string>
+    <string name="library_tags">الوسوم</string>
+    <string name="library_folders">المجلدات</string>
+    <string name="library_search_hint">ابحث في الملاحظات والمجلدات والوسوم…</string>
+    <string name="library_new_notebook">دفتر ملاحظات جديد</string>
+    <string name="library_new_canvas">سبورة لانهائية جديدة</string>
+    <string name="library_import_pdf">استيراد PDF</string>
+    <string name="library_new_folder">مجلد جديد</string>
+    <string name="library_new_tag">وسم جديد</string>
+    <string name="library_empty_title">لا توجد ملاحظات هنا بعد</string>
+    <string name="library_empty_subtitle">اضغط + لإنشاء دفتر ملاحظات أو سبورة لانهائية أو استيراد ملف PDF.</string>
+    <string name="library_mode_canvas">سبورة لانهائية</string>
+    <string name="library_mode_notebook">دفتر ملاحظات</string>
+    <string name="library_mode_pdf">PDF</string>
+    <string name="library_pages_count">%1$d صفحة</string>
+    <string name="library_locked_badge">مقفل</string>
+    <string name="library_locked_preview_hidden">محمي برمز PIN</string>
+    <string name="library_move_to_folder">نقل إلى مجلد</string>
+    <string name="library_manage_tags">إدارة الوسوم</string>
+    <string name="library_favorite">إضافة للمفضلة</string>
+    <string name="library_unfavorite">إزالة من المفضلة</string>
+    <string name="library_sort_last_modified">آخر تعديل</string>
+    <string name="library_sort_name">الاسم (أ–ي)</string>
+    <string name="library_sort_created">تاريخ الإنشاء</string>
+    <string name="library_sort_type">النوع</string>
+
+    <!-- Editor Toolbar & Tools -->
+    <string name="tool_undo">تراجع</string>
+    <string name="tool_redo">إعادة</string>
+    <string name="tool_pen">قلم حبر</string>
+    <string name="tool_pencil">قلم رصاص</string>
+    <string name="tool_highlighter">قلم تمييز</string>
+    <string name="tool_eraser">الممحاة</string>
+    <string name="tool_eraser_stroke">ممحاة الخط الكامل</string>
+    <string name="tool_eraser_partial">الممحاة الجزئية</string>
+    <string name="tool_shapes">أشكال هندسية</string>
+    <string name="tool_text">مربع نص</string>
+    <string name="tool_lasso">تحديد حر</string>
+    <string name="tool_pdf_select">تحديد PDF</string>
+    <string name="tool_pdf_select_text">تحديد النص</string>
+    <string name="tool_pdf_select_region">قص منطقة</string>
+    <string name="tool_laser">مؤشر ليزر</string>
+    <string name="tool_hand">وضع اليد</string>
+    <string name="tool_insert_image">إدراج صورة</string>
+    <string name="tool_sticky_note">ملاحظة لاصقة</string>
+    <string name="tool_layers">الطبقات</string>
+    <string name="tool_zoom_lock">قفل التكبير</string>
+    <string name="tool_wrist_guard">واقي المعصم</string>
+    <string name="tool_pen_dock">شريط الأقلام العائم</string>
+    <string name="tool_tabs">تبويبات المستندات</string>
+    <string name="tool_split_screen">تقسيم الشاشة</string>
+    <string name="tool_pdf_search">بحث في PDF</string>
+    <string name="tool_timer">مؤقت الدراسة</string>
+    <string name="tool_fullscreen">وضع التركيز الكامل</string>
+    <string name="tool_exit_fullscreen">إنهاء التركيز</string>
+    <string name="tool_customize_toolbar">تخصيص شريط الأدوات</string>
+    <string name="tool_more">المزيد</string>
+
+    <!-- Editor Menus & Study Features -->
+    <string name="menu_page_margins">توسيع الهوامش</string>
+    <string name="menu_add_page">إضافة صفحة</string>
+    <string name="menu_document_overview">نظرة عامة على الصفحات</string>
+    <string name="menu_jump_to_page">الانتقال إلى صفحة</string>
+    <string name="menu_change_template">تغيير قالب الصفحة</string>
+    <string name="menu_default_template">قالب الصفحات الجديدة</string>
+    <string name="menu_deleted_pages">الصفحات المحذوفة</string>
+    <string name="menu_smart_dark_mode">الوضع الداكن الذكي</string>
+    <string name="menu_export_pdf">تصدير PDF / صورة</string>
+    <string name="menu_settings">الإعدادات</string>
+
+    <!-- PDF Text Selection Bar -->
+    <string name="pdf_sel_copy">نسخ النص</string>
+    <string name="pdf_sel_highlight">تمييز</string>
+    <string name="pdf_sel_underline">تسطير</string>
+    <string name="pdf_sel_textbox">إلى مربع نص</string>
+    <string name="pdf_sel_no_text_fallback">لا يوجد نص قابل للتحديد في هذه الصفحة — تم التبديل إلى قص المنطقة</string>
+
+    <!-- Study Timer -->
+    <string name="timer_title">مؤقت الدراسة</string>
+    <string name="timer_countdown">مؤقت تنازلي / بومودورو</string>
+    <string name="timer_stopwatch">ساعة إيقاف</string>
+    <string name="timer_custom_minutes">دقائق مخصصة (1–240)</string>
+    <string name="timer_gentle_alert">تنبيه لطيف عند الانتهاء</string>
+
+    <!-- Document Lock & Privacy -->
+    <string name="lock_title_unlock">فتح قفل المستند</string>
+    <string name="lock_title_setup">تعيين رمز PIN</string>
+    <string name="lock_title_change">تغيير رمز PIN</string>
+    <string name="lock_subtitle_unlock">أدخل رمز PIN للوصول إلى «%1$s»</string>
+    <string name="lock_subtitle_verify">أدخل رمز PIN الحالي</string>
+    <string name="lock_set_pin">تعيين رمز PIN</string>
+    <string name="lock_change_pin">تغيير رمز PIN</string>
+    <string name="lock_disable_pin">إيقاف رمز PIN</string>
+    <string name="lock_biometric">استخدام البصمة / الوجه</string>
+    <string name="lock_auto_relock">إعادة القفل تلقائياً في الخلفية</string>
+    <string name="lock_status_enabled">حماية رمز PIN مفعّلة</string>
+    <string name="lock_status_disabled">لم يتم تعيين رمز PIN بعد</string>
+
+    <!-- Settings Sections -->
+    <string name="settings_title">الإعدادات</string>
+    <string name="settings_section_touch">اللمس والقلم</string>
+    <string name="settings_section_gestures">الإيماءات والاختصارات</string>
+    <string name="settings_section_tools">الأدوات</string>
+    <string name="settings_section_document">المستند</string>
+    <string name="settings_section_security">الخصوصية والأمان</string>
+    <string name="settings_section_language">اللغة</string>
+    <string name="settings_section_backup">نسخ احتياطي محلي</string>
+    <string name="settings_section_perf">الأداء والتشخيص</string>
+
+    <!-- Gestures & Renderer & Language Options -->
+    <string name="gesture_two_finger_tap">النقر بإصبعين</string>
+    <string name="gesture_three_finger_tap">النقر بثلاثة أصابع</string>
+    <string name="gesture_hand_double_tap">النقر المزدوج في وضع اليد</string>
+    <string name="gesture_action_undo">تراجع</string>
+    <string name="gesture_action_redo">إعادة</string>
+    <string name="gesture_action_hand">تبديل وضع اليد</string>
+    <string name="gesture_action_wrist_guard">تبديل واقي المعصم</string>
+    <string name="gesture_action_fullscreen">تبديل وضع التركيز</string>
+    <string name="gesture_action_fit_width">ملاءمة عرض الصفحة</string>
+    <string name="gesture_action_reset_zoom">إعادة التكبير إلى 100%</string>
+    <string name="gesture_action_disabled">معطّل</string>
+    <string name="perf_front_buffered_title">محرك العرض الأمامي التجريبي</string>
+    <string name="perf_front_buffered_subtitle">مسار رسم سريع الاستجابة للخط النشط (أندرويد 10+ مع تراجع آمن تلقائي).</string>
+    <string name="language_system">لغة النظام</string>
+    <string name="language_english">English</string>
+    <string name="language_arabic">العربية</string>
+    <string name="language_subtitle">يُطبَّق فوراً مع عكس الواجهة بالكامل للغة العربية دون التأثير على إحداثيات الرسم.</string>
+    <string name="backup_create">إنشاء نسخة احتياطية محلية (.zip)</string>
+    <string name="backup_restore">استعادة نسخة احتياطية محلية</string>
+</resources>

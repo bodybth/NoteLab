@@ -103,6 +103,7 @@ class PreferencesRepository(context: Context) {
             prefs[KEY_MAX_ZOOM] = next.maxZoom
             prefs[KEY_SHOW_PERF_OVERLAY] = next.showPerformanceOverlay
             prefs[KEY_PDF_RENDER_QUALITY] = next.pdfRenderQuality.name
+            prefs[KEY_USE_FRONT_BUFFERED] = next.useFrontBufferedRenderer
 
             prefs[KEY_QUICK_NOTE_SIZE] = next.quickNotePaperSize.code
             prefs[KEY_QUICK_NOTE_TEMPLATE] = next.quickNoteTemplate.code
@@ -113,6 +114,19 @@ class PreferencesRepository(context: Context) {
             prefs[KEY_RECENT_TEMPLATES] = next.recentTemplates.joinToString(",") { it.code.toString() }
             prefs[KEY_LIBRARY_SORT_ORDER] = next.librarySortOrder.name
             prefs[KEY_LIBRARY_VIEW_MODE] = next.libraryViewMode.name
+
+            if (next.pinHash == null) {
+                prefs.remove(KEY_PIN_HASH)
+            } else {
+                prefs[KEY_PIN_HASH] = next.pinHash
+            }
+            prefs[KEY_BIOMETRIC_UNLOCK] = next.biometricUnlockEnabled
+            prefs[KEY_AUTO_RELOCK_BG] = next.autoRelockOnBackground
+            prefs[KEY_TWO_FINGER_TAP] = next.twoFingerTapAction.name
+            prefs[KEY_THREE_FINGER_TAP] = next.threeFingerTapAction.name
+            prefs[KEY_HAND_DOUBLE_TAP] = next.handDoubleTapAction.name
+            prefs[KEY_VISIBLE_SHORTCUTS] = next.visibleToolbarShortcuts.joinToString(",") { it.name }
+            prefs[KEY_APP_LANGUAGE] = next.appLanguage.name
 
             prefs[KEY_PEN_COLOR] = next.penConfig.colorArgb
             prefs[KEY_PEN_WIDTH] = next.penConfig.widthPx
@@ -182,6 +196,7 @@ class PreferencesRepository(context: Context) {
             pdfRenderQuality = prefs[KEY_PDF_RENDER_QUALITY]
                 ?.let { runCatching { PdfRenderQuality.valueOf(it) }.getOrNull() }
                 ?: defaults.pdfRenderQuality,
+            useFrontBufferedRenderer = prefs[KEY_USE_FRONT_BUFFERED] ?: defaults.useFrontBufferedRenderer,
             quickNotePaperSize = prefs[KEY_QUICK_NOTE_SIZE]?.let { PaperSize.fromCode(it) }
                 ?: defaults.quickNotePaperSize,
             quickNoteTemplate = prefs[KEY_QUICK_NOTE_TEMPLATE]?.let { PageTemplateType.fromCode(it) }
@@ -199,6 +214,23 @@ class PreferencesRepository(context: Context) {
             libraryViewMode = prefs[KEY_LIBRARY_VIEW_MODE]
                 ?.let { runCatching { LibraryViewMode.valueOf(it) }.getOrNull() }
                 ?: defaults.libraryViewMode,
+            pinHash = prefs[KEY_PIN_HASH]?.takeIf { it.isNotBlank() },
+            biometricUnlockEnabled = prefs[KEY_BIOMETRIC_UNLOCK] ?: defaults.biometricUnlockEnabled,
+            autoRelockOnBackground = prefs[KEY_AUTO_RELOCK_BG] ?: defaults.autoRelockOnBackground,
+            twoFingerTapAction = prefs[KEY_TWO_FINGER_TAP]
+                ?.let { runCatching { com.bodybth.notelab.core.model.TwoFingerTapAction.valueOf(it) }.getOrNull() }
+                ?: defaults.twoFingerTapAction,
+            threeFingerTapAction = prefs[KEY_THREE_FINGER_TAP]
+                ?.let { runCatching { com.bodybth.notelab.core.model.ThreeFingerTapAction.valueOf(it) }.getOrNull() }
+                ?: defaults.threeFingerTapAction,
+            handDoubleTapAction = prefs[KEY_HAND_DOUBLE_TAP]
+                ?.let { runCatching { com.bodybth.notelab.core.model.HandDoubleTapAction.valueOf(it) }.getOrNull() }
+                ?: defaults.handDoubleTapAction,
+            visibleToolbarShortcuts = decodeToolbarShortcuts(prefs[KEY_VISIBLE_SHORTCUTS])
+                ?: defaults.visibleToolbarShortcuts,
+            appLanguage = prefs[KEY_APP_LANGUAGE]
+                ?.let { runCatching { com.bodybth.notelab.core.model.AppLanguage.valueOf(it) }.getOrNull() }
+                ?: defaults.appLanguage,
             penConfig = BrushConfig(
                 toolType = ToolType.PEN,
                 colorArgb = prefs[KEY_PEN_COLOR] ?: defaults.penConfig.colorArgb,
@@ -240,6 +272,14 @@ class PreferencesRepository(context: Context) {
             recentColors = decodeColorList(prefs[KEY_RECENT_COLORS]) ?: defaults.recentColors,
             favoriteColors = decodeColorList(prefs[KEY_FAVORITE_COLORS]) ?: defaults.favoriteColors,
         )
+    }
+
+    private fun decodeToolbarShortcuts(raw: String?): Set<com.bodybth.notelab.core.model.ToolbarShortcut>? {
+        if (raw == null) return null
+        if (raw.isBlank()) return emptySet()
+        return raw.split(",").mapNotNull {
+            runCatching { com.bodybth.notelab.core.model.ToolbarShortcut.valueOf(it.trim()) }.getOrNull()
+        }.toSet()
     }
 
     private fun decodeRecentTemplates(raw: String?): List<PageTemplateType>? {
@@ -363,5 +403,16 @@ class PreferencesRepository(context: Context) {
         private val KEY_FAVORITE_COLORS = stringPreferencesKey("favorite_colors")
         private val KEY_PEN_PRESETS = stringPreferencesKey("pen_presets")
         private val KEY_OPEN_TABS = stringPreferencesKey("open_tabs")
+
+        // Phase 6 keys
+        private val KEY_USE_FRONT_BUFFERED = booleanPreferencesKey("use_front_buffered_renderer")
+        private val KEY_PIN_HASH = stringPreferencesKey("security_pin_hash")
+        private val KEY_BIOMETRIC_UNLOCK = booleanPreferencesKey("security_biometric_unlock")
+        private val KEY_AUTO_RELOCK_BG = booleanPreferencesKey("security_auto_relock_bg")
+        private val KEY_TWO_FINGER_TAP = stringPreferencesKey("gesture_two_finger_tap")
+        private val KEY_THREE_FINGER_TAP = stringPreferencesKey("gesture_three_finger_tap")
+        private val KEY_HAND_DOUBLE_TAP = stringPreferencesKey("gesture_hand_double_tap")
+        private val KEY_VISIBLE_SHORTCUTS = stringPreferencesKey("toolbar_visible_shortcuts")
+        private val KEY_APP_LANGUAGE = stringPreferencesKey("app_language")
     }
 }

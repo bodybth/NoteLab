@@ -345,6 +345,10 @@ class NoteRepository(
         documentDao.updateFavorite(documentId, isFavorite, System.currentTimeMillis())
     }
 
+    suspend fun setDocumentLocked(documentId: String, isLocked: Boolean) {
+        documentDao.updateLocked(documentId, isLocked, System.currentTimeMillis())
+    }
+
     suspend fun moveDocumentToFolder(documentId: String, folderId: String?) {
         documentDao.moveToFolder(documentId, folderId, System.currentTimeMillis())
     }

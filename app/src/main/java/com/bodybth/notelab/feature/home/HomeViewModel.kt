@@ -96,6 +96,10 @@ class HomeViewModel(
         }
     }
 
+    fun clearExportResult() {
+        _exportState.update { it.copy(lastExportResult = null) }
+    }
+
     fun exportFullPdf(includeAnnotations: Boolean) {
         val state = _exportState.value
         val doc = state.exportDialogDoc ?: return

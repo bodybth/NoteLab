@@ -55,6 +55,7 @@ import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Tab
@@ -641,6 +642,12 @@ private fun ToolModeButtons(
         contentDescription = "Lasso",
         selected = toolState.toolType == ToolType.LASSO,
         onClick = { onToolTap(ToolType.LASSO) },
+    )
+    ToolbarIconButton(
+        icon = Icons.Filled.SelectAll,
+        contentDescription = "PDF Select",
+        selected = toolState.toolType == ToolType.PDF_SELECT,
+        onClick = { onToolTap(ToolType.PDF_SELECT) },
     )
     ToolbarIconButton(
         icon = Icons.Filled.Flare,

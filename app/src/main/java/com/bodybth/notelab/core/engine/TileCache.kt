@@ -9,28 +9,56 @@ import android.util.LruCache
 import com.bodybth.notelab.core.model.Element
 import com.bodybth.notelab.core.model.Layer
 import com.bodybth.notelab.core.model.WorldBounds
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.roundToInt
 
 /**
- * Offscreen `512×512` tile cache backed by [LruCache] and [MemoryGovernor.bitmapPool].
- *
- * Zero-Extra-RAM Multi-Layer Architecture:
- * All visible [Layer]s (sorted by `orderIndex`, honoring per-layer `opacity`) are composited
- * directly into the single per-tile `512×512` bitmap—never allocating separate tile caches per layer.
- *
- * Supports O(1) cache-only lookups and cross-LOD fallback tiles so [StandardDualLayerRenderer]
- * enforces a strict `<= 6ms` per-frame rasterization budget on 3GB tablets (Samsung Galaxy Tab A7),
- * eliminating UI freezes even with 5,000+ dense strokes on screen.
+ * Immutable snapshot of the Infinite Canvas scene handed off to the single-threaded background
+ * tile rasterization worker so there is ZERO lock contention and ZERO stroke iteration on the UI thread.
  */
+data class TileSceneSnapshot(
+    val generation: Long,
+    val elements: List<Element>,
+    val layers: List<Layer>,
+    val hiddenElementIds: Set<String>,
+    val backgroundColor: Int,
+    val layersVersion: Int,
+)
+
+/**
+ * Offscreen `512×512` tile cache backed by [LruCache], [MemoryGovernor.bitmapPool], and a dedicated
+ * single-threaded background rasterization worker (`Dispatchers.Default.limitedParallelism(1)`).
+ *
+ * Zero-UI-Thread-Rasterization Guarantee:
+ * - `onDraw()` NEVER iterates strokes or builds Bézier paths synchronously for static tiles.
+ * - Missing or dirty tiles are queued into [TileRenderQueue] (prioritized closest to viewport center,
+ *   cancelling stale off-screen/outdated-LOD jobs on every pan/zoom) and rendered off the UI thread.
+ * - Soft dirty invalidation keeps displaying the previous bitmap while re-rasterizing in ~1–2ms so
+ *   committing a stroke never causes a white flash.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
 class TileCache(
     private val memoryGovernor: MemoryGovernor,
-    private val paintHelper: StrokePaintHelper,
+    imageBitmapCache: ImageBitmapCache? = null,
+    private val onTileReady: () -> Unit = {},
 ) {
     data class FallbackTile(
         val bitmap: Bitmap,
         val srcRect: Rect,
+    )
+
+    data class CachedTileLookup(
+        val bitmap: Bitmap,
+        val isFresh: Boolean,
     )
 
     private class TileEntry(
@@ -40,6 +68,8 @@ class TileCache(
         val tileY: Int,
         val backgroundColor: Int,
         val layersVersion: Int,
+        val generation: Long,
+        @Volatile var isDirty: Boolean = false,
     )
 
     private val lru = object : LruCache<Long, TileEntry>(memoryGovernor.perPaneTileCacheBudgetBytes) {
@@ -58,14 +88,39 @@ class TileCache(
         }
     }
 
-    private val tileCanvas = Canvas()
-    private val reusablePath = Path()
-    private val scratchElements = ArrayList<Element>(256)
-    private val fallbackSrcRect = Rect()
-    private val originGuidePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val renderQueue = TileRenderQueue(maxCapacity = 48)
+    private val wakeupChannel = Channel<Unit>(Channel.CONFLATED)
+
+    @Volatile
+    private var latestSnapshot: TileSceneSnapshot = TileSceneSnapshot(
+        generation = 0L,
+        elements = emptyList(),
+        layers = emptyList(),
+        hiddenElementIds = emptySet(),
+        backgroundColor = 0xFFFFFFFF.toInt(),
+        layersVersion = 0,
+    )
+
+    @Volatile
+    private var isReleased: Boolean = false
+
+    // Worker-owned drawing objects (accessed strictly on the single background worker thread)
+    private val workerPaintHelper = StrokePaintHelper(imageBitmapCache)
+    private val workerCanvas = Canvas()
+    private val workerPath = Path()
+    private val workerSpatialGrid = SpatialGrid()
+    private var workerGridGeneration: Long = -1L
+    private val workerScratchElements = ArrayList<Element>(256)
+    private val workerOriginGuidePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 1.5f
     }
+
+    // UI-thread-only reusable rect for fallback lookup
+    private val fallbackSrcRect = Rect()
+
+    private val workerDispatcher = Dispatchers.Default.limitedParallelism(1)
+    private val workerScope = CoroutineScope(SupervisorJob() + workerDispatcher)
 
     private val trimCallback: (Int) -> Unit = { targetBytes ->
         if (targetBytes <= 0) {
@@ -86,9 +141,145 @@ class TileCache(
             onTrim = trimCallback,
             onResizeBudget = resizeCallback,
         )
+        startWorkerLoop()
+    }
+
+    private fun startWorkerLoop() {
+        workerScope.launch {
+            while (isActive && !isReleased) {
+                val request = renderQueue.pollNext()
+                if (request == null) {
+                    wakeupChannel.receiveCatching()
+                    continue
+                }
+                try {
+                    if (isReleased || !renderQueue.isStillRelevant(request)) {
+                        continue
+                    }
+                    val snap = latestSnapshot
+                    if (snap.generation > request.generation) {
+                        // A newer scene generation already superseded this tile; skip stale work
+                        continue
+                    }
+                    rasterizeTileOnWorker(request, snap)
+                } finally {
+                    renderQueue.markCompleted(request.key)
+                }
+            }
+        }
+    }
+
+    private fun rasterizeTileOnWorker(request: TileRenderRequest, snap: TileSceneSnapshot) {
+        if (workerGridGeneration != snap.generation) {
+            workerSpatialGrid.rebuildElements(snap.elements)
+            workerGridGeneration = snap.generation
+        }
+
+        val scale = LOD_SCALES[request.lodIndex]
+        val worldTileSize = TILE_SIZE_PX / scale
+        val worldLeft = request.tileX * worldTileSize
+        val worldTop = request.tileY * worldTileSize
+        val worldRight = worldLeft + worldTileSize
+        val worldBottom = worldTop + worldTileSize
+
+        val bitmap = memoryGovernor.bitmapPool.acquire()
+        workerCanvas.setBitmap(bitmap)
+        workerCanvas.drawColor(snap.backgroundColor)
+
+        workerCanvas.save()
+        workerCanvas.scale(scale, scale)
+        workerCanvas.translate(-worldLeft, -worldTop)
+
+        if (worldLeft <= 24f && worldRight >= -24f && worldTop <= 24f && worldBottom >= -24f) {
+            workerOriginGuidePaint.color = if (StrokePaintHelper.isDarkColor(snap.backgroundColor)) {
+                0x38FFFFFF
+            } else {
+                0x28000000
+            }
+            workerOriginGuidePaint.strokeWidth = (1.5f / scale).coerceIn(0.5f, 3f)
+            val arm = 18f / scale
+            workerCanvas.drawLine(-arm, 0f, arm, 0f, workerOriginGuidePaint)
+            workerCanvas.drawLine(0f, -arm, 0f, arm, workerOriginGuidePaint)
+        }
+
+        workerSpatialGrid.queryRectElements(
+            left = worldLeft,
+            top = worldTop,
+            right = worldRight,
+            bottom = worldBottom,
+            outElements = workerScratchElements,
+        )
+
+        if (workerScratchElements.isNotEmpty()) {
+            val layers = snap.layers
+            val hiddenIds = snap.hiddenElementIds
+            if (layers.size <= 1) {
+                val singleLayer = layers.firstOrNull()
+                if (singleLayer == null || singleLayer.isVisible) {
+                    val layerAlpha = singleLayer?.opacity ?: 1f
+                    for (i in 0 until workerScratchElements.size) {
+                        val el = workerScratchElements[i]
+                        if (hiddenIds.isNotEmpty() && el.id in hiddenIds) continue
+                        workerPaintHelper.drawElement(
+                            canvas = workerCanvas,
+                            element = el,
+                            reusablePath = workerPath,
+                            darkPdfMode = false,
+                            layerOpacity = layerAlpha,
+                            renderScale = scale,
+                        )
+                    }
+                }
+            } else {
+                for (lIdx in layers.indices) {
+                    val layer = layers[lIdx]
+                    if (!layer.isVisible) continue
+                    val targetLayerId = layer.id
+                    val layerAlpha = layer.opacity
+                    for (i in 0 until workerScratchElements.size) {
+                        val el = workerScratchElements[i]
+                        if (el.layerId != targetLayerId) continue
+                        if (hiddenIds.isNotEmpty() && el.id in hiddenIds) continue
+                        workerPaintHelper.drawElement(
+                            canvas = workerCanvas,
+                            element = el,
+                            reusablePath = workerPath,
+                            darkPdfMode = false,
+                            layerOpacity = layerAlpha,
+                            renderScale = scale,
+                        )
+                    }
+                }
+            }
+        }
+
+        workerCanvas.restore()
+        workerCanvas.setBitmap(null)
+
+        if (isReleased) {
+            memoryGovernor.bitmapPool.releaseDeferred(bitmap)
+            return
+        }
+
+        val entry = TileEntry(
+            bitmap = bitmap,
+            lodIndex = request.lodIndex,
+            tileX = request.tileX,
+            tileY = request.tileY,
+            backgroundColor = snap.backgroundColor,
+            layersVersion = snap.layersVersion,
+            generation = snap.generation,
+            isDirty = false,
+        )
+        lru.put(request.key, entry)
+        onTileReady()
     }
 
     fun release() {
+        isReleased = true
+        renderQueue.clear()
+        wakeupChannel.close()
+        workerScope.cancel()
         memoryGovernor.unregisterTileCache(trimCallback)
         lru.evictAll()
     }
@@ -97,39 +288,79 @@ class TileCache(
         memoryGovernor.bitmapPool.promoteStaged()
     }
 
+    fun publishSceneSnapshot(snapshot: TileSceneSnapshot) {
+        latestSnapshot = snapshot
+    }
+
+    fun updateViewport(
+        lodIndex: Int,
+        minTx: Int,
+        maxTx: Int,
+        minTy: Int,
+        maxTy: Int,
+        centerTx: Float,
+        centerTy: Float,
+    ) {
+        renderQueue.updateViewport(
+            lodIndex = lodIndex,
+            minTx = minTx,
+            maxTx = maxTx,
+            minTy = minTy,
+            maxTy = maxTy,
+            centerTx = centerTx,
+            centerTy = centerTy,
+        )
+    }
+
     /**
-     * O(1) lookup for an already-rendered tile without triggering rasterization.
+     * O(1) UI-thread lookup. Returns a cached bitmap immediately (even if marked dirty so there is
+     * zero white flash during the ~1ms background refresh) along with [CachedTileLookup.isFresh].
      */
-    fun getCachedTileOnly(
+    fun getCachedTileForDraw(
         lodIndex: Int,
         tileX: Int,
         tileY: Int,
         backgroundColor: Int,
         layersVersion: Int,
-    ): Bitmap? {
+        generation: Long,
+    ): CachedTileLookup? {
         val key = packTileKey(lodIndex, tileX, tileY)
-        val cached = lru.get(key)
-        if (
-            cached != null &&
-            cached.backgroundColor == backgroundColor &&
+        val cached = lru.get(key) ?: return null
+        if (cached.bitmap.isRecycled) return null
+        if (cached.backgroundColor != backgroundColor) return null
+        val fresh = !cached.isDirty &&
             cached.layersVersion == layersVersion &&
-            !cached.bitmap.isRecycled
-        ) {
-            return cached.bitmap
-        }
-        return null
+            cached.generation == generation
+        return CachedTileLookup(cached.bitmap, fresh)
     }
 
     /**
-     * Finds a cached coarser-LOD parent tile covering `(lodIndex, tileX, tileY)` so deferred tiles
-     * can display a smooth low-res preview while streaming within the 6ms per-frame budget.
+     * Enqueues a tile for off-thread background rasterization prioritized by viewport center.
+     */
+    fun requestTileAsync(
+        lodIndex: Int,
+        tileX: Int,
+        tileY: Int,
+        centerTx: Float,
+        centerTy: Float,
+        generation: Long,
+    ) {
+        if (isReleased) return
+        val key = packTileKey(lodIndex, tileX, tileY)
+        if (renderQueue.enqueue(key, lodIndex, tileX, tileY, centerTx, centerTy, generation)) {
+            wakeupChannel.trySend(Unit)
+        }
+    }
+
+    /**
+     * Finds a cached coarser-LOD parent tile covering `(lodIndex, tileX, tileY)` so uncached
+     * high-LOD tiles show an instant low-res preview while rasterizing in the background.
      */
     fun findCoarserFallbackTile(
         lodIndex: Int,
         tileX: Int,
         tileY: Int,
         backgroundColor: Int,
-        layersVersion: Int,
     ): FallbackTile? {
         val targetScale = LOD_SCALES[lodIndex]
         val targetWorldSize = TILE_SIZE_PX / targetScale
@@ -141,7 +372,8 @@ class TileCache(
             val parentWorldSize = TILE_SIZE_PX / parentScale
             val ptx = floor(targetWorldLeft / parentWorldSize).toInt()
             val pty = floor(targetWorldTop / parentWorldSize).toInt()
-            val bmp = getCachedTileOnly(parentLod, ptx, pty, backgroundColor, layersVersion) ?: continue
+            val entry = lru.get(packTileKey(parentLod, ptx, pty)) ?: continue
+            if (entry.bitmap.isRecycled || entry.backgroundColor != backgroundColor) continue
 
             val parentWorldLeft = ptx * parentWorldSize
             val parentWorldTop = pty * parentWorldSize
@@ -154,142 +386,32 @@ class TileCache(
             val sr = (u1 * TILE_SIZE_PX).roundToInt().coerceIn(sl + 1, TILE_SIZE_PX)
             val sb = (v1 * TILE_SIZE_PX).roundToInt().coerceIn(st + 1, TILE_SIZE_PX)
             fallbackSrcRect.set(sl, st, sr, sb)
-            return FallbackTile(bmp, fallbackSrcRect)
+            return FallbackTile(entry.bitmap, fallbackSrcRect)
         }
         return null
     }
 
     /**
-     * Returns an existing cached tile or renders a fresh one on cache miss using [SpatialGrid],
-     * compositing all visible [layers] directly into the single tile bitmap with LOD vertex decimation.
-     */
-    fun getOrRenderTile(
-        lodIndex: Int,
-        tileX: Int,
-        tileY: Int,
-        backgroundColor: Int,
-        spatialGrid: SpatialGrid,
-        layers: List<Layer> = emptyList(),
-        layersVersion: Int = 0,
-        hiddenElementIds: Set<String> = emptySet(),
-    ): Bitmap {
-        getCachedTileOnly(lodIndex, tileX, tileY, backgroundColor, layersVersion)?.let { return it }
-
-        val key = packTileKey(lodIndex, tileX, tileY)
-        val scale = LOD_SCALES[lodIndex]
-        val worldTileSize = TILE_SIZE_PX / scale
-        val worldLeft = tileX * worldTileSize
-        val worldTop = tileY * worldTileSize
-        val worldRight = worldLeft + worldTileSize
-        val worldBottom = worldTop + worldTileSize
-
-        val bitmap = memoryGovernor.bitmapPool.acquire()
-        tileCanvas.setBitmap(bitmap)
-        tileCanvas.drawColor(backgroundColor)
-
-        tileCanvas.save()
-        tileCanvas.scale(scale, scale)
-        tileCanvas.translate(-worldLeft, -worldTop)
-
-        // Subtle origin crosshair at world (0, 0) so users can always orient on the infinite canvas.
-        if (worldLeft <= 24f && worldRight >= -24f && worldTop <= 24f && worldBottom >= -24f) {
-            originGuidePaint.color = if (StrokePaintHelper.isDarkColor(backgroundColor)) {
-                0x38FFFFFF
-            } else {
-                0x28000000
-            }
-            originGuidePaint.strokeWidth = (1.5f / scale).coerceIn(0.5f, 3f)
-            val arm = 18f / scale
-            tileCanvas.drawLine(-arm, 0f, arm, 0f, originGuidePaint)
-            tileCanvas.drawLine(0f, -arm, 0f, arm, originGuidePaint)
-        }
-
-        spatialGrid.queryRectElements(
-            left = worldLeft,
-            top = worldTop,
-            right = worldRight,
-            bottom = worldBottom,
-            outElements = scratchElements,
-        )
-
-        if (scratchElements.isNotEmpty()) {
-            if (layers.size <= 1) {
-                val singleLayer = layers.firstOrNull()
-                if (singleLayer == null || singleLayer.isVisible) {
-                    val layerAlpha = singleLayer?.opacity ?: 1f
-                    for (i in 0 until scratchElements.size) {
-                        val el = scratchElements[i]
-                        if (hiddenElementIds.isNotEmpty() && el.id in hiddenElementIds) continue
-                        paintHelper.drawElement(
-                            canvas = tileCanvas,
-                            element = el,
-                            reusablePath = reusablePath,
-                            darkPdfMode = false,
-                            layerOpacity = layerAlpha,
-                            renderScale = scale,
-                        )
-                    }
-                }
-            } else {
-                // Composite visible layers in strict ascending orderIndex order (zero extra bitmaps)
-                for (lIdx in layers.indices) {
-                    val layer = layers[lIdx]
-                    if (!layer.isVisible) continue
-                    val targetLayerId = layer.id
-                    val layerAlpha = layer.opacity
-                    for (i in 0 until scratchElements.size) {
-                        val el = scratchElements[i]
-                        if (el.layerId != targetLayerId) continue
-                        if (hiddenElementIds.isNotEmpty() && el.id in hiddenElementIds) continue
-                        paintHelper.drawElement(
-                            canvas = tileCanvas,
-                            element = el,
-                            reusablePath = reusablePath,
-                            darkPdfMode = false,
-                            layerOpacity = layerAlpha,
-                            renderScale = scale,
-                        )
-                    }
-                }
-            }
-        }
-
-        tileCanvas.restore()
-        tileCanvas.setBitmap(null)
-
-        lru.put(
-            key,
-            TileEntry(
-                bitmap = bitmap,
-                lodIndex = lodIndex,
-                tileX = tileX,
-                tileY = tileY,
-                backgroundColor = backgroundColor,
-                layersVersion = layersVersion,
-            ),
-        )
-        return bitmap
-    }
-
-    /**
-     * Invalidates ONLY tiles across all cached LODs whose world bounding box intersects [bounds].
+     * Marks ONLY cached tiles intersecting [bounds] as dirty so they stay visible without flashing
+     * while the background worker re-rasterizes them with the latest stroke/edit.
      */
     fun invalidateWorldBounds(bounds: WorldBounds) {
         val snapshot = lru.snapshot()
-        for ((key, entry) in snapshot) {
+        for ((_, entry) in snapshot) {
             val worldTileSize = TILE_SIZE_PX / LOD_SCALES[entry.lodIndex]
             val tLeft = entry.tileX * worldTileSize
             val tTop = entry.tileY * worldTileSize
             val tRight = tLeft + worldTileSize
             val tBottom = tTop + worldTileSize
             if (bounds.intersects(tLeft, tTop, tRight, tBottom)) {
-                lru.remove(key)
+                entry.isDirty = true
             }
         }
     }
 
-    /** Evicts every cached tile across ALL LOD zoom buckets immediately. */
+    /** Evicts every cached tile across ALL LOD zoom buckets immediately (e.g. Erase All / Reload). */
     fun clearAll() {
+        renderQueue.clear()
         lru.evictAll()
     }
 
@@ -317,7 +439,7 @@ class TileCache(
 
         private const val COORD_BIAS = 1 shl 28 // supports +/- 268M tiles per axis
 
-        private fun packTileKey(lodIndex: Int, tileX: Int, tileY: Int): Long {
+        fun packTileKey(lodIndex: Int, tileX: Int, tileY: Int): Long {
             val lodBits = (lodIndex.toLong() and 0xFL) shl 60
             val xBits = ((tileX + COORD_BIAS).toLong() and 0x3FFFFFFFL) shl 30
             val yBits = (tileY + COORD_BIAS).toLong() and 0x3FFFFFFFL

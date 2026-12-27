@@ -83,6 +83,20 @@ class Phase4OverlayState(
     var laserColorArgb: Int = 0xFFE53935.toInt()
     var laserMode: LaserMode = LaserMode.TRAIL
     var nowMs: Long = 0L
+
+    // Direct collapsed sticky-note drag preview (drawn in active overlay for 60 FPS movement)
+    var draggedStickyNote: com.bodybth.notelab.core.model.StickyNoteElement? = null
+    var draggedStickyOriginDocX: Float = 0f
+    var draggedStickyOriginDocY: Float = 0f
+    var draggedStickyLayerOpacity: Float = 1f
+
+    // Phase 5.2: PDF text selection highlight rects & drag handles (in page-local anchored world coords)
+    var pdfTextSelectPageId: String? = null
+    var pdfTextSelectOriginDocX: Float = 0f
+    var pdfTextSelectOriginDocY: Float = 0f
+    var pdfTextSelectRects: List<WorldBounds> = emptyList()
+    var pdfTextStartHandleWorld: Pair<Float, Float>? = null
+    var pdfTextEndHandleWorld: Pair<Float, Float>? = null
 }
 
 class EraserCursorState {
@@ -110,6 +124,7 @@ interface CanvasRenderer {
         viewHeight: Int,
         viewport: ViewportState,
         spatialGrid: SpatialGrid,
+        elementsSnapshotProvider: () -> List<Element>,
         layers: List<Layer>,
         layersVersion: Int,
         totalStrokes: Int,
@@ -154,17 +169,25 @@ interface CanvasRenderer {
 
 /**
  * Dual-Layer Hardware-Accelerated Renderer:
- * - Infinite Canvas mode: single `512×512` [TileCache] compositing all visible layers + HW Active Layer.
+ * - Infinite Canvas mode: single async `512×512` [TileCache] compositing all visible layers on a
+ *   dedicated background worker thread + HW Active Layer (strictly `< 4ms` UI-thread `onDraw()`).
  * - Multi-Page PDF / Notebook mode: Viewport-only [PdfTileCache] or procedural vector templates +
  *   multi-layer SpatialGrid-culled elements + HW Active Layer & Phase 4 transient overlays.
  */
 class StandardDualLayerRenderer(
     memoryGovernor: MemoryGovernor,
     imageBitmapCache: ImageBitmapCache? = null,
+    onTileReady: () -> Unit = {},
 ) : CanvasRenderer {
     val paintHelper = StrokePaintHelper(imageBitmapCache)
     val templateRenderer = TemplateRenderer()
-    private val tileCache = TileCache(memoryGovernor, paintHelper)
+    private val tileCache = TileCache(memoryGovernor, imageBitmapCache, onTileReady)
+
+    private var sceneGeneration: Long = 1L
+    private var snapshotDirty: Boolean = true
+    private var lastSnapshotBg: Int = 0
+    private var lastSnapshotLayersVersion: Int = -1
+    private var lastSnapshotHiddenIds: Set<String> = emptySet()
 
     private val srcRect = Rect(0, 0, TileCache.TILE_SIZE_PX, TileCache.TILE_SIZE_PX)
     private val dstRectF = RectF()
@@ -251,6 +274,14 @@ class StandardDualLayerRenderer(
     private val laserDotCorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
     }
+    private val pdfSelectFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0x552563EB
+    }
+    private val pdfSelectHandlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xFF2563EB.toInt()
+    }
 
     override fun renderInfiniteCanvas(
         canvas: Canvas,
@@ -258,6 +289,7 @@ class StandardDualLayerRenderer(
         viewHeight: Int,
         viewport: ViewportState,
         spatialGrid: SpatialGrid,
+        elementsSnapshotProvider: () -> List<Element>,
         layers: List<Layer>,
         layersVersion: Int,
         totalStrokes: Int,
@@ -274,6 +306,32 @@ class StandardDualLayerRenderer(
         tileCache.beginFrame()
         canvas.drawColor(backgroundColor)
 
+        if (
+            snapshotDirty ||
+            lastSnapshotBg != backgroundColor ||
+            lastSnapshotLayersVersion != layersVersion ||
+            lastSnapshotHiddenIds != hiddenElementIds
+        ) {
+            if (!snapshotDirty) {
+                sceneGeneration++
+            }
+            val hiddenCopy = if (hiddenElementIds.isEmpty()) emptySet() else HashSet(hiddenElementIds)
+            tileCache.publishSceneSnapshot(
+                TileSceneSnapshot(
+                    generation = sceneGeneration,
+                    elements = elementsSnapshotProvider(),
+                    layers = ArrayList(layers),
+                    hiddenElementIds = hiddenCopy,
+                    backgroundColor = backgroundColor,
+                    layersVersion = layersVersion,
+                ),
+            )
+            snapshotDirty = false
+            lastSnapshotBg = backgroundColor
+            lastSnapshotLayersVersion = layersVersion
+            lastSnapshotHiddenIds = hiddenCopy
+        }
+
         val worldLeft = viewport.screenToWorldX(0f)
         val worldTop = viewport.screenToWorldY(0f)
         val worldRight = viewport.screenToWorldX(viewWidth.toFloat())
@@ -287,13 +345,24 @@ class StandardDualLayerRenderer(
         val maxTx = floor(worldRight / worldTileSize).toInt()
         val minTy = floor(worldTop / worldTileSize).toInt()
         val maxTy = floor(worldBottom / worldTileSize).toInt()
+        val centerTx = ((worldLeft + worldRight) * 0.5f) / worldTileSize
+        val centerTy = ((worldTop + worldBottom) * 0.5f) / worldTileSize
 
-        // Enforce a strict <= 6ms per-frame rasterization budget so 5,000+ strokes NEVER freeze UI buttons!
-        val frameStartNanos = System.nanoTime()
+        // Cancel stale off-screen and outdated-LOD background tile jobs immediately
+        tileCache.updateViewport(
+            lodIndex = lodIndex,
+            minTx = minTx,
+            maxTx = maxTx,
+            minTy = minTy,
+            maxTy = maxTy,
+            centerTx = centerTx,
+            centerTy = centerTy,
+        )
+
         var tilesDrawn = 0
-        var tilesRenderedThisFrame = 0
         var hasPendingTiles = false
 
+        // ZERO stroke iteration on UI thread: ONLY blit cached/fallback bitmaps and enqueue async work.
         for (tx in minTx..maxTx) {
             val tWorldLeft = tx * worldTileSize
             val tScreenLeft = viewport.worldToScreenX(tWorldLeft)
@@ -310,54 +379,40 @@ class StandardDualLayerRenderer(
                     tScreenBottom + 0.5f,
                 )
 
-                val cached = tileCache.getCachedTileOnly(
+                val lookup = tileCache.getCachedTileForDraw(
                     lodIndex = lodIndex,
                     tileX = tx,
                     tileY = ty,
                     backgroundColor = backgroundColor,
                     layersVersion = layersVersion,
+                    generation = sceneGeneration,
                 )
-                if (cached != null) {
-                    canvas.drawBitmap(cached, srcRect, dstRectF, tileDrawPaint)
+                if (lookup != null) {
+                    canvas.drawBitmap(lookup.bitmap, srcRect, dstRectF, tileDrawPaint)
                     tilesDrawn++
-                } else {
-                    val elapsedNanos = System.nanoTime() - frameStartNanos
-                    val canRenderNow = tilesRenderedThisFrame == 0 ||
-                        (tilesRenderedThisFrame < MAX_NEW_TILES_PER_FRAME && elapsedNanos < FRAME_TILE_BUDGET_NANOS)
-                    if (canRenderNow) {
-                        val tileBitmap = tileCache.getOrRenderTile(
-                            lodIndex = lodIndex,
-                            tileX = tx,
-                            tileY = ty,
-                            backgroundColor = backgroundColor,
-                            spatialGrid = spatialGrid,
-                            layers = layers,
-                            layersVersion = layersVersion,
-                            hiddenElementIds = hiddenElementIds,
-                        )
-                        canvas.drawBitmap(tileBitmap, srcRect, dstRectF, tileDrawPaint)
-                        tilesDrawn++
-                        tilesRenderedThisFrame++
-                    } else {
-                        // Draw coarser cached fallback if available and defer exact tile to next vsync frame
-                        val fallback = tileCache.findCoarserFallbackTile(
-                            lodIndex = lodIndex,
-                            tileX = tx,
-                            tileY = ty,
-                            backgroundColor = backgroundColor,
-                            layersVersion = layersVersion,
-                        )
-                        if (fallback != null) {
-                            canvas.drawBitmap(fallback.bitmap, fallback.srcRect, dstRectF, tileDrawPaint)
-                        }
+                    if (!lookup.isFresh) {
+                        tileCache.requestTileAsync(lodIndex, tx, ty, centerTx, centerTy, sceneGeneration)
                         hasPendingTiles = true
                     }
+                } else {
+                    val fallback = tileCache.findCoarserFallbackTile(
+                        lodIndex = lodIndex,
+                        tileX = tx,
+                        tileY = ty,
+                        backgroundColor = backgroundColor,
+                    )
+                    if (fallback != null) {
+                        canvas.drawBitmap(fallback.bitmap, fallback.srcRect, dstRectF, tileDrawPaint)
+                    }
+                    tileCache.requestTileAsync(lodIndex, tx, ty, centerTx, centerTy, sceneGeneration)
+                    hasPendingTiles = true
                 }
             }
         }
 
         drawActiveStroke(canvas, viewport, activeStroke, darkPdfMode = false)
         drawActiveShapePreview(canvas, viewport, overlay.activeShape)
+        drawDraggedStickyOverlay(canvas, viewport, overlay)
         drawLassoOverlay(canvas, viewport, overlay)
         drawLaserOverlay(canvas, viewport, overlay)
         drawEraserCursor(canvas, eraserCursor)
@@ -603,9 +658,11 @@ class StandardDualLayerRenderer(
             }
         }
 
-        // 5. Active Layer & Phase 4 transient overlays
+        // 5. Active Layer & Phase 4–5 transient overlays
+        drawPdfTextSelectionOverlay(canvas, viewport, overlay)
         drawActiveStroke(canvas, viewport, activeStroke, darkPdfMode = activeStroke.isDarkPaper)
         drawActiveShapePreview(canvas, viewport, overlay.activeShape)
+        drawDraggedStickyOverlay(canvas, viewport, overlay)
         drawLassoOverlay(canvas, viewport, overlay)
         drawLaserOverlay(canvas, viewport, overlay)
         drawEraserCursor(canvas, eraserCursor)
@@ -792,6 +849,60 @@ class StandardDualLayerRenderer(
         }
     }
 
+    private fun drawDraggedStickyOverlay(
+        canvas: Canvas,
+        viewport: ViewportState,
+        overlay: Phase4OverlayState,
+    ) {
+        val note = overlay.draggedStickyNote ?: return
+        canvas.save()
+        canvas.scale(viewport.zoom, viewport.zoom)
+        canvas.translate(
+            overlay.draggedStickyOriginDocX - viewport.viewportX,
+            overlay.draggedStickyOriginDocY - viewport.viewportY,
+        )
+        paintHelper.drawElement(
+            canvas = canvas,
+            element = note,
+            reusablePath = activePath,
+            darkPdfMode = false,
+            layerOpacity = overlay.draggedStickyLayerOpacity,
+            renderScale = viewport.zoom,
+        )
+        canvas.restore()
+    }
+
+    private fun drawPdfTextSelectionOverlay(
+        canvas: Canvas,
+        viewport: ViewportState,
+        overlay: Phase4OverlayState,
+    ) {
+        val rects = overlay.pdfTextSelectRects
+        if (rects.isEmpty()) return
+        val ox = overlay.pdfTextSelectOriginDocX
+        val oy = overlay.pdfTextSelectOriginDocY
+        for (i in rects.indices) {
+            val r = rects[i]
+            val sl = viewport.worldToScreenX(ox + r.left)
+            val st = viewport.worldToScreenY(oy + r.top)
+            val sr = viewport.worldToScreenX(ox + r.right)
+            val sb = viewport.worldToScreenY(oy + r.bottom)
+            canvas.drawRoundRect(sl, st, sr, sb, 4f, 4f, pdfSelectFillPaint)
+        }
+        overlay.pdfTextStartHandleWorld?.let { (wx, wy) ->
+            val sx = viewport.worldToScreenX(ox + wx)
+            val sy = viewport.worldToScreenY(oy + wy)
+            canvas.drawCircle(sx, sy, 9f, pdfSelectHandlePaint)
+            canvas.drawCircle(sx, sy, 4f, lassoHandleFillPaint)
+        }
+        overlay.pdfTextEndHandleWorld?.let { (wx, wy) ->
+            val sx = viewport.worldToScreenX(ox + wx)
+            val sy = viewport.worldToScreenY(oy + wy)
+            canvas.drawCircle(sx, sy, 9f, pdfSelectHandlePaint)
+            canvas.drawCircle(sx, sy, 4f, lassoHandleFillPaint)
+        }
+    }
+
     private fun drawEraserCursor(canvas: Canvas, eraserCursor: EraserCursorState) {
         if (!eraserCursor.isVisible) return
         canvas.drawCircle(
@@ -847,24 +958,35 @@ class StandardDualLayerRenderer(
     }
 
     override fun onElementCommitted(element: Element) {
+        sceneGeneration++
+        snapshotDirty = true
         tileCache.invalidateWorldBounds(element.boundingBox)
     }
 
     override fun onElementsRemoved(elements: List<Element>) {
+        if (elements.isEmpty()) return
+        sceneGeneration++
+        snapshotDirty = true
         for (i in elements.indices) {
             tileCache.invalidateWorldBounds(elements[i].boundingBox)
         }
     }
 
     override fun invalidateWorldBounds(bounds: WorldBounds) {
+        sceneGeneration++
+        snapshotDirty = true
         tileCache.invalidateWorldBounds(bounds)
     }
 
     override fun onSceneReloaded() {
+        sceneGeneration++
+        snapshotDirty = true
         tileCache.clearAll()
     }
 
     override fun clearCache() {
+        sceneGeneration++
+        snapshotDirty = true
         tileCache.clearAll()
     }
 
@@ -873,9 +995,6 @@ class StandardDualLayerRenderer(
     }
 
     companion object {
-        private const val FRAME_TILE_BUDGET_NANOS = 6_000_000L // strict <= 6ms per frame on UI thread
-        private const val MAX_NEW_TILES_PER_FRAME = 2
-
         fun createSmartDarkColorFilter(): ColorMatrixColorFilter {
             val invert = ColorMatrix(
                 floatArrayOf(

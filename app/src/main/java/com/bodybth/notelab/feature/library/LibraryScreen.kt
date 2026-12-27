@@ -175,15 +175,17 @@ fun LibraryScreen(
 
     val launchShareSheet: (ExportResult) -> Unit = remember(context) {
         { exported ->
+            val resolvedMime = com.bodybth.notelab.core.pdf.ExportModeRouter.resolveMimeType(exported)
             val contentUri = FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",
                 exported.file,
             )
             val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                type = exported.mimeType
+                type = resolvedMime
                 putExtra(Intent.EXTRA_STREAM, contentUri)
                 putExtra(Intent.EXTRA_SUBJECT, exported.suggestedFileName)
+                clipData = android.content.ClipData.newRawUri(exported.suggestedFileName, contentUri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             context.startActivity(Intent.createChooser(shareIntent, "Share / Open in PdfLab"))
@@ -819,12 +821,16 @@ fun LibraryScreen(
             onExportFullPdf = viewModel::exportFullPdf,
             onExportRangePdf = viewModel::exportRangePdf,
             onExportCurrentImage = viewModel::exportFirstPageImage,
+            onClearExportResult = viewModel::clearExportResult,
             onSaveToStorage = { exported ->
                 pendingSaveExport = exported
-                when (exported.mimeType) {
-                    "application/pdf" -> savePdfExportLauncher.launch(exported.suggestedFileName)
-                    "image/png" -> savePngExportLauncher.launch(exported.suggestedFileName)
-                    else -> saveJpgExportLauncher.launch(exported.suggestedFileName)
+                when (com.bodybth.notelab.core.pdf.ExportModeRouter.resolveLauncherKind(exported)) {
+                    com.bodybth.notelab.core.pdf.ExportLauncherKind.PDF ->
+                        savePdfExportLauncher.launch(exported.suggestedFileName)
+                    com.bodybth.notelab.core.pdf.ExportLauncherKind.PNG ->
+                        savePngExportLauncher.launch(exported.suggestedFileName)
+                    com.bodybth.notelab.core.pdf.ExportLauncherKind.JPEG ->
+                        saveJpgExportLauncher.launch(exported.suggestedFileName)
                 }
             },
             onShareToPdfLab = launchShareSheet,

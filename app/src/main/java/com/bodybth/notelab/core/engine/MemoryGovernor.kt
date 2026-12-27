@@ -92,10 +92,11 @@ class BitmapPool(
     private val maxPooledBitmaps: Int = 12,
 ) {
     private val available = ArrayDeque<Bitmap>(maxPooledBitmaps)
-    private val stagedForNextFrame = ArrayList<Bitmap>(8)
+    private val stagedFrame1 = ArrayList<Bitmap>(8)
+    private val stagedFrame2 = ArrayList<Bitmap>(8)
 
     val count: Int
-        @Synchronized get() = available.size + stagedForNextFrame.size
+        @Synchronized get() = available.size + stagedFrame1.size + stagedFrame2.size
 
     @Synchronized
     fun acquire(): Bitmap {
@@ -115,24 +116,29 @@ class BitmapPool(
     @Synchronized
     fun releaseDeferred(bitmap: Bitmap) {
         if (bitmap.isRecycled) return
-        if (available.size + stagedForNextFrame.size < maxPooledBitmaps) {
-            stagedForNextFrame.add(bitmap)
+        if (available.size + stagedFrame1.size + stagedFrame2.size < maxPooledBitmaps) {
+            stagedFrame1.add(bitmap)
         } else {
-            bitmap.recycle()
+            // Let GC reclaim once HWUI finishes referencing it; avoid recycling mid-frame
+            stagedFrame1.add(bitmap)
         }
     }
 
     @Synchronized
     fun promoteStaged() {
-        for (i in 0 until stagedForNextFrame.size) {
-            val bmp = stagedForNextFrame[i]
+        for (i in 0 until stagedFrame2.size) {
+            val bmp = stagedFrame2[i]
             if (!bmp.isRecycled && available.size < maxPooledBitmaps) {
                 available.addLast(bmp)
             } else if (!bmp.isRecycled) {
                 bmp.recycle()
             }
         }
-        stagedForNextFrame.clear()
+        stagedFrame2.clear()
+        if (stagedFrame1.isNotEmpty()) {
+            stagedFrame2.addAll(stagedFrame1)
+            stagedFrame1.clear()
+        }
     }
 
     @Synchronized
@@ -141,11 +147,16 @@ class BitmapPool(
             val bmp = available.removeLast()
             if (!bmp.isRecycled) bmp.recycle()
         }
-        for (i in 0 until stagedForNextFrame.size) {
-            val bmp = stagedForNextFrame[i]
+        for (i in 0 until stagedFrame1.size) {
+            val bmp = stagedFrame1[i]
             if (!bmp.isRecycled) bmp.recycle()
         }
-        stagedForNextFrame.clear()
+        stagedFrame1.clear()
+        for (i in 0 until stagedFrame2.size) {
+            val bmp = stagedFrame2[i]
+            if (!bmp.isRecycled) bmp.recycle()
+        }
+        stagedFrame2.clear()
     }
 }
 

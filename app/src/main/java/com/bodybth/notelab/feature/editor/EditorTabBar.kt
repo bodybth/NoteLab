@@ -68,7 +68,6 @@ fun EditorTabBar(
     onSelectTab: (OpenTab) -> Unit,
     onCloseTab: (String) -> Unit,
     onOpenNewTabPicker: () -> Unit,
-    onToggleSplitScreen: () -> Unit,
     onCollapseBar: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -176,44 +175,6 @@ fun EditorTabBar(
                     modifier = Modifier.size(30.dp),
                 ) {
                     Icon(Icons.Filled.Add, contentDescription = "Open Tab", modifier = Modifier.size(18.dp))
-                }
-
-                Surface(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(onClick = onToggleSplitScreen),
-                    color = if (splitEnabled) {
-                        MaterialTheme.colorScheme.primaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.surface
-                    },
-                    shape = RoundedCornerShape(8.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.VerticalSplit,
-                            contentDescription = "Split Screen",
-                            tint = if (splitEnabled) {
-                                MaterialTheme.colorScheme.onPrimaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.size(15.dp),
-                        )
-                        Text(
-                            text = if (splitEnabled) "Split ON" else "Split",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = if (splitEnabled) {
-                                MaterialTheme.colorScheme.onPrimaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                            },
-                        )
-                    }
                 }
 
                 if (tabs.size <= 1 && !splitEnabled) {

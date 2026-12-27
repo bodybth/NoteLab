@@ -1157,15 +1157,17 @@ private fun PageThumbnailCard(
     }
 }
 
-private enum class ExportModeOption {
-    FULL_PDF,
-    RANGE_PDF,
-    CURRENT_IMAGE,
+private enum class PendingExportAction {
+    SAVE,
+    SHARE,
 }
 
 /**
  * 3-Mode Export Dialog with Vector PDF output, Current Page PNG/JPG output,
  * Save to Storage (SAF), and Share / Open in PdfLab (FileProvider + ACTION_SEND).
+ *
+ * Strictly validates that any ready [ExportResult] matches the currently selected
+ * [com.bodybth.notelab.core.pdf.ExportModeOption] so Full PDF / Pages PDF NEVER output an image.
  */
 @Composable
 fun ExportDialog(
@@ -1182,14 +1184,15 @@ fun ExportDialog(
     onShareToPdfLab: (ExportResult) -> Unit,
     onDismiss: () -> Unit,
     initialPageRange: String? = null,
+    onClearExportResult: () -> Unit = {},
 ) {
-    var mode by remember(initialPageRange) {
+    val canSelectPageRange = isPdfDocument || totalPages > 1
+    var mode by remember(initialPageRange, totalPages) {
         mutableStateOf(
-            when {
-                !initialPageRange.isNullOrBlank() && isPdfDocument -> ExportModeOption.RANGE_PDF
-                isPdfDocument -> ExportModeOption.FULL_PDF
-                else -> ExportModeOption.CURRENT_IMAGE
-            },
+            com.bodybth.notelab.core.pdf.ExportModeRouter.defaultInitialMode(
+                totalPages = if (canSelectPageRange) totalPages else 1,
+                initialPageRange = initialPageRange,
+            ),
         )
     }
     var rangeInput by remember(initialPageRange, totalPages) {
@@ -1198,9 +1201,65 @@ fun ExportDialog(
     var includeAnnotations by remember { mutableStateOf(true) }
     var imageFormat by remember { mutableStateOf(ImageExportFormat.PNG) }
     var imageScale by remember { mutableFloatStateOf(2f) }
+    var pendingAction by remember { mutableStateOf<PendingExportAction?>(null) }
+    var lastRequestedSpec by remember { mutableStateOf<com.bodybth.notelab.core.pdf.ExportRequestSpec?>(null) }
+
+    val currentSpec = com.bodybth.notelab.core.pdf.ExportRequestSpec(
+        mode = mode,
+        rangeInput = rangeInput,
+        includeAnnotations = includeAnnotations,
+        imageFormat = imageFormat,
+        imageScale = imageScale,
+    )
+
+    fun invalidateStaleResult() {
+        pendingAction = null
+        lastRequestedSpec = null
+        onClearExportResult()
+    }
 
     val rangeValidation = remember(rangeInput, totalPages) {
         PageRangeParser.parse(rangeInput, totalPages)
+    }
+    val canRunCurrentExport = !isExporting &&
+        (mode != com.bodybth.notelab.core.pdf.ExportModeOption.RANGE_PDF || rangeValidation is PageRangeResult.Valid)
+
+    val matchingExportResult = exportResult?.takeIf { result ->
+        com.bodybth.notelab.core.pdf.ExportModeRouter.resultMatchesMode(result, mode, imageFormat) &&
+            (lastRequestedSpec == null || lastRequestedSpec == currentSpec)
+    }
+
+    LaunchedEffect(matchingExportResult, isExporting, pendingAction) {
+        val action = pendingAction ?: return@LaunchedEffect
+        val ready = matchingExportResult ?: return@LaunchedEffect
+        if (isExporting) return@LaunchedEffect
+        pendingAction = null
+        when (action) {
+            PendingExportAction.SAVE -> onSaveToStorage(ready)
+            PendingExportAction.SHARE -> onShareToPdfLab(ready)
+        }
+    }
+
+    fun triggerExportForCurrentMode(followUpAction: PendingExportAction?) {
+        if (!canRunCurrentExport) return
+        val existing = matchingExportResult
+        if (existing != null && followUpAction != null) {
+            when (followUpAction) {
+                PendingExportAction.SAVE -> onSaveToStorage(existing)
+                PendingExportAction.SHARE -> onShareToPdfLab(existing)
+            }
+            return
+        }
+        lastRequestedSpec = currentSpec
+        pendingAction = followUpAction
+        when (mode) {
+            com.bodybth.notelab.core.pdf.ExportModeOption.FULL_PDF ->
+                onExportFullPdf(includeAnnotations)
+            com.bodybth.notelab.core.pdf.ExportModeOption.RANGE_PDF ->
+                onExportRangePdf(rangeInput, includeAnnotations)
+            com.bodybth.notelab.core.pdf.ExportModeOption.CURRENT_IMAGE ->
+                onExportCurrentImage(imageFormat, imageScale, includeAnnotations)
+        }
     }
 
     AlertDialog(
@@ -1212,27 +1271,42 @@ fun ExportDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (isPdfDocument) {
+                    FilterChip(
+                        selected = mode == com.bodybth.notelab.core.pdf.ExportModeOption.FULL_PDF,
+                        onClick = {
+                            if (mode != com.bodybth.notelab.core.pdf.ExportModeOption.FULL_PDF) {
+                                mode = com.bodybth.notelab.core.pdf.ExportModeOption.FULL_PDF
+                                invalidateStaleResult()
+                            }
+                        },
+                        label = { Text("Full PDF") },
+                    )
+                    if (canSelectPageRange && totalPages > 1) {
                         FilterChip(
-                            selected = mode == ExportModeOption.FULL_PDF,
-                            onClick = { mode = ExportModeOption.FULL_PDF },
-                            label = { Text("Full PDF") },
-                        )
-                        FilterChip(
-                            selected = mode == ExportModeOption.RANGE_PDF,
-                            onClick = { mode = ExportModeOption.RANGE_PDF },
+                            selected = mode == com.bodybth.notelab.core.pdf.ExportModeOption.RANGE_PDF,
+                            onClick = {
+                                if (mode != com.bodybth.notelab.core.pdf.ExportModeOption.RANGE_PDF) {
+                                    mode = com.bodybth.notelab.core.pdf.ExportModeOption.RANGE_PDF
+                                    invalidateStaleResult()
+                                }
+                            },
                             label = { Text("Pages PDF") },
                         )
                     }
                     FilterChip(
-                        selected = mode == ExportModeOption.CURRENT_IMAGE,
-                        onClick = { mode = ExportModeOption.CURRENT_IMAGE },
+                        selected = mode == com.bodybth.notelab.core.pdf.ExportModeOption.CURRENT_IMAGE,
+                        onClick = {
+                            if (mode != com.bodybth.notelab.core.pdf.ExportModeOption.CURRENT_IMAGE) {
+                                mode = com.bodybth.notelab.core.pdf.ExportModeOption.CURRENT_IMAGE
+                                invalidateStaleResult()
+                            }
+                        },
                         label = { Text("Page Image") },
                     )
                 }
 
                 when (mode) {
-                    ExportModeOption.FULL_PDF -> {
+                    com.bodybth.notelab.core.pdf.ExportModeOption.FULL_PDF -> {
                         Text(
                             text = "Exports all $totalPages page(s) as a lossless vector PDF preserving margins, rotations, and editable vector ink paths.",
                             style = MaterialTheme.typography.bodySmall,
@@ -1240,10 +1314,13 @@ fun ExportDialog(
                         )
                     }
 
-                    ExportModeOption.RANGE_PDF -> {
+                    com.bodybth.notelab.core.pdf.ExportModeOption.RANGE_PDF -> {
                         OutlinedTextField(
                             value = rangeInput,
-                            onValueChange = { rangeInput = it },
+                            onValueChange = {
+                                rangeInput = it
+                                invalidateStaleResult()
+                            },
                             label = { Text("Page Range (e.g. 1-5, 8)") },
                             singleLine = true,
                             isError = rangeValidation is PageRangeResult.Invalid,
@@ -1259,7 +1336,7 @@ fun ExportDialog(
                         )
                     }
 
-                    ExportModeOption.CURRENT_IMAGE -> {
+                    com.bodybth.notelab.core.pdf.ExportModeOption.CURRENT_IMAGE -> {
                         Text(
                             text = "Exports Page $currentPageNumber as a crisp raster image.",
                             style = MaterialTheme.typography.bodySmall,
@@ -1269,18 +1346,33 @@ fun ExportDialog(
                             ImageExportFormat.entries.forEach { fmt ->
                                 FilterChip(
                                     selected = imageFormat == fmt,
-                                    onClick = { imageFormat = fmt },
+                                    onClick = {
+                                        if (imageFormat != fmt) {
+                                            imageFormat = fmt
+                                            invalidateStaleResult()
+                                        }
+                                    },
                                     label = { Text(fmt.name) },
                                 )
                             }
                             FilterChip(
                                 selected = imageScale == 1f,
-                                onClick = { imageScale = 1f },
+                                onClick = {
+                                    if (imageScale != 1f) {
+                                        imageScale = 1f
+                                        invalidateStaleResult()
+                                    }
+                                },
                                 label = { Text("1x") },
                             )
                             FilterChip(
                                 selected = imageScale == 2f,
-                                onClick = { imageScale = 2f },
+                                onClick = {
+                                    if (imageScale != 2f) {
+                                        imageScale = 2f
+                                        invalidateStaleResult()
+                                    }
+                                },
                                 label = { Text("2x HD") },
                             )
                         }
@@ -1300,7 +1392,13 @@ fun ExportDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Switch(checked = includeAnnotations, onCheckedChange = { includeAnnotations = it })
+                    Switch(
+                        checked = includeAnnotations,
+                        onCheckedChange = {
+                            includeAnnotations = it
+                            invalidateStaleResult()
+                        },
+                    )
                 }
 
                 if (isExporting) {
@@ -1314,58 +1412,44 @@ fun ExportDialog(
                     }
                 }
 
-                if (exportResult != null && !isExporting) {
+                if (matchingExportResult != null && !isExporting) {
                     HorizontalDivider()
                     Text(
-                        text = "Ready: ${exportResult.suggestedFileName}",
+                        text = "Ready: ${matchingExportResult.suggestedFileName}",
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.primary,
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        enabled = canRunCurrentExport,
+                        onClick = { triggerExportForCurrentMode(PendingExportAction.SAVE) },
+                        modifier = Modifier.weight(1f),
                     ) {
-                        OutlinedButton(
-                            onClick = { onSaveToStorage(exportResult) },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(Icons.Filled.SaveAlt, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Save")
-                        }
-                        Button(
-                            onClick = { onShareToPdfLab(exportResult) },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(Icons.Filled.IosShare, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Share / PdfLab")
-                        }
+                        Icon(Icons.Filled.SaveAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Save")
+                    }
+                    Button(
+                        enabled = canRunCurrentExport,
+                        onClick = { triggerExportForCurrentMode(PendingExportAction.SHARE) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Filled.IosShare, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Share / PdfLab")
                     }
                 }
             }
         },
-        confirmButton = {
-            if (exportResult == null) {
-                Button(
-                    enabled = !isExporting &&
-                        (mode != ExportModeOption.RANGE_PDF || rangeValidation is PageRangeResult.Valid),
-                    onClick = {
-                        when (mode) {
-                            ExportModeOption.FULL_PDF -> onExportFullPdf(includeAnnotations)
-                            ExportModeOption.RANGE_PDF -> onExportRangePdf(rangeInput, includeAnnotations)
-                            ExportModeOption.CURRENT_IMAGE ->
-                                onExportCurrentImage(imageFormat, imageScale, includeAnnotations)
-                        }
-                    },
-                ) {
-                    Text("Export")
-                }
-            }
-        },
+        confirmButton = {},
         dismissButton = {
             TextButton(enabled = !isExporting, onClick = onDismiss) {
-                Text(if (exportResult != null) "Done" else "Cancel")
+                Text(if (matchingExportResult != null) "Done" else "Cancel")
             }
         },
     )

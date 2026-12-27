@@ -67,7 +67,8 @@ enum class ToolType(val id: Byte) {
     SHAPES(6),
     LASSO(7),
     LASER(8),
-    TEXT(9);
+    TEXT(9),
+    PDF_SELECT(10);
 
     val isDrawingTool: Boolean
         get() = this == PEN || this == PENCIL || this == HIGHLIGHTER

@@ -79,6 +79,7 @@ fun ToolOptionsPopover(
     onLassoPaste: () -> Unit,
     onPasteSystemText: () -> Unit,
     onAddStickyNote: () -> Unit = {},
+    onSetPdfSelectSubMode: (PdfSelectSubMode) -> Unit = {},
     onClearPage: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
@@ -112,6 +113,7 @@ fun ToolOptionsPopover(
                         ToolType.LASSO -> "Lasso Selection"
                         ToolType.LASER -> "Laser Pointer"
                         ToolType.TEXT -> "Text Box & Sticky Notes"
+                        ToolType.PDF_SELECT -> "PDF Select"
                         ToolType.HAND -> "Hand Navigation"
                     },
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
@@ -472,6 +474,41 @@ fun ToolOptionsPopover(
                             Text("Paste Text from Clipboard")
                         }
                     }
+                }
+
+                ToolType.PDF_SELECT -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChip(
+                            selected = toolState.pdfSelectSubMode == PdfSelectSubMode.SELECT_TEXT,
+                            onClick = {
+                                onSetPdfSelectSubMode(PdfSelectSubMode.SELECT_TEXT)
+                                onDismiss()
+                            },
+                            label = { Text("Select Text") },
+                            modifier = Modifier.weight(1f),
+                        )
+                        FilterChip(
+                            selected = toolState.pdfSelectSubMode == PdfSelectSubMode.SELECT_REGION,
+                            onClick = {
+                                onSetPdfSelectSubMode(PdfSelectSubMode.SELECT_REGION)
+                                onDismiss()
+                            },
+                            label = { Text("Select Region") },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Text(
+                        text = if (toolState.pdfSelectSubMode == PdfSelectSubMode.SELECT_TEXT) {
+                            "Drag across PDF text to Copy, Highlight, Underline, or convert to a Text Box."
+                        } else {
+                            "Drag a rectangular frame over any PDF diagram or equation to Copy, Insert, or Share a snip."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
 
                 ToolType.HAND -> Unit

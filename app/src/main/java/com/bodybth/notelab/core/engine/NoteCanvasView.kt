@@ -77,6 +77,8 @@ class NoteCanvasView @JvmOverloads constructor(
         ) {}
         fun onOpenTextEditor(pageId: String, textElement: com.bodybth.notelab.core.model.TextElement) {}
         fun onOpenStickyNote(pageId: String, stickyNote: com.bodybth.notelab.core.model.StickyNoteElement) {}
+        fun onPdfTextSelectionChanged(pageId: String?, selection: com.bodybth.notelab.core.pdf.PdfTextSelectionRange?) {}
+        fun onPdfPageHasNoSelectableText() {}
         fun onPaneFocused() {}
         fun onBlockedByLayerState(message: String) {}
     }
@@ -102,6 +104,7 @@ class NoteCanvasView @JvmOverloads constructor(
     private var renderer: CanvasRenderer? = null
     private var pdfTileCache: PdfTileCache? = null
     private var pdfController: PdfDocumentController? = null
+    private var pdfTextLayoutExtractor: com.bodybth.notelab.core.pdf.PdfTextLayoutExtractor? = null
     private var pageStorage: PageStorageManager? = null
     private var imageBitmapCache: ImageBitmapCache? = null
     private var performanceMonitor: PerformanceMonitor? = null
@@ -232,6 +235,7 @@ class NoteCanvasView @JvmOverloads constructor(
                     ToolType.LASSO -> beginLassoGesture(target, docX, docY)
                     ToolType.SHAPES -> beginDedicatedShapeGesture(target, docX, docY)
                     ToolType.TEXT -> handleTextToolTap(target, docX, docY)
+                    ToolType.PDF_SELECT -> beginPdfTextSelectGesture(docX, docY)
                     ToolType.PEN, ToolType.PENCIL, ToolType.HIGHLIGHTER -> {
                         beginFreehandStrokeGesture(target, screenX, screenY, docX, docY)
                     }
@@ -248,6 +252,11 @@ class NoteCanvasView @JvmOverloads constructor(
                     overlay.nowMs = SystemClock.uptimeMillis()
                     overlay.laser.move(docX, docY, overlay.nowMs, overlay.laserMode == LaserMode.DOT)
                     postInvalidateOnAnimation()
+                    return
+                }
+
+                if (activeTool == ToolType.PDF_SELECT) {
+                    updatePdfTextSelectGesture(docX, docY)
                     return
                 }
 
@@ -291,6 +300,11 @@ class NoteCanvasView @JvmOverloads constructor(
                     return
                 }
 
+                if (activeTool == ToolType.PDF_SELECT) {
+                    commitPdfTextSelectGesture()
+                    return
+                }
+
                 if (activeTool == ToolType.LASSO) {
                     commitLassoGesture()
                     return
@@ -310,6 +324,9 @@ class NoteCanvasView @JvmOverloads constructor(
                 snappedFromHandwriting = false
                 if (activeTool == ToolType.LASER) {
                     overlay.laser.end()
+                }
+                if (activeTool == ToolType.PDF_SELECT) {
+                    cancelPdfTextSelectGesture()
                 }
                 if (activeTool == ToolType.LASSO) {
                     cancelLassoGesture()
@@ -504,10 +521,16 @@ class NoteCanvasView @JvmOverloads constructor(
         pageStorage: PageStorageManager,
         listener: EngineListener,
         imageBitmapCache: ImageBitmapCache? = null,
+        pdfTextLayoutExtractor: com.bodybth.notelab.core.pdf.PdfTextLayoutExtractor? = null,
     ) {
         this.imageBitmapCache = imageBitmapCache
+        this.pdfTextLayoutExtractor = pdfTextLayoutExtractor
         if (renderer == null) {
-            renderer = StandardDualLayerRenderer(memoryGovernor, imageBitmapCache)
+            renderer = StandardDualLayerRenderer(
+                memoryGovernor = memoryGovernor,
+                imageBitmapCache = imageBitmapCache,
+                onTileReady = { postInvalidateOnAnimation() },
+            )
         }
         if (pdfTileCache == null) {
             pdfTileCache = PdfTileCache(
@@ -713,6 +736,9 @@ class NoteCanvasView @JvmOverloads constructor(
     ) {
         if (this.activeTool == ToolType.LASSO && toolType != ToolType.LASSO && overlay.lasso.hasSelection) {
             clearLassoSelection()
+        }
+        if (this.activeTool == ToolType.PDF_SELECT && toolType != ToolType.PDF_SELECT && activePdfTextSelection != null) {
+            clearPdfTextSelection()
         }
         this.activeTool = toolType
         this.currentBrush = brushConfig
@@ -1697,6 +1723,9 @@ class NoteCanvasView @JvmOverloads constructor(
     )
 
     private var pendingStickyTap: PendingStickyTap? = null
+    private val collapsedStickyDrag: CollapsedStickyDragController by lazy {
+        CollapsedStickyDragController(touchSlopPx = 8f * density)
+    }
     private var lastExpandedStickyTapMs: Long = 0L
     private var lastExpandedStickyTapId: String? = null
     private var lastExpandedStickyTapPageId: String? = null
@@ -1718,12 +1747,118 @@ class NoteCanvasView @JvmOverloads constructor(
         return true
     }
 
+    private fun clearCollapsedStickyDragVisuals() {
+        val orig = collapsedStickyDrag.originalNote
+        if (orig != null) {
+            hiddenElementIds.remove(orig.id)
+            renderer?.invalidateWorldBounds(orig.boundingBox.expandedBy(12f))
+        }
+        overlay.draggedStickyNote = null
+        collapsedStickyDrag.cancel()
+    }
+
     private fun tryHandleStickyNoteDirectTap(event: MotionEvent): Boolean {
-        if (activeTool == ToolType.ERASER || activeTool == ToolType.LASER) {
+        if (activeTool == ToolType.ERASER || activeTool == ToolType.LASER || activeTool == ToolType.PDF_SELECT) {
             pendingStickyTap = null
+            if (collapsedStickyDrag.isActive) clearCollapsedStickyDragVisuals()
             return false
         }
 
+        // 1. Active collapsed Sticky Note tap-vs-drag gesture (8dp slop)
+        if (collapsedStickyDrag.isActive) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    val idx = event.findPointerIndex(collapsedStickyDrag.pointerId)
+                    if (idx >= 0) {
+                        val justStartedDrag = collapsedStickyDrag.onMove(
+                            screenX = event.getX(idx),
+                            screenY = event.getY(idx),
+                            zoom = viewport.zoom,
+                        )
+                        if (justStartedDrag) {
+                            val orig = collapsedStickyDrag.originalNote
+                            if (orig != null) {
+                                hiddenElementIds.add(orig.id)
+                                renderer?.invalidateWorldBounds(orig.boundingBox.expandedBy(12f))
+                            }
+                        }
+                        if (collapsedStickyDrag.isDragging) {
+                            overlay.draggedStickyNote = collapsedStickyDrag.previewNote
+                            invalidate()
+                        }
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (!collapsedStickyDrag.isDragging) {
+                        clearCollapsedStickyDragVisuals()
+                        invalidate()
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                    val upIdx = event.actionIndex
+                    if (event.getPointerId(upIdx) == collapsedStickyDrag.pointerId) {
+                        val origBeforeFinish = collapsedStickyDrag.originalNote
+                        val wasDragging = collapsedStickyDrag.isDragging
+                        val outcome = collapsedStickyDrag.onUp()
+                        overlay.draggedStickyNote = null
+                        if (origBeforeFinish != null && wasDragging) {
+                            hiddenElementIds.remove(origBeforeFinish.id)
+                        }
+                        when (outcome) {
+                            is CollapsedStickyDragController.DragOutcome.DragMoved -> {
+                                applyElementReplacement(
+                                    pageId = outcome.pageId,
+                                    removed = listOf(outcome.original),
+                                    added = listOf(outcome.moved),
+                                )
+                                if (overlay.lasso.selectedPageId == outcome.pageId && outcome.original.id in overlay.lasso.selectedIds) {
+                                    overlay.lasso.setSelection(outcome.pageId, listOf(outcome.moved))
+                                    notifyLassoSelectionScreenBounds()
+                                }
+                                invalidate()
+                            }
+                            is CollapsedStickyDragController.DragOutcome.TapToExpand -> {
+                                if (
+                                    activeTool == ToolType.LASSO &&
+                                    !(overlay.lasso.selectedPageId == outcome.pageId && outcome.note.id in overlay.lasso.selectedIds)
+                                ) {
+                                    // 1-tap Lasso selection of collapsed sticky note
+                                    val lp = if (isMultiPageMode) {
+                                        layoutEngine.getPageById(outcome.pageId)
+                                    } else {
+                                        null
+                                    }
+                                    overlay.lassoOriginDocX = lp?.originDocX ?: 0f
+                                    overlay.lassoOriginDocY = lp?.originDocY ?: 0f
+                                    overlay.lassoDarkPaper = if (lp != null) {
+                                        if (lp.page.isPdfPage) smartDarkMode else lp.page.paperTint.isDark
+                                    } else {
+                                        false
+                                    }
+                                    overlay.lasso.setSelection(outcome.pageId, listOf(outcome.note))
+                                    notifyLassoSelectionScreenBounds()
+                                    invalidate()
+                                } else {
+                                    toggleStickyNoteCollapsed(outcome.pageId, outcome.note.id)
+                                }
+                            }
+                            CollapsedStickyDragController.DragOutcome.None -> Unit
+                        }
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    clearCollapsedStickyDragVisuals()
+                    invalidate()
+                    return true
+                }
+                else -> return true
+            }
+        }
+
+        // 2. Active expanded-note header button / double-tap tracking
         val activeTap = pendingStickyTap
         if (activeTap != null) {
             when (event.actionMasked) {
@@ -1787,7 +1922,8 @@ class NoteCanvasView @JvmOverloads constructor(
         val localX = docX - target.originDocX
         val localY = docY - target.originDocY
 
-        val visibleEditableLayerIds = getLayersForPage(target.pageId)
+        val pageLayers = getLayersForPage(target.pageId)
+        val visibleEditableLayerIds = pageLayers
             .filter { it.isEditable }
             .map { it.id }
             .toSet()
@@ -1802,13 +1938,16 @@ class NoteCanvasView @JvmOverloads constructor(
             if (note.isCollapsed) {
                 val badge = note.collapsedBadgeBounds().expandedBy(padWorld)
                 if (localX in badge.left..badge.right && localY in badge.top..badge.bottom) {
-                    pendingStickyTap = PendingStickyTap(
+                    val layerAlpha = pageLayers.firstOrNull { it.id == note.layerId }?.opacity ?: 1f
+                    overlay.draggedStickyOriginDocX = target.originDocX
+                    overlay.draggedStickyOriginDocY = target.originDocY
+                    overlay.draggedStickyLayerOpacity = layerAlpha
+                    collapsedStickyDrag.begin(
                         pointerId = event.getPointerId(0),
+                        pageId = target.pageId,
+                        note = note,
                         downScreenX = sx,
                         downScreenY = sy,
-                        pageId = target.pageId,
-                        noteId = note.id,
-                        action = StickyDirectAction.TOGGLE_COLLAPSE,
                     )
                     return true
                 }
@@ -1971,6 +2110,7 @@ class NoteCanvasView @JvmOverloads constructor(
                 viewHeight = height,
                 viewport = viewport,
                 spatialGrid = infiniteSpatialGrid,
+                elementsSnapshotProvider = { ArrayList(infiniteElementsById.values) },
                 layers = infiniteLayers,
                 layersVersion = infiniteLayersVersion,
                 totalStrokes = infiniteElementsById.size,
@@ -1984,7 +2124,7 @@ class NoteCanvasView @JvmOverloads constructor(
             )
         }
 
-        if (laserNeedsNextFrame || renderStats.hasPendingTiles) {
+        if (laserNeedsNextFrame) {
             postInvalidateOnAnimation()
         }
 
@@ -2805,6 +2945,216 @@ class NoteCanvasView @JvmOverloads constructor(
 
         val textY = pullPillRect.centerY() - (pullPillTextPaint.descent() + pullPillTextPaint.ascent()) * 0.5f
         canvas.drawText(label, cx, textY, pullPillTextPaint)
+    }
+
+    // ---- Phase 5.2: PDF Text Selection (Lazy Per-Page Extraction + Vector Highlight/Underline/TextBox) ----
+
+    private var activePdfSelectPageId: String? = null
+    private var activePdfSelectLayout: com.bodybth.notelab.core.pdf.PdfPageTextLayout? = null
+    private var activePdfSelectAnchorIndex: Int = -1
+    private var activePdfSelectDraggingHandle: Int = 0 // 0 = new drag, 1 = start handle, 2 = end handle
+    private var activePdfTextSelection: com.bodybth.notelab.core.pdf.PdfTextSelectionRange? = null
+    private var pdfSelectLoadJob: kotlinx.coroutines.Job? = null
+
+    fun clearPdfTextSelection() {
+        pdfSelectLoadJob?.cancel()
+        pdfSelectLoadJob = null
+        activePdfSelectPageId = null
+        activePdfSelectLayout = null
+        activePdfSelectAnchorIndex = -1
+        activePdfSelectDraggingHandle = 0
+        activePdfTextSelection = null
+        overlay.pdfTextSelectPageId = null
+        overlay.pdfTextSelectRects = emptyList()
+        overlay.pdfTextStartHandleWorld = null
+        overlay.pdfTextEndHandleWorld = null
+        engineListener?.onPdfTextSelectionChanged(null, null)
+        invalidate()
+    }
+
+    private fun beginPdfTextSelectGesture(docX: Float, docY: Float) {
+        if (!isMultiPageMode) {
+            engineListener?.onPdfPageHasNoSelectableText()
+            return
+        }
+        val lp = layoutEngine.findTargetPageForPoint(docX, docY) ?: return
+        val pdfSource = lp.page.pdfSourcePath ?: primaryPdfSource
+        val pdfPageIdx = lp.page.pdfSourcePageIndex
+        if (pdfSource == null || pdfPageIdx == null) {
+            engineListener?.onPdfPageHasNoSelectableText()
+            return
+        }
+        val extractor = pdfTextLayoutExtractor ?: return
+        val localX = docX - lp.originDocX
+        val localY = docY - lp.originDocY
+
+        overlay.pdfTextSelectPageId = lp.page.id
+        overlay.pdfTextSelectOriginDocX = lp.originDocX
+        overlay.pdfTextSelectOriginDocY = lp.originDocY
+        activePdfSelectPageId = lp.page.id
+
+        val cached = extractor.getCached(pdfSource, pdfPageIdx, lp.page.rotation)
+        if (cached != null) {
+            startPdfSelectionWithLayout(cached, localX, localY)
+            return
+        }
+
+        // Lazy on-demand extraction of ONLY this single PDF page on Dispatchers.IO
+        pdfSelectLoadJob?.cancel()
+        pdfSelectLoadJob = viewScope?.launch {
+            val layout = runCatching {
+                extractor.extractPageLayout(pdfSource, pdfPageIdx, lp.page.rotation)
+            }.getOrNull()
+            if (layout == null || !layout.hasSelectableText) {
+                clearPdfTextSelection()
+                engineListener?.onPdfPageHasNoSelectableText()
+            } else {
+                startPdfSelectionWithLayout(layout, localX, localY)
+                commitPdfTextSelectGesture()
+            }
+        }
+    }
+
+    private fun startPdfSelectionWithLayout(
+        layout: com.bodybth.notelab.core.pdf.PdfPageTextLayout,
+        localX: Float,
+        localY: Float,
+    ) {
+        if (!layout.hasSelectableText) {
+            clearPdfTextSelection()
+            engineListener?.onPdfPageHasNoSelectableText()
+            return
+        }
+        activePdfSelectLayout = layout
+
+        // Check if grabbing existing start/end handle first
+        val existing = activePdfTextSelection
+        val handleHitRadiusWorld = (22f * density) / viewport.zoom.coerceAtLeast(0.25f)
+        if (existing != null) {
+            val (shx, shy) = existing.startHandle
+            val (ehx, ehy) = existing.endHandle
+            if (hypot((localX - shx).toDouble(), (localY - shy).toDouble()) <= handleHitRadiusWorld) {
+                activePdfSelectDraggingHandle = 1
+                activePdfSelectAnchorIndex = existing.endIndex
+                return
+            }
+            if (hypot((localX - ehx).toDouble(), (localY - ehy).toDouble()) <= handleHitRadiusWorld) {
+                activePdfSelectDraggingHandle = 2
+                activePdfSelectAnchorIndex = existing.startIndex
+                return
+            }
+        }
+
+        activePdfSelectDraggingHandle = 0
+        val idx = com.bodybth.notelab.core.pdf.PdfTextSelectionHelper.findNearestGlyphIndex(layout, localX, localY)
+        if (idx < 0) {
+            activePdfSelectAnchorIndex = -1
+            activePdfTextSelection = null
+            overlay.pdfTextSelectRects = emptyList()
+            overlay.pdfTextStartHandleWorld = null
+            overlay.pdfTextEndHandleWorld = null
+            engineListener?.onPdfTextSelectionChanged(null, null)
+            invalidate()
+            return
+        }
+        activePdfSelectAnchorIndex = idx
+        applyPdfSelectionIndices(layout, idx, idx)
+    }
+
+    private fun updatePdfTextSelectGesture(docX: Float, docY: Float) {
+        val layout = activePdfSelectLayout ?: return
+        if (activePdfSelectAnchorIndex < 0) return
+        val localX = docX - overlay.pdfTextSelectOriginDocX
+        val localY = docY - overlay.pdfTextSelectOriginDocY
+        val curIdx = com.bodybth.notelab.core.pdf.PdfTextSelectionHelper.findNearestGlyphIndex(
+            layout = layout,
+            worldX = localX,
+            worldY = localY,
+            maxSnapDistancePt = 160f,
+        )
+        if (curIdx >= 0) {
+            applyPdfSelectionIndices(layout, activePdfSelectAnchorIndex, curIdx)
+        }
+    }
+
+    private fun applyPdfSelectionIndices(
+        layout: com.bodybth.notelab.core.pdf.PdfPageTextLayout,
+        idxA: Int,
+        idxB: Int,
+    ) {
+        val sel = com.bodybth.notelab.core.pdf.PdfTextSelectionHelper.selectGlyphRange(layout, idxA, idxB)
+        activePdfTextSelection = sel
+        overlay.pdfTextSelectRects = sel?.lineRects ?: emptyList()
+        overlay.pdfTextStartHandleWorld = sel?.startHandle
+        overlay.pdfTextEndHandleWorld = sel?.endHandle
+        invalidate()
+    }
+
+    private fun commitPdfTextSelectGesture() {
+        val sel = activePdfTextSelection
+        val pid = activePdfSelectPageId
+        activePdfSelectDraggingHandle = 0
+        if (sel != null && pid != null && sel.selectedText.isNotBlank()) {
+            engineListener?.onPdfTextSelectionChanged(pid, sel)
+        } else {
+            engineListener?.onPdfTextSelectionChanged(null, null)
+        }
+    }
+
+    private fun cancelPdfTextSelectGesture() {
+        activePdfSelectDraggingHandle = 0
+    }
+
+    fun applyPdfTextHighlight(colorArgb: Int, opacity: Float = 0.42f): Boolean {
+        val pageId = activePdfSelectPageId ?: return false
+        val sel = activePdfTextSelection ?: return false
+        if (sel.lineRects.isEmpty()) return false
+        val activeLayer = resolveActiveLayerForPage(pageId, getLayersForPage(pageId))
+            ?.takeIf { it.isEditable } ?: return false
+        val strokes = com.bodybth.notelab.core.pdf.PdfTextSelectionHelper.buildHighlightStrokes(
+            layerId = activeLayer.id,
+            lineRects = sel.lineRects,
+            colorArgb = colorArgb,
+            opacity = opacity,
+        )
+        if (strokes.isEmpty()) return false
+        applyElementReplacement(pageId, removed = emptyList(), added = strokes)
+        clearPdfTextSelection()
+        return true
+    }
+
+    fun applyPdfTextUnderline(colorArgb: Int): Boolean {
+        val pageId = activePdfSelectPageId ?: return false
+        val sel = activePdfTextSelection ?: return false
+        if (sel.lineRects.isEmpty()) return false
+        val activeLayer = resolveActiveLayerForPage(pageId, getLayersForPage(pageId))
+            ?.takeIf { it.isEditable } ?: return false
+        val strokes = com.bodybth.notelab.core.pdf.PdfTextSelectionHelper.buildUnderlineStrokes(
+            layerId = activeLayer.id,
+            lineRects = sel.lineRects,
+            colorArgb = colorArgb,
+        )
+        if (strokes.isEmpty()) return false
+        applyElementReplacement(pageId, removed = emptyList(), added = strokes)
+        clearPdfTextSelection()
+        return true
+    }
+
+    fun applyPdfTextToTextBox(colorArgb: Int): Boolean {
+        val pageId = activePdfSelectPageId ?: return false
+        val sel = activePdfTextSelection ?: return false
+        if (sel.selectedText.isBlank()) return false
+        val activeLayer = resolveActiveLayerForPage(pageId, getLayersForPage(pageId))
+            ?.takeIf { it.isEditable } ?: return false
+        val textEl = com.bodybth.notelab.core.pdf.PdfTextSelectionHelper.buildTextBoxFromSelection(
+            layerId = activeLayer.id,
+            selectedText = sel.selectedText,
+            lineRects = sel.lineRects,
+            colorArgb = colorArgb,
+        )
+        applyElementReplacement(pageId, removed = emptyList(), added = listOf(textEl))
+        clearPdfTextSelection()
+        return true
     }
 
     private fun notifyHistoryChanged() {

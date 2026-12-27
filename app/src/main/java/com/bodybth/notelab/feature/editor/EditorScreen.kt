@@ -166,6 +166,7 @@ fun WorkspaceScreen(
             imageAssetStore = container.imageAssetStore,
             imageBitmapCache = container.imageBitmapCache,
             pdfSearchEngine = container.pdfSearchEngine,
+            pdfTextLayoutExtractor = container.pdfTextLayoutExtractor,
         ),
     )
 
@@ -184,6 +185,7 @@ fun WorkspaceScreen(
                 imageAssetStore = container.imageAssetStore,
                 imageBitmapCache = container.imageBitmapCache,
                 pdfSearchEngine = container.pdfSearchEngine,
+                pdfTextLayoutExtractor = container.pdfTextLayoutExtractor,
             ),
         )
     } else {
@@ -493,14 +495,6 @@ fun WorkspaceScreen(
                     }
                 },
                 onOpenNewTabPicker = { documentPickerPurpose = DocumentPickerPurpose.OPEN_NEW_TAB },
-                onToggleSplitScreen = {
-                    if (workspaceState.splitEnabled) {
-                        secondaryViewModel?.flushAllSnapshotsNow()
-                        onUpdateWorkspace(TabWorkspaceController.closeSplit(workspaceState).state)
-                    } else {
-                        documentPickerPurpose = DocumentPickerPurpose.PICK_FOR_SPLIT
-                    }
-                },
                 onCollapseBar = { tabBarExpandedManually = false },
             )
         }
@@ -677,6 +671,11 @@ fun WorkspaceScreen(
                             )
                         },
                         onCancelCrop = { activeCropSession = null },
+                        onFallbackToRegionSelect = {
+                            primaryViewModel.setPdfSelectSubMode(PdfSelectSubMode.SELECT_REGION)
+                            primaryViewModel.setStatusMessage("No selectable text on this page — switched to Region Select")
+                            activeCropSession = CropSession(pane = WorkspacePane.PRIMARY, isRecroppingExistingImage = false)
+                        },
                         onPasteSystemText = { pasteSystemTextForPane(WorkspacePane.PRIMARY) },
                         modifier = Modifier.fillMaxSize(),
                     )
@@ -729,6 +728,11 @@ fun WorkspaceScreen(
                                 )
                             },
                             onCancelCrop = { activeCropSession = null },
+                            onFallbackToRegionSelect = {
+                                primaryViewModel.setPdfSelectSubMode(PdfSelectSubMode.SELECT_REGION)
+                                primaryViewModel.setStatusMessage("No selectable text on this page — switched to Region Select")
+                                activeCropSession = CropSession(pane = WorkspacePane.PRIMARY, isRecroppingExistingImage = false)
+                            },
                             onPasteSystemText = { pasteSystemTextForPane(WorkspacePane.PRIMARY) },
                             modifier = Modifier
                                 .weight(workspaceState.splitRatio)
@@ -806,6 +810,11 @@ fun WorkspaceScreen(
                                 )
                             },
                             onCancelCrop = { activeCropSession = null },
+                            onFallbackToRegionSelect = {
+                                secondaryViewModel.setPdfSelectSubMode(PdfSelectSubMode.SELECT_REGION)
+                                secondaryViewModel.setStatusMessage("No selectable text on this page — switched to Region Select")
+                                activeCropSession = CropSession(pane = WorkspacePane.SECONDARY, isRecroppingExistingImage = false)
+                            },
                             onPasteSystemText = { pasteSystemTextForPane(WorkspacePane.SECONDARY) },
                             modifier = Modifier
                                 .weight(1f - workspaceState.splitRatio)
@@ -901,6 +910,15 @@ fun WorkspaceScreen(
                     onLassoPaste = { activeCanvasRef?.lassoPaste() },
                     onPasteSystemText = { pasteSystemTextForPane(activePane) },
                     onAddStickyNote = insertStickyNoteOnActivePane,
+                    onSetPdfSelectSubMode = { subMode ->
+                        activeViewModel.setPdfSelectSubMode(subMode)
+                        if (subMode == PdfSelectSubMode.SELECT_REGION) {
+                            activeCanvasRef?.clearPdfTextSelection()
+                            activeCropSession = CropSession(pane = activePane, isRecroppingExistingImage = false)
+                        } else if (activeCropSession != null) {
+                            activeCropSession = null
+                        }
+                    },
                     onClearPage = {
                         val res = activeCanvasRef?.clearCurrentPage()
                         if (res != null && res.removedIds.isNotEmpty()) {
@@ -928,6 +946,114 @@ fun WorkspaceScreen(
                         .padding(top = 12.dp)
                         .zIndex(11f),
                 )
+            }
+
+            // Phase 5.2: Compact 2-mode PDF Select pill toggle (Select Text | Select Region)
+            if (
+                activeUiState.toolState.toolType == ToolType.PDF_SELECT &&
+                activeUiState.activePopover == ActivePopover.NONE &&
+                activeCropSession == null
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 10.dp)
+                        .zIndex(10f),
+                    shape = RoundedCornerShape(20.dp),
+                    tonalElevation = 6.dp,
+                    shadowElevation = 6.dp,
+                    color = MaterialTheme.colorScheme.surface,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        androidx.compose.material3.FilterChip(
+                            selected = activeUiState.toolState.pdfSelectSubMode == PdfSelectSubMode.SELECT_TEXT,
+                            onClick = {
+                                activeViewModel.setPdfSelectSubMode(PdfSelectSubMode.SELECT_TEXT)
+                                activeCropSession = null
+                            },
+                            label = { Text("Select Text") },
+                        )
+                        androidx.compose.material3.FilterChip(
+                            selected = activeUiState.toolState.pdfSelectSubMode == PdfSelectSubMode.SELECT_REGION,
+                            onClick = {
+                                activeViewModel.setPdfSelectSubMode(PdfSelectSubMode.SELECT_REGION)
+                                activeCanvasRef?.clearPdfTextSelection()
+                                activeCropSession = CropSession(pane = activePane, isRecroppingExistingImage = false)
+                            },
+                            label = { Text("Select Region") },
+                        )
+                    }
+                }
+            }
+
+            // Phase 5.2: Floating PDF Text Selection Action Bar (Copy Text, Highlight, Underline, To Text Box)
+            val pdfSelection = activeUiState.pdfTextSelection
+            if (pdfSelection != null && pdfSelection.selectedText.isNotBlank() && activeCropSession == null) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(bottom = 28.dp, start = 12.dp, end = 12.dp)
+                        .zIndex(12f),
+                    shape = RoundedCornerShape(16.dp),
+                    tonalElevation = 8.dp,
+                    shadowElevation = 10.dp,
+                    color = MaterialTheme.colorScheme.surface,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        androidx.compose.material3.FilledTonalButton(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(android.content.ClipData.newPlainText("PDF Text", pdfSelection.selectedText))
+                                activeCanvasRef?.clearPdfTextSelection()
+                                activeViewModel.setStatusMessage("Copied text")
+                            },
+                        ) {
+                            Text("Copy Text")
+                        }
+                        androidx.compose.material3.FilledTonalButton(
+                            onClick = {
+                                val hl = activeUiState.toolState.highlighterConfig
+                                val ok = activeCanvasRef?.applyPdfTextHighlight(hl.colorArgb, hl.opacity) == true
+                                if (ok) activeViewModel.setStatusMessage("Highlighted text")
+                            },
+                        ) {
+                            Text("Highlight")
+                        }
+                        androidx.compose.material3.FilledTonalButton(
+                            onClick = {
+                                val penColor = activeUiState.toolState.penConfig.colorArgb
+                                val ok = activeCanvasRef?.applyPdfTextUnderline(penColor) == true
+                                if (ok) activeViewModel.setStatusMessage("Underlined text")
+                            },
+                        ) {
+                            Text("Underline")
+                        }
+                        androidx.compose.material3.FilledTonalButton(
+                            onClick = {
+                                val penColor = activeUiState.toolState.penConfig.colorArgb
+                                val ok = activeCanvasRef?.applyPdfTextToTextBox(penColor) == true
+                                if (ok) activeViewModel.setStatusMessage("Created text box")
+                            },
+                        ) {
+                            Text("To Text Box")
+                        }
+                        androidx.compose.material3.IconButton(
+                            onClick = { activeCanvasRef?.clearPdfTextSelection() },
+                        ) {
+                            Icon(Icons.Filled.Close, contentDescription = "Clear Selection")
+                        }
+                    }
+                }
             }
 
             // Lasso Style Popover (targets focused pane)
@@ -1269,24 +1395,30 @@ fun WorkspaceScreen(
             onExportFullPdf = activeViewModel::exportFullPdf,
             onExportRangePdf = activeViewModel::exportRangePdf,
             onExportCurrentImage = activeViewModel::exportCurrentPageImage,
+            onClearExportResult = activeViewModel::clearExportResult,
             onSaveToStorage = { exported ->
                 pendingSaveExport = exported
-                when (exported.mimeType) {
-                    "application/pdf" -> savePdfExportLauncher.launch(exported.suggestedFileName)
-                    "image/png" -> savePngExportLauncher.launch(exported.suggestedFileName)
-                    else -> saveJpgExportLauncher.launch(exported.suggestedFileName)
+                when (com.bodybth.notelab.core.pdf.ExportModeRouter.resolveLauncherKind(exported)) {
+                    com.bodybth.notelab.core.pdf.ExportLauncherKind.PDF ->
+                        savePdfExportLauncher.launch(exported.suggestedFileName)
+                    com.bodybth.notelab.core.pdf.ExportLauncherKind.PNG ->
+                        savePngExportLauncher.launch(exported.suggestedFileName)
+                    com.bodybth.notelab.core.pdf.ExportLauncherKind.JPEG ->
+                        saveJpgExportLauncher.launch(exported.suggestedFileName)
                 }
             },
             onShareToPdfLab = { exported ->
+                val resolvedMime = com.bodybth.notelab.core.pdf.ExportModeRouter.resolveMimeType(exported)
                 val contentUri = FileProvider.getUriForFile(
                     context,
                     "${context.packageName}.fileprovider",
                     exported.file,
                 )
                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = exported.mimeType
+                    type = resolvedMime
                     putExtra(Intent.EXTRA_STREAM, contentUri)
                     putExtra(Intent.EXTRA_SUBJECT, exported.suggestedFileName)
+                    clipData = android.content.ClipData.newRawUri(exported.suggestedFileName, contentUri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
                 context.startActivity(Intent.createChooser(shareIntent, "Share / Open in PdfLab"))
@@ -1376,9 +1508,11 @@ private fun EditorPaneHost(
     onOpenStickyNote: (String, StickyNoteElement) -> Unit,
     onStartRecropSelectedImage: (ScreenRect) -> Unit,
     onCancelCrop: () -> Unit,
+    onFallbackToRegionSelect: () -> Unit,
     onPasteSystemText: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     var canvasViewRef by remember(pane, documentId) { mutableStateOf<NoteCanvasView?>(null) }
     var lastAppliedLoadVersion by remember(pane, documentId) { mutableIntStateOf(0) }
     var lastAppliedLayoutVersion by remember(pane, documentId) { mutableIntStateOf(0) }
@@ -1387,6 +1521,7 @@ private fun EditorPaneHost(
     val latestOnPaneFocused by rememberUpdatedState(onPaneFocused)
     val latestOnOpenTextEditor by rememberUpdatedState(onOpenTextEditor)
     val latestOnOpenStickyNote by rememberUpdatedState(onOpenStickyNote)
+    val latestOnFallbackToRegionSelect by rememberUpdatedState(onFallbackToRegionSelect)
 
     // Strict Tab Virtualization: flush WAL/snapshot & release ALL tiles/bitmaps on pane dispose
     DisposableEffect(pane, documentId) {
@@ -1503,6 +1638,7 @@ private fun EditorPaneHost(
                         pdfController = viewModel.pdfController,
                         pageStorage = viewModel.noteRepository.pageStorage,
                         imageBitmapCache = viewModel.imageBitmapCache,
+                        pdfTextLayoutExtractor = viewModel.pdfTextLayoutExtractor,
                         listener = object : NoteCanvasView.EngineListener {
                             override fun onWalEvent(pageId: String, record: WalRecord) {
                                 viewModel.onWalEvent(pageId, record)
@@ -1565,6 +1701,17 @@ private fun EditorPaneHost(
 
                             override fun onOpenStickyNote(pageId: String, stickyNote: StickyNoteElement) {
                                 latestOnOpenStickyNote(pageId, stickyNote)
+                            }
+
+                            override fun onPdfTextSelectionChanged(
+                                pageId: String?,
+                                selection: com.bodybth.notelab.core.pdf.PdfTextSelectionRange?,
+                            ) {
+                                viewModel.onPdfTextSelectionChanged(pageId, selection)
+                            }
+
+                            override fun onPdfPageHasNoSelectableText() {
+                                latestOnFallbackToRegionSelect()
                             }
 
                             override fun onPaneFocused() {
@@ -1789,6 +1936,27 @@ private fun EditorPaneHost(
                     onCancelCrop()
                     if (ok) {
                         viewModel.setStatusMessage("Image cropped")
+                    }
+                },
+                onShareSnip = { rect ->
+                    val bmp = canvasViewRef?.captureScreenCropBitmap(rect)
+                    onCancelCrop()
+                    if (bmp != null) {
+                        viewModel.saveCroppedSnipForShare(context, bmp) { outFile ->
+                            val contentUri = FileProvider.getUriForFile(
+                                context,
+                                "${context.packageName}.fileprovider",
+                                outFile,
+                            )
+                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "image/png"
+                                putExtra(Intent.EXTRA_STREAM, contentUri)
+                                putExtra(Intent.EXTRA_SUBJECT, outFile.name)
+                                clipData = android.content.ClipData.newRawUri(outFile.name, contentUri)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            context.startActivity(Intent.createChooser(shareIntent, "Share Slide Snip"))
+                        }
                     }
                 },
                 onCancel = onCancelCrop,

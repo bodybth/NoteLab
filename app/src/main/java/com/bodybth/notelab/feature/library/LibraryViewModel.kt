@@ -306,6 +306,10 @@ class LibraryViewModel(
         }
     }
 
+    fun clearExportResult() {
+        _uiState.update { it.copy(lastExportResult = null) }
+    }
+
     fun exportFullPdf(includeAnnotations: Boolean) {
         val state = _uiState.value
         val doc = state.exportingDocument ?: return

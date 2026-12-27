@@ -266,12 +266,16 @@ fun HomeScreen(
             onExportFullPdf = viewModel::exportFullPdf,
             onExportRangePdf = viewModel::exportRangePdf,
             onExportCurrentImage = viewModel::exportFirstPageImage,
+            onClearExportResult = viewModel::clearExportResult,
             onSaveToStorage = { exported ->
                 pendingSaveExport = exported
-                when (exported.mimeType) {
-                    "application/pdf" -> savePdfLauncher.launch(exported.suggestedFileName)
-                    "image/png" -> savePngLauncher.launch(exported.suggestedFileName)
-                    else -> saveJpgLauncher.launch(exported.suggestedFileName)
+                when (com.bodybth.notelab.core.pdf.ExportModeRouter.resolveLauncherKind(exported)) {
+                    com.bodybth.notelab.core.pdf.ExportLauncherKind.PDF ->
+                        savePdfLauncher.launch(exported.suggestedFileName)
+                    com.bodybth.notelab.core.pdf.ExportLauncherKind.PNG ->
+                        savePngLauncher.launch(exported.suggestedFileName)
+                    com.bodybth.notelab.core.pdf.ExportLauncherKind.JPEG ->
+                        saveJpgLauncher.launch(exported.suggestedFileName)
                 }
             },
             onShareToPdfLab = { exported ->

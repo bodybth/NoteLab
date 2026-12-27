@@ -69,6 +69,7 @@ class EditorViewModel(
     val imageAssetStore: ImageAssetStore? = null,
     val imageBitmapCache: ImageBitmapCache? = null,
     private val pdfSearchEngine: PdfSearchEngine? = null,
+    val pdfTextLayoutExtractor: com.bodybth.notelab.core.pdf.PdfTextLayoutExtractor? = null,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(EditorUiState())
@@ -185,6 +186,14 @@ class EditorViewModel(
     // ---- Tool, Brush & Preset Management ----
 
     fun onToolTapped(tool: ToolType) {
+        if (tool == ToolType.PDF_SELECT) {
+            val st = _uiState.value
+            val isPdfAvailable = st.document?.mode == DocumentMode.PDF || st.currentPage?.isPdfPage == true
+            if (!isPdfAvailable) {
+                setStatusMessage("PDF Select works on PDF pages — use Lasso or Slide Snip here")
+                return
+            }
+        }
         _uiState.update { state ->
             val currentTool = state.toolState.toolType
             if (currentTool == tool) {
@@ -204,8 +213,35 @@ class EditorViewModel(
                         activePresetId = null,
                     ),
                     activePopover = ActivePopover.NONE,
+                    pdfSelectedPageId = if (tool != ToolType.PDF_SELECT) null else state.pdfSelectedPageId,
+                    pdfTextSelection = if (tool != ToolType.PDF_SELECT) null else state.pdfTextSelection,
                 )
             }
+        }
+    }
+
+    fun setPdfSelectSubMode(subMode: PdfSelectSubMode) {
+        _uiState.update { state ->
+            state.copy(
+                toolState = state.toolState.copy(
+                    toolType = ToolType.PDF_SELECT,
+                    pdfSelectSubMode = subMode,
+                ),
+                pdfSelectedPageId = if (subMode == PdfSelectSubMode.SELECT_REGION) null else state.pdfSelectedPageId,
+                pdfTextSelection = if (subMode == PdfSelectSubMode.SELECT_REGION) null else state.pdfTextSelection,
+            )
+        }
+    }
+
+    fun onPdfTextSelectionChanged(
+        pageId: String?,
+        selection: com.bodybth.notelab.core.pdf.PdfTextSelectionRange?,
+    ) {
+        _uiState.update {
+            it.copy(
+                pdfSelectedPageId = pageId,
+                pdfTextSelection = selection,
+            )
         }
     }
 
@@ -1098,6 +1134,10 @@ class EditorViewModel(
 
     // ---- Export (Vector PDF & Current Page Image) ----
 
+    fun clearExportResult() {
+        _uiState.update { it.copy(lastExportResult = null) }
+    }
+
     fun exportFullPdf(includeAnnotations: Boolean) {
         val state = _uiState.value
         val doc = state.document ?: return
@@ -1436,6 +1476,32 @@ class EditorViewModel(
         }
     }
 
+    fun saveCroppedSnipForShare(
+        context: Context,
+        bitmap: Bitmap,
+        onReady: (File) -> Unit,
+    ) {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val exportsDir = File(context.cacheDir, "exports").apply { mkdirs() }
+                val outFile = File(exportsDir, "NoteLab_Snip_${System.currentTimeMillis()}.png")
+                java.io.FileOutputStream(outFile, false).use { fos ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 95, fos)
+                    fos.flush()
+                }
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    onReady(outFile)
+                }
+            } catch (t: Throwable) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    setStatusMessage(t.message ?: "Failed to prepare snip for sharing")
+                }
+            } finally {
+                if (!bitmap.isRecycled) bitmap.recycle()
+            }
+        }
+    }
+
     override fun onCleared() {
         pdfSearchJob?.cancel()
         flushAllSnapshotsNow()
@@ -1454,6 +1520,7 @@ class EditorViewModel(
         private val imageAssetStore: ImageAssetStore? = null,
         private val imageBitmapCache: ImageBitmapCache? = null,
         private val pdfSearchEngine: PdfSearchEngine? = null,
+        private val pdfTextLayoutExtractor: com.bodybth.notelab.core.pdf.PdfTextLayoutExtractor? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1469,6 +1536,7 @@ class EditorViewModel(
                 imageAssetStore = imageAssetStore,
                 imageBitmapCache = imageBitmapCache,
                 pdfSearchEngine = pdfSearchEngine,
+                pdfTextLayoutExtractor = pdfTextLayoutExtractor,
             ) as T
         }
     }

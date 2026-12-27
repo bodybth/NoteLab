@@ -253,7 +253,7 @@ object PdfVectorStrokeWriter {
                 contentStream.restoreGraphicsState()
             }
 
-            ToolType.ERASER, ToolType.HAND, ToolType.SHAPES, ToolType.LASSO, ToolType.LASER, ToolType.TEXT -> Unit
+            ToolType.ERASER, ToolType.HAND, ToolType.SHAPES, ToolType.LASSO, ToolType.LASER, ToolType.TEXT, ToolType.PDF_SELECT -> Unit
         }
     }
 

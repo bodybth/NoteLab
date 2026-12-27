@@ -15,6 +15,11 @@ import com.bodybth.notelab.core.model.UserSettings
 import com.bodybth.notelab.core.model.VirtualPage
 import com.bodybth.notelab.core.pdf.ExportResult
 
+enum class PdfSelectSubMode {
+    SELECT_TEXT,
+    SELECT_REGION,
+}
+
 /**
  * Single source of truth for the active drawing/navigation tool shared between the
  * Main Toolbar, Floating Pen Dock, Tool Options Popover, Color Palette Popover, and NoteCanvasView.
@@ -35,6 +40,7 @@ data class ActiveToolState(
     val shapeFillEnabled: Boolean = false,
     val laserMode: LaserMode = LaserMode.TRAIL,
     val laserColorArgb: Int = 0xFFE53935.toInt(),
+    val pdfSelectSubMode: PdfSelectSubMode = PdfSelectSubMode.SELECT_TEXT,
     val zoomLocked: Boolean = false,
 ) {
     val activeBrush: BrushConfig
@@ -48,7 +54,13 @@ data class ActiveToolState(
                 widthPx = shapeWidthPx,
                 opacity = shapeOpacity,
             )
-            ToolType.ERASER, ToolType.HAND, ToolType.LASSO, ToolType.LASER, ToolType.TEXT -> penConfig
+            ToolType.ERASER,
+            ToolType.HAND,
+            ToolType.LASSO,
+            ToolType.LASER,
+            ToolType.TEXT,
+            ToolType.PDF_SELECT,
+            -> penConfig
         }
 }
 
@@ -94,6 +106,9 @@ data class EditorUiState(
     val lassoEditableText: TextElement? = null,
     val lassoEditableImage: com.bodybth.notelab.core.model.ImageElement? = null,
     val lassoEditableStickyNote: com.bodybth.notelab.core.model.StickyNoteElement? = null,
+    // Phase 5.2: Active PDF text selection state
+    val pdfSelectedPageId: String? = null,
+    val pdfTextSelection: com.bodybth.notelab.core.pdf.PdfTextSelectionRange? = null,
     // On-demand PDF text search state (zero cost until user taps Search)
     val searchOpen: Boolean = false,
     val searchQuery: String = "",

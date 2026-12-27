@@ -15,6 +15,7 @@ import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Crop
+import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -65,6 +66,7 @@ fun SlideCropOverlay(
     onApplyImageCrop: (ScreenRect) -> Unit,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
+    onShareSnip: ((ScreenRect) -> Unit)? = null,
 ) {
     val safeW = containerWidthPx.coerceAtLeast(200f)
     val safeH = containerHeightPx.coerceAtLeast(200f)
@@ -210,6 +212,12 @@ fun SlideCropOverlay(
                     FilledTonalButton(onClick = { onInsertHere(rect) }) {
                         Icon(Icons.Filled.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(18.dp))
                         Text(" Insert Here", modifier = Modifier.padding(start = 4.dp))
+                    }
+                    if (onShareSnip != null) {
+                        FilledTonalButton(onClick = { onShareSnip(rect) }) {
+                            Icon(Icons.Filled.IosShare, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Text(" Share Snip", modifier = Modifier.padding(start = 4.dp))
+                        }
                     }
                 }
                 TextButton(onClick = onCancel) {

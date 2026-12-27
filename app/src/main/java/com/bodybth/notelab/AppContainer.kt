@@ -98,6 +98,10 @@ class AppContainer(context: Context) {
         )
     }
 
+    val pdfTextLayoutExtractor: com.bodybth.notelab.core.pdf.PdfTextLayoutExtractor by lazy {
+        com.bodybth.notelab.core.pdf.PdfTextLayoutExtractor(appContext)
+    }
+
     val localBackupManager: LocalBackupManager by lazy {
         LocalBackupManager(
             context = appContext,

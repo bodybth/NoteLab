@@ -597,7 +597,7 @@ class TouchInputController(
                 Mode.PENDING_GRACE
             }
             ToolType.PEN, ToolType.PENCIL, ToolType.HIGHLIGHTER,
-            ToolType.SHAPES, ToolType.LASSO, ToolType.LASER, ToolType.TEXT -> {
+            ToolType.SHAPES, ToolType.LASSO, ToolType.LASER, ToolType.TEXT, ToolType.PDF_SELECT -> {
                 callbacks.onStrokeBegin(x, y, eventTime)
                 Mode.PENDING_GRACE
             }

@@ -125,6 +125,7 @@ data class EditorUiState(
     val isExporting: Boolean = false,
     val exportProgressText: String? = null,
     val lastExportResult: ExportResult? = null,
+    val corruptedPageAlert: CorruptedPageAlert? = null,
     val statusMessage: String? = null,
 ) {
     val currentPage: VirtualPage?
@@ -133,3 +134,9 @@ data class EditorUiState(
     val hasUndoableDeletedPages: Boolean
         get() = lastSoftDeletedPageIds.isNotEmpty()
 }
+
+data class CorruptedPageAlert(
+    val pageId: String,
+    val backupPath: String,
+    val cause: String,
+)

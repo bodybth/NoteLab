@@ -65,9 +65,9 @@ class DocumentLockAndGesturesTest {
         val h1 = PinSecurityHelper.createSaltedHash("4829")
         val h2 = PinSecurityHelper.createSaltedHash("4829")
 
-        // Random 16-byte salt guarantees distinct stored hashes for identical PINs
+        // Random 16-byte salt guarantees distinct stored PBKDF2 hashes for identical PINs
         assertNotEquals(h1, h2)
-        assertTrue(h1.startsWith("v1:"))
+        assertTrue(h1.startsWith("v2:"))
         assertTrue(PinSecurityHelper.verifyPin("4829", h1))
         assertTrue(PinSecurityHelper.verifyPin("4829", h2))
 

@@ -254,6 +254,8 @@ data class UserSettings(
     val libraryViewMode: LibraryViewMode = LibraryViewMode.GRID,
     // Phase 6: Document Lock, Custom Gestures, Custom Toolbar Shortcuts & Language
     val pinHash: String? = null,
+    val failedPinAttempts: Int = 0,
+    val pinLockoutUntilEpochMs: Long = 0L,
     val biometricUnlockEnabled: Boolean = true,
     val autoRelockOnBackground: Boolean = true,
     val twoFingerTapAction: TwoFingerTapAction = TwoFingerTapAction.UNDO,

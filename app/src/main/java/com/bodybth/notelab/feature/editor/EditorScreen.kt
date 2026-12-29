@@ -32,6 +32,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
@@ -104,6 +105,20 @@ private enum class DocumentPickerPurpose {
     PICK_FOR_SPLIT,
 }
 
+private enum class WorkspaceAuthKind {
+    OPEN_NEW_TAB,
+    ENABLE_SPLIT,
+    SWITCH_TAB,
+    UNLOCK_PANE,
+}
+
+private data class PendingWorkspaceAuth(
+    val docId: String,
+    val docTitle: String,
+    val docMode: DocumentMode,
+    val kind: WorkspaceAuthKind,
+)
+
 private data class CropSession(
     val pane: WorkspacePane,
     val isRecroppingExistingImage: Boolean,
@@ -134,6 +149,8 @@ fun WorkspaceScreen(
     container: AppContainer,
     workspaceState: TabWorkspaceState,
     window: Window?,
+    unlockedDocIds: Set<String> = emptySet(),
+    onDocumentUnlocked: (String) -> Unit = {},
     onUpdateWorkspace: (TabWorkspaceState) -> Unit,
     onBackToLibrary: () -> Unit,
 ) {
@@ -473,6 +490,92 @@ fun WorkspaceScreen(
     var showTimerSetupDialog by remember { mutableStateOf(false) }
     var showCustomizeToolbarDialog by remember { mutableStateOf(false) }
     var showPinSetupForLock by remember { mutableStateOf(false) }
+    var pendingWorkspaceAuth by remember { mutableStateOf<PendingWorkspaceAuth?>(null) }
+
+    val lockedDocIds = remember(allDocuments) {
+        allDocuments.filter { it.isLocked }.map { it.id }.toSet()
+    }
+    val docsById = remember(allDocuments) { allDocuments.associateBy { it.id } }
+    val fragmentActivity = remember(context) {
+        com.bodybth.notelab.core.security.BiometricUnlockHelper.findFragmentActivity(context)
+    }
+    val biometricReady = remember(fragmentActivity, activeUiState.settings.biometricUnlockEnabled) {
+        activeUiState.settings.biometricUnlockEnabled &&
+            fragmentActivity != null &&
+            com.bodybth.notelab.core.security.BiometricUnlockHelper.canUseBiometrics(fragmentActivity)
+    }
+
+    fun closeDocumentTab(docId: String) {
+        primaryViewModel.flushAllSnapshotsNow()
+        secondaryViewModel?.flushAllSnapshotsNow()
+        val outcome = TabWorkspaceController.closeTab(workspaceState, docId)
+        onUpdateWorkspace(outcome.state)
+        if (outcome.state.primaryDocId == null) {
+            onBackToLibrary()
+        }
+    }
+
+    fun executeWorkspaceAction(action: PendingWorkspaceAuth) {
+        val tab = OpenTab(documentId = action.docId, title = action.docTitle, mode = action.docMode)
+        when (action.kind) {
+            WorkspaceAuthKind.OPEN_NEW_TAB -> {
+                primaryViewModel.flushAllSnapshotsNow()
+                onUpdateWorkspace(TabWorkspaceController.openOrFocusTab(workspaceState, tab).state)
+            }
+            WorkspaceAuthKind.ENABLE_SPLIT -> {
+                onUpdateWorkspace(TabWorkspaceController.enableSplit(workspaceState, tab))
+            }
+            WorkspaceAuthKind.SWITCH_TAB -> {
+                if (workspaceState.splitEnabled && tab.documentId == workspaceState.secondaryDocId) {
+                    onUpdateWorkspace(workspaceState.copy(activePane = WorkspacePane.SECONDARY))
+                } else if (tab.documentId == workspaceState.primaryDocId) {
+                    onUpdateWorkspace(workspaceState.copy(activePane = WorkspacePane.PRIMARY))
+                } else {
+                    primaryViewModel.flushAllSnapshotsNow()
+                    onUpdateWorkspace(TabWorkspaceController.openOrFocusTab(workspaceState, tab).state)
+                }
+            }
+            WorkspaceAuthKind.UNLOCK_PANE -> Unit // Marking unlocked immediately removes the Locked Pane Overlay
+        }
+    }
+
+    fun requestWorkspaceAuth(
+        docId: String,
+        docTitle: String,
+        docMode: DocumentMode,
+        isLocked: Boolean,
+        kind: WorkspaceAuthKind,
+    ) {
+        val action = PendingWorkspaceAuth(docId, docTitle, docMode, kind)
+        val requiresAuth = container.sessionUnlockCache.requiresAuthenticationById(
+            documentId = docId,
+            isDocumentLocked = isLocked,
+            pinHash = activeUiState.settings.pinHash,
+        ) && (docId !in unlockedDocIds)
+
+        if (!requiresAuth) {
+            executeWorkspaceAction(action)
+            return
+        }
+        if (biometricReady && fragmentActivity != null) {
+            com.bodybth.notelab.core.security.BiometricUnlockHelper.authenticate(
+                activity = fragmentActivity,
+                title = context.getString(com.bodybth.notelab.R.string.lock_title_unlock),
+                subtitle = context.getString(com.bodybth.notelab.R.string.lock_subtitle_unlock, docTitle),
+                negativeButtonText = context.getString(com.bodybth.notelab.R.string.action_cancel),
+                onSuccess = {
+                    activeViewModel.onPinVerifiedWithUpgrade(null)
+                    onDocumentUnlocked(docId)
+                    executeWorkspaceAction(action)
+                },
+                onFallbackToPin = {
+                    pendingWorkspaceAuth = action
+                },
+            )
+        } else {
+            pendingWorkspaceAuth = action
+        }
+    }
 
     // 1-second tick loop ONLY when Study Timer is actively running
     LaunchedEffect(timerState.isRunning) {
@@ -492,26 +595,18 @@ fun WorkspaceScreen(
                 secondaryDocId = workspaceState.secondaryDocId,
                 splitEnabled = workspaceState.splitEnabled,
                 applyStatusBarPadding = true,
+                lockedDocIds = lockedDocIds,
                 onSelectTab = { tab ->
-                    if (workspaceState.splitEnabled && tab.documentId == workspaceState.secondaryDocId) {
-                        onUpdateWorkspace(workspaceState.copy(activePane = WorkspacePane.SECONDARY))
-                    } else if (tab.documentId == workspaceState.primaryDocId) {
-                        onUpdateWorkspace(workspaceState.copy(activePane = WorkspacePane.PRIMARY))
-                    } else {
-                        primaryViewModel.flushAllSnapshotsNow()
-                        val outcome = TabWorkspaceController.openOrFocusTab(workspaceState, tab)
-                        onUpdateWorkspace(outcome.state)
-                    }
+                    val isLocked = docsById[tab.documentId]?.isLocked == true || (tab.documentId in lockedDocIds)
+                    requestWorkspaceAuth(
+                        docId = tab.documentId,
+                        docTitle = tab.title,
+                        docMode = tab.mode,
+                        isLocked = isLocked,
+                        kind = WorkspaceAuthKind.SWITCH_TAB,
+                    )
                 },
-                onCloseTab = { docId ->
-                    primaryViewModel.flushAllSnapshotsNow()
-                    secondaryViewModel?.flushAllSnapshotsNow()
-                    val outcome = TabWorkspaceController.closeTab(workspaceState, docId)
-                    onUpdateWorkspace(outcome.state)
-                    if (outcome.state.primaryDocId == null) {
-                        onBackToLibrary()
-                    }
-                },
+                onCloseTab = ::closeDocumentTab,
                 onOpenNewTabPicker = { documentPickerPurpose = DocumentPickerPurpose.OPEN_NEW_TAB },
                 onCollapseBar = { tabBarExpandedManually = false },
             )
@@ -626,6 +721,7 @@ fun WorkspaceScreen(
                 } else if (activeUiState.settings.pinHash.isNullOrBlank()) {
                     showPinSetupForLock = true
                 } else {
+                    activeUiState.document?.id?.let { onDocumentUnlocked(it) }
                     activeViewModel.setCurrentDocumentLocked(true)
                 }
             },
@@ -677,6 +773,14 @@ fun WorkspaceScreen(
                 null
             }
 
+            val isPrimaryPaneLocked = (primaryUiState.document?.isLocked == true || primaryDocId in lockedDocIds) &&
+                !primaryUiState.settings.pinHash.isNullOrBlank() &&
+                (primaryDocId !in unlockedDocIds)
+            val isSecondaryPaneLocked = secondaryDocId != null &&
+                (secondaryUiState?.document?.isLocked == true || secondaryDocId in lockedDocIds) &&
+                !activeUiState.settings.pinHash.isNullOrBlank() &&
+                (secondaryDocId !in unlockedDocIds)
+
             // Primary + optional Split Secondary panes
             if (secondaryViewModel == null || secondaryUiState == null) {
                 key("pane_primary_${workspaceState.primarySlotId}_$primaryDocId") {
@@ -687,6 +791,18 @@ fun WorkspaceScreen(
                         uiState = primaryUiState,
                         isSplitScreen = false,
                         isFocused = true,
+                        isPaneLocked = isPrimaryPaneLocked,
+                        onRequestUnlockPane = {
+                            val doc = primaryUiState.document ?: docsById[primaryDocId]
+                            requestWorkspaceAuth(
+                                docId = primaryDocId,
+                                docTitle = doc?.title ?: "Document",
+                                docMode = doc?.mode ?: DocumentMode.INFINITE_CANVAS,
+                                isLocked = true,
+                                kind = WorkspaceAuthKind.UNLOCK_PANE,
+                            )
+                        },
+                        onCloseLockedPane = { closeDocumentTab(primaryDocId) },
                         wristGuardRect = primaryGuardRect,
                         safeBottomInsetPx = navBottomPx,
                         clipboardHasContent = clipboardHasContent,
@@ -714,7 +830,9 @@ fun WorkspaceScreen(
                         onCancelCrop = { activeCropSession = null },
                         onFallbackToRegionSelect = {
                             primaryViewModel.setPdfSelectSubMode(PdfSelectSubMode.SELECT_REGION)
-                            primaryViewModel.setStatusMessage("No selectable text on this page — switched to Region Select")
+                            primaryViewModel.setStatusMessage(
+                                context.getString(com.bodybth.notelab.R.string.pdf_sel_no_text_fallback),
+                            )
                             activeCropSession = CropSession(pane = WorkspacePane.PRIMARY, isRecroppingExistingImage = false)
                         },
                         onPasteSystemText = { pasteSystemTextForPane(WorkspacePane.PRIMARY) },
@@ -738,6 +856,18 @@ fun WorkspaceScreen(
                                 uiState = primaryUiState,
                                 isSplitScreen = true,
                                 isFocused = activePane == WorkspacePane.PRIMARY,
+                                isPaneLocked = isPrimaryPaneLocked,
+                                onRequestUnlockPane = {
+                                    val doc = primaryUiState.document ?: docsById[primaryDocId]
+                                    requestWorkspaceAuth(
+                                        docId = primaryDocId,
+                                        docTitle = doc?.title ?: "Document",
+                                        docMode = doc?.mode ?: DocumentMode.INFINITE_CANVAS,
+                                        isLocked = true,
+                                        kind = WorkspaceAuthKind.UNLOCK_PANE,
+                                    )
+                                },
+                                onCloseLockedPane = { closeDocumentTab(primaryDocId) },
                                 wristGuardRect = primaryGuardRect,
                                 safeBottomInsetPx = navBottomPx,
                                 clipboardHasContent = clipboardHasContent,
@@ -775,7 +905,9 @@ fun WorkspaceScreen(
                                 onCancelCrop = { activeCropSession = null },
                                 onFallbackToRegionSelect = {
                                     primaryViewModel.setPdfSelectSubMode(PdfSelectSubMode.SELECT_REGION)
-                                    primaryViewModel.setStatusMessage("No selectable text on this page — switched to Region Select")
+                                    primaryViewModel.setStatusMessage(
+                                        context.getString(com.bodybth.notelab.R.string.pdf_sel_no_text_fallback),
+                                    )
                                     activeCropSession = CropSession(pane = WorkspacePane.PRIMARY, isRecroppingExistingImage = false)
                                 },
                                 onPasteSystemText = { pasteSystemTextForPane(WorkspacePane.PRIMARY) },
@@ -821,6 +953,21 @@ fun WorkspaceScreen(
                                 uiState = secondaryUiState,
                                 isSplitScreen = true,
                                 isFocused = activePane == WorkspacePane.SECONDARY,
+                                isPaneLocked = isSecondaryPaneLocked,
+                                onRequestUnlockPane = {
+                                    val doc = secondaryUiState.document ?: docsById[secondaryDocId]
+                                    requestWorkspaceAuth(
+                                        docId = secondaryDocId,
+                                        docTitle = doc?.title ?: "Document",
+                                        docMode = doc?.mode ?: DocumentMode.INFINITE_CANVAS,
+                                        isLocked = true,
+                                        kind = WorkspaceAuthKind.UNLOCK_PANE,
+                                    )
+                                },
+                                onCloseLockedPane = {
+                                    secondaryViewModel.flushAllSnapshotsNow()
+                                    onUpdateWorkspace(TabWorkspaceController.closeSplit(latestWorkspace).state)
+                                },
                                 wristGuardRect = secondaryGuardRect,
                                 safeBottomInsetPx = navBottomPx,
                                 clipboardHasContent = clipboardHasContent,
@@ -858,7 +1005,9 @@ fun WorkspaceScreen(
                                 onCancelCrop = { activeCropSession = null },
                                 onFallbackToRegionSelect = {
                                     secondaryViewModel.setPdfSelectSubMode(PdfSelectSubMode.SELECT_REGION)
-                                    secondaryViewModel.setStatusMessage("No selectable text on this page — switched to Region Select")
+                                    secondaryViewModel.setStatusMessage(
+                                        context.getString(com.bodybth.notelab.R.string.pdf_sel_no_text_fallback),
+                                    )
                                     activeCropSession = CropSession(pane = WorkspacePane.SECONDARY, isRecroppingExistingImage = false)
                                 },
                                 onPasteSystemText = { pasteSystemTextForPane(WorkspacePane.SECONDARY) },
@@ -1029,7 +1178,7 @@ fun WorkspaceScreen(
                                 activeViewModel.setPdfSelectSubMode(PdfSelectSubMode.SELECT_TEXT)
                                 activeCropSession = null
                             },
-                            label = { Text("Select Text") },
+                            label = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.tool_pdf_select_text)) },
                         )
                         androidx.compose.material3.FilterChip(
                             selected = activeUiState.toolState.pdfSelectSubMode == PdfSelectSubMode.SELECT_REGION,
@@ -1038,7 +1187,7 @@ fun WorkspaceScreen(
                                 activeCanvasRef?.clearPdfTextSelection()
                                 activeCropSession = CropSession(pane = activePane, isRecroppingExistingImage = false)
                             },
-                            label = { Text("Select Region") },
+                            label = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.tool_pdf_select_region)) },
                         )
                     }
                 }
@@ -1072,7 +1221,7 @@ fun WorkspaceScreen(
                                 activeViewModel.setStatusMessage("Copied text")
                             },
                         ) {
-                            Text("Copy Text")
+                            Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.pdf_sel_copy))
                         }
                         androidx.compose.material3.FilledTonalButton(
                             onClick = {
@@ -1081,7 +1230,7 @@ fun WorkspaceScreen(
                                 if (ok) activeViewModel.setStatusMessage("Highlighted text")
                             },
                         ) {
-                            Text("Highlight")
+                            Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.pdf_sel_highlight))
                         }
                         androidx.compose.material3.FilledTonalButton(
                             onClick = {
@@ -1090,7 +1239,7 @@ fun WorkspaceScreen(
                                 if (ok) activeViewModel.setStatusMessage("Underlined text")
                             },
                         ) {
-                            Text("Underline")
+                            Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.pdf_sel_underline))
                         }
                         androidx.compose.material3.FilledTonalButton(
                             onClick = {
@@ -1099,12 +1248,15 @@ fun WorkspaceScreen(
                                 if (ok) activeViewModel.setStatusMessage("Created text box")
                             },
                         ) {
-                            Text("To Text Box")
+                            Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.pdf_sel_textbox))
                         }
                         androidx.compose.material3.IconButton(
                             onClick = { activeCanvasRef?.clearPdfTextSelection() },
                         ) {
-                            Icon(Icons.Filled.Close, contentDescription = "Clear Selection")
+                            Icon(
+                                Icons.Filled.Close,
+                                contentDescription = androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.action_close),
+                            )
                         }
                     }
                 }
@@ -1245,10 +1397,97 @@ fun WorkspaceScreen(
             subtitle = androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.lock_subtitle_verify),
             onPinSaved = { hash ->
                 activeViewModel.savePinHash(hash)
+                activeUiState.document?.id?.let { onDocumentUnlocked(it) }
                 activeViewModel.setCurrentDocumentLocked(true)
                 showPinSetupForLock = false
             },
             onDismiss = { showPinSetupForLock = false },
+        )
+    }
+
+    // Phase 6.1: Shared Workspace PIN/Biometric Unlock Dialog (gates New Tab, Split Screen, Tab Switch & Auto-Relocked Panes)
+    pendingWorkspaceAuth?.let { pending ->
+        com.bodybth.notelab.feature.security.PinLockDialog(
+            mode = com.bodybth.notelab.feature.security.PinDialogMode.VERIFY_UNLOCK,
+            storedPinHash = activeUiState.settings.pinHash,
+            biometricAvailable = biometricReady,
+            title = androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.lock_title_unlock),
+            subtitle = androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.lock_subtitle_unlock, pending.docTitle),
+            failedAttempts = activeUiState.settings.failedPinAttempts,
+            lockoutUntilEpochMs = activeUiState.settings.pinLockoutUntilEpochMs,
+            onRequestBiometric = if (biometricReady && fragmentActivity != null) {
+                {
+                    com.bodybth.notelab.core.security.BiometricUnlockHelper.authenticate(
+                        activity = fragmentActivity,
+                        title = context.getString(com.bodybth.notelab.R.string.lock_title_unlock),
+                        subtitle = context.getString(com.bodybth.notelab.R.string.lock_subtitle_unlock, pending.docTitle),
+                        negativeButtonText = context.getString(com.bodybth.notelab.R.string.action_cancel),
+                        onSuccess = {
+                            val target = pending
+                            pendingWorkspaceAuth = null
+                            activeViewModel.onPinVerifiedWithUpgrade(null)
+                            onDocumentUnlocked(target.docId)
+                            executeWorkspaceAction(target)
+                        },
+                        onFallbackToPin = {},
+                    )
+                }
+            } else {
+                null
+            },
+            onFailedAttempt = activeViewModel::recordFailedPinAttempt,
+            onPinVerified = activeViewModel::onPinVerifiedWithUpgrade,
+            onUnlocked = {
+                val target = pending
+                pendingWorkspaceAuth = null
+                onDocumentUnlocked(target.docId)
+                executeWorkspaceAction(target)
+            },
+            onDismiss = { pendingWorkspaceAuth = null },
+        )
+    }
+
+    // Phase 6.1: Corrupt Page Quarantine Recovery Dialog (never silently overwrites corrupt disk files)
+    activeUiState.corruptedPageAlert?.let { alert ->
+        AlertDialog(
+            onDismissRequest = {},
+            icon = { Icon(Icons.Filled.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.corrupt_page_title)) },
+            text = {
+                Text(
+                    androidx.compose.ui.res.stringResource(
+                        com.bodybth.notelab.R.string.corrupt_page_message,
+                        alert.cause,
+                        alert.backupPath,
+                    ),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val canvas = activeCanvasRef
+                        activeViewModel.acknowledgeCorruptPageStartFresh(alert.pageId) { fresh ->
+                            canvas?.resetPageAfterCorruptionRecovery(fresh)
+                        }
+                    },
+                ) {
+                    Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.corrupt_page_start_fresh))
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        val docIdToClose = activeUiState.document?.id
+                        if (docIdToClose != null) {
+                            closeDocumentTab(docIdToClose)
+                        } else {
+                            onBackToLibrary()
+                        }
+                    },
+                ) {
+                    Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.corrupt_page_close_doc))
+                }
+            },
         )
     }
 
@@ -1375,27 +1614,32 @@ fun WorkspaceScreen(
 
     // ---- Modal Dialogs (targeting active pane) ----
 
-    // Document Picker for + Open Tab or Split Screen
+    // Document Picker for + Open Tab or Split Screen (strictly gated via SessionUnlockCache)
     documentPickerPurpose?.let { purpose ->
         WorkspaceDocumentPickerDialog(
-            title = if (purpose == DocumentPickerPurpose.PICK_FOR_SPLIT) {
-                "Open in Split Screen"
-            } else {
-                "Open Note in New Tab"
-            },
+            title = androidx.compose.ui.res.stringResource(
+                if (purpose == DocumentPickerPurpose.PICK_FOR_SPLIT) {
+                    com.bodybth.notelab.R.string.picker_open_split_screen
+                } else {
+                    com.bodybth.notelab.R.string.picker_open_new_tab
+                },
+            ),
             documents = allDocuments,
             currentDocument = activeUiState.document,
             allowSplitSameDocument = purpose == DocumentPickerPurpose.PICK_FOR_SPLIT,
             onPickDocument = { doc ->
-                val tab = OpenTab(documentId = doc.id, title = doc.title, mode = doc.mode)
-                val next = if (purpose == DocumentPickerPurpose.PICK_FOR_SPLIT) {
-                    TabWorkspaceController.enableSplit(workspaceState, tab)
-                } else {
-                    primaryViewModel.flushAllSnapshotsNow()
-                    TabWorkspaceController.openOrFocusTab(workspaceState, tab).state
-                }
-                onUpdateWorkspace(next)
                 documentPickerPurpose = null
+                requestWorkspaceAuth(
+                    docId = doc.id,
+                    docTitle = doc.title,
+                    docMode = doc.mode,
+                    isLocked = doc.isLocked,
+                    kind = if (purpose == DocumentPickerPurpose.PICK_FOR_SPLIT) {
+                        WorkspaceAuthKind.ENABLE_SPLIT
+                    } else {
+                        WorkspaceAuthKind.OPEN_NEW_TAB
+                    },
+                )
             },
             onCreateQuickInfiniteCanvas = {
                 scope.launch {
@@ -1598,12 +1842,12 @@ fun WorkspaceScreen(
     if (showRenameDialog) {
         AlertDialog(
             onDismissRequest = { showRenameDialog = false },
-            title = { Text("Rename Document") },
+            title = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.dialog_rename_doc)) },
             text = {
                 OutlinedTextField(
                     value = renameDraft,
                     onValueChange = { renameDraft = it },
-                    label = { Text("Title") },
+                    label = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.dialog_title_label)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -1615,12 +1859,12 @@ fun WorkspaceScreen(
                         showRenameDialog = false
                     },
                 ) {
-                    Text("Save")
+                    Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.action_save))
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showRenameDialog = false }) {
-                    Text("Cancel")
+                    Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.action_cancel))
                 }
             },
         )
@@ -1629,7 +1873,8 @@ fun WorkspaceScreen(
 
 /**
  * Virtualized single document pane hosting one [NoteCanvasView] + its per-pane overlays
- * (PDF Search Bar, Missing PDF Banner, Lasso Selection/Paste Bar, and Slide Crop Overlay).
+ * (PDF Search Bar, Missing PDF Banner, Lasso Selection/Paste Bar, Slide Crop Overlay, and
+ * Auto-Relock Protected Pane Cover).
  * On dispose (tab switch or Split Screen close), flushes snapshots and immediately releases
  * all tile caches, PdfRenderer handles, and offscreen bitmaps.
  */
@@ -1641,6 +1886,9 @@ private fun EditorPaneHost(
     uiState: EditorUiState,
     isSplitScreen: Boolean,
     isFocused: Boolean,
+    isPaneLocked: Boolean = false,
+    onRequestUnlockPane: () -> Unit = {},
+    onCloseLockedPane: () -> Unit = {},
     wristGuardRect: ScreenRect?,
     safeBottomInsetPx: Float,
     clipboardHasContent: Boolean,
@@ -1902,6 +2150,10 @@ private fun EditorPaneHost(
                             override fun onBlockedByLayerState(message: String) {
                                 viewModel.setStatusMessage(message)
                             }
+
+                            override fun onPageCorrupted(pageId: String, backupPath: String, cause: String) {
+                                viewModel.onPageCorrupted(pageId, backupPath, cause)
+                            }
                         },
                     )
                     canvasViewRef = this
@@ -2142,6 +2394,64 @@ private fun EditorPaneHost(
                 },
                 onCancel = onCancelCrop,
             )
+        }
+
+        // Phase 6.1: Opaque Auto-Relock Cover Overlay (completely shields locked pane until re-authenticated)
+        if (isPaneLocked) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(25f)
+                    .pointerInput(Unit) {
+                        // Consume all touches so nothing leaks to the underlying canvas
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                event.changes.forEach { it.consume() }
+                            }
+                        }
+                    },
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.98f),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Lock,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(48.dp),
+                    )
+                    androidx.compose.foundation.layout.Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.lock_pane_protected_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    androidx.compose.foundation.layout.Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = androidx.compose.ui.res.stringResource(
+                            com.bodybth.notelab.R.string.lock_pane_protected_subtitle,
+                            uiState.document?.title ?: "",
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    androidx.compose.foundation.layout.Spacer(Modifier.height(18.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(onClick = onRequestUnlockPane) {
+                            Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.action_unlock))
+                        }
+                        TextButton(onClick = onCloseLockedPane) {
+                            Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.lock_close_tab))
+                        }
+                    }
+                }
+            }
         }
     }
 }

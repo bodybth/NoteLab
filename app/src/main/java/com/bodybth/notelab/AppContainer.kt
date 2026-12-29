@@ -39,7 +39,14 @@ class AppContainer(context: Context) {
     }
 
     val pageStorageManager: PageStorageManager by lazy {
-        PageStorageManager(File(appContext.filesDir, "pages"))
+        PageStorageManager(
+            pagesDir = File(appContext.filesDir, "pages"),
+            corruptBackupsDir = File(appContext.filesDir, "corrupt_backups"),
+        )
+    }
+
+    val sessionUnlockCache: com.bodybth.notelab.core.security.SessionUnlockCache by lazy {
+        com.bodybth.notelab.core.security.SessionUnlockCache()
     }
 
     val noteRepository: NoteRepository by lazy {

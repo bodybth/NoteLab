@@ -154,4 +154,120 @@
     <string name="language_subtitle">Applies immediately with full Arabic RTL mirroring while keeping canvas geometry unchanged.</string>
     <string name="backup_create">Create Local Backup (.zip)</string>
     <string name="backup_restore">Restore Local Backup</string>
+
+    <!-- Phase 6.1: PIN Lockout, Honest Privacy Notice & Locked Pane Overlay -->
+    <string name="lock_ui_privacy_notice">Document Lock is a UI privacy lock that restricts in-app access. It does not encrypt raw files on device storage.</string>
+    <string name="lock_enter_new_pin">Enter a 4 to 6 digit PIN</string>
+    <string name="lock_confirm_new_pin">Confirm your new PIN</string>
+    <string name="lock_error_pin_format">Enter 4 to 6 digits</string>
+    <string name="lock_error_incorrect_pin">Incorrect PIN</string>
+    <string name="lock_error_incorrect_attempts_left">Incorrect PIN (%1$d attempts left before cooldown)</string>
+    <string name="lock_error_pin_mismatch">PINs do not match — try again</string>
+    <string name="lock_lockout_countdown">Too many failed attempts. Try again in %1$d s</string>
+    <string name="lock_save_pin">Save PIN</string>
+    <string name="lock_pane_protected_title">Document Locked</string>
+    <string name="lock_pane_protected_subtitle">Authenticate to view \"%1$s\"</string>
+    <string name="lock_close_tab">Close Tab</string>
+    <string name="lock_verifying">Verifying…</string>
+
+    <!-- Phase 6.1: Corrupt Page Quarantine Recovery Dialog -->
+    <string name="corrupt_page_title">Page File Corrupted</string>
+    <string name="corrupt_page_message">This page could not be read (%1$s). Your original file was NOT overwritten and a safe backup copy was saved to:\n%2$s</string>
+    <string name="corrupt_page_start_fresh">Start Fresh (Keep Backup)</string>
+    <string name="corrupt_page_close_doc">Close Document</string>
+
+    <!-- Phase 6.1: Tabs, Split Screen & Workspace Picker -->
+    <string name="picker_open_new_tab">Open Note in New Tab</string>
+    <string name="picker_open_split_screen">Open in Split Screen</string>
+    <string name="picker_filter_notes">Filter notes…</string>
+    <string name="picker_new_scratch_canvas">+ New Scratch Infinite Canvas</string>
+    <string name="picker_split_current_doc">Split Current Document (2 Independent Views)</string>
+    <string name="tab_close">Close Tab</string>
+    <string name="tab_open">Open Tab</string>
+    <string name="tab_hide_bar">Hide Tab Bar</string>
+
+    <!-- Phase 6.1: Tool Options, Layers, Text & Sticky Overlays -->
+    <string name="tool_opt_highlighter_only">Highlighter Only</string>
+    <string name="tool_opt_clear_page">Clear Current Page</string>
+    <string name="tool_opt_translucent_fill">Translucent Fill</string>
+    <string name="tool_opt_paste_items">Paste (%1$d items)</string>
+    <string name="tool_opt_paste_clipboard_text">Paste Text from Clipboard</string>
+    <string name="tool_opt_laser_trail">Glowing Trail</string>
+    <string name="tool_opt_laser_dot">Pointer Dot</string>
+    <string name="tool_opt_laser_color">Laser Color</string>
+    <string name="tool_opt_adaptive_width">Adaptive Stroke Width</string>
+    <string name="tool_opt_auto_shape_snap">Auto Shape Snap (Hold)</string>
+    <string name="layer_add">Add</string>
+    <string name="layer_opacity_pct">Opacity (%1$d%%)</string>
+    <string name="layer_move_up">Move Up</string>
+    <string name="layer_move_down">Move Down</string>
+    <string name="layer_clear">Clear Layer</string>
+    <string name="layer_merge_down">Merge Down</string>
+    <string name="layer_delete">Delete Layer</string>
+    <string name="layer_rename_title">Rename Layer</string>
+    <string name="layer_name_label">Layer Name</string>
+    <string name="layer_opacity_title">%1$s Opacity</string>
+    <string name="text_input_label">Text (English / العربية)</string>
+    <string name="text_font_size">Font Size</string>
+    <string name="text_box_width">Box Width</string>
+    <string name="text_bg_fill">Background Box Fill</string>
+    <string name="sticky_note_color">Note Color</string>
+    <string name="sticky_text_color">Text Color</string>
+    <string name="sticky_colors">Colors</string>
+    <string name="sticky_title_label">Title</string>
+    <string name="sticky_notes_label">Notes (English / العربية)</string>
+    <string name="sticky_collapse_pin">Collapse Pin</string>
+
+    <!-- Phase 6.1: Library & Editor Dialogs -->
+    <string name="dialog_rename_doc">Rename Document</string>
+    <string name="dialog_rename_note">Rename Note</string>
+    <string name="dialog_rename_folder">Rename Folder</string>
+    <string name="dialog_title_label">Title</string>
+    <string name="dialog_folder_name_label">Folder Name</string>
+    <string name="dialog_canvas_title_label">Canvas Title</string>
+    <string name="dialog_create">Create</string>
+    <string name="dialog_delete_folder">Delete Folder</string>
+    <string name="dialog_new_subfolder">New Subfolder</string>
+    <string name="dialog_no_folders">No folders yet</string>
+    <string name="dialog_no_tags">No tags yet</string>
+    <string name="dialog_no_matches">No notes match \"%1$s\"</string>
+    <string name="dialog_delete_doc_title">Delete \"%1$s\"?</string>
+    <string name="dialog_delete_pdf_msg">This removes the NoteLab document and its annotations. Your original external PDF file will NOT be deleted or modified.</string>
+    <string name="dialog_delete_note_msg">This permanently removes this note and its pages from NoteLab.</string>
+    <string name="dialog_delete_folder_title">Delete folder \"%1$s\"?</string>
+    <string name="dialog_delete_folder_msg">Notes and subfolders inside this folder will be moved safely to the parent level—nothing is lost.</string>
+
+    <!-- Phase 6.1: Export & PDF Study Sheets -->
+    <string name="export_title">Export &amp; Share</string>
+    <string name="export_full_pdf">Full PDF</string>
+    <string name="export_pages_pdf">Pages PDF</string>
+    <string name="export_page_image">Page Image</string>
+    <string name="export_page_range_label">Page Range (e.g. 1-5, 8)</string>
+    <string name="export_include_annotations">Include Annotations</string>
+    <string name="export_share_pdflab">Share / PdfLab</string>
+    <string name="margins_title">Page Margins (Note Space)</string>
+    <string name="margins_apply_all">Apply to all pages</string>
+    <string name="add_page_insert_position">Insert Position</string>
+    <string name="add_page_template">Template</string>
+    <string name="add_page_paper_tint">Paper Tint</string>
+    <string name="add_page_spacing">Line / Grid Spacing</string>
+    <string name="add_page_import_pdf">Import Pages from Another PDF</string>
+    <string name="add_page_import_all">Import all pages</string>
+    <string name="add_page_insert_selected">Insert Selected PDF Pages</string>
+    <string name="jump_page_number_label">Page Number (1–%1$d)</string>
+    <string name="jump_open_overview">Open Document Overview Grid</string>
+    <string name="action_go">Go</string>
+    <string name="action_import">Import</string>
+    <string name="action_restore">Restore</string>
+    <string name="overview_all_pages">All Pages (%1$d)</string>
+    <string name="overview_bookmarks">Bookmarks (%1$d)</string>
+    <string name="overview_rotate_90">Rotate 90°</string>
+    <string name="trash_empty">Empty Trash</string>
+    <string name="trash_empty_confirm_title">Empty Deleted Pages?</string>
+    <string name="trash_delete_perm_title">Delete Page Permanently?</string>
+    <string name="backup_restore_merge">Merge (Recommended &amp; Safest)</string>
+    <string name="backup_restore_merge_desc">Adds backed-up folders, tags, and notes without deleting any of your existing local notes.</string>
+    <string name="backup_restore_replace">Replace All</string>
+    <string name="backup_restore_replace_desc">Atomically replaces your local library and preferences with this backup. External PDFs on your device are never deleted.</string>
+    <string name="backup_merge_button">Merge Backup</string>
 </resources>

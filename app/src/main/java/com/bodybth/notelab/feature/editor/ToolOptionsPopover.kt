@@ -132,13 +132,13 @@ fun ToolOptionsPopover(
                         FilterChip(
                             selected = toolState.eraserMode == EraserMode.STROKE,
                             onClick = { onSelectEraserMode(EraserMode.STROKE) },
-                            label = { Text("Stroke Eraser") },
+                            label = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.tool_eraser_stroke)) },
                             modifier = Modifier.weight(1f),
                         )
                         FilterChip(
                             selected = toolState.eraserMode == EraserMode.PARTIAL,
                             onClick = { onSelectEraserMode(EraserMode.PARTIAL) },
-                            label = { Text("Partial Eraser") },
+                            label = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.tool_eraser_partial)) },
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -159,7 +159,10 @@ fun ToolOptionsPopover(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Highlighter Only", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.tool_opt_highlighter_only),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
                             Text(
                                 "Erase highlighter marks while keeping pen & pencil ink",
                                 style = MaterialTheme.typography.labelSmall,
@@ -185,7 +188,7 @@ fun ToolOptionsPopover(
                     ) {
                         Icon(Icons.Filled.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Clear Current Page")
+                        Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.tool_opt_clear_page))
                     }
                 }
 
@@ -227,7 +230,10 @@ fun ToolOptionsPopover(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Text("Translucent Fill", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.tool_opt_translucent_fill),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
                             Switch(
                                 checked = toolState.shapeFillEnabled,
                                 onCheckedChange = onToggleShapeFill,
@@ -262,7 +268,12 @@ fun ToolOptionsPopover(
                         ) {
                             Icon(Icons.Filled.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("Paste ($clipboardItemCount item${if (clipboardItemCount == 1) "" else "s"})")
+                            Text(
+                                androidx.compose.ui.res.stringResource(
+                                    com.bodybth.notelab.R.string.tool_opt_paste_items,
+                                    clipboardItemCount,
+                                ),
+                            )
                         }
                     }
                     if (hasSystemClipboardText) {
@@ -275,7 +286,7 @@ fun ToolOptionsPopover(
                         ) {
                             Icon(Icons.Filled.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("Paste Text from Clipboard")
+                            Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.tool_opt_paste_clipboard_text))
                         }
                     }
                 }
@@ -288,17 +299,20 @@ fun ToolOptionsPopover(
                         FilterChip(
                             selected = toolState.laserMode == LaserMode.TRAIL,
                             onClick = { onSelectLaserMode(LaserMode.TRAIL) },
-                            label = { Text("Glowing Trail") },
+                            label = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.tool_opt_laser_trail)) },
                             modifier = Modifier.weight(1f),
                         )
                         FilterChip(
                             selected = toolState.laserMode == LaserMode.DOT,
                             onClick = { onSelectLaserMode(LaserMode.DOT) },
-                            label = { Text("Pointer Dot") },
+                            label = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.tool_opt_laser_dot)) },
                             modifier = Modifier.weight(1f),
                         )
                     }
-                    Text("Laser Color", style = MaterialTheme.typography.labelMedium)
+                    Text(
+                        androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.tool_opt_laser_color),
+                        style = MaterialTheme.typography.labelMedium,
+                    )
                     val laserColors = listOf(
                         0xFFE53935.toInt(), // Red
                         0xFF43A047.toInt(), // Green

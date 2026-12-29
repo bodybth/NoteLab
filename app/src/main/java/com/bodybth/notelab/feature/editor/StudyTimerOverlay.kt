@@ -255,7 +255,7 @@ fun StudyTimerSetupDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         icon = { Icon(Icons.Filled.Timer, contentDescription = null) },
-        title = { Text("Study Timer") },
+        title = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.timer_title)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(
@@ -265,13 +265,13 @@ fun StudyTimerSetupDialog(
                     FilterChip(
                         selected = mode == StudyTimerMode.COUNTDOWN,
                         onClick = { mode = StudyTimerMode.COUNTDOWN },
-                        label = { Text("Countdown / Pomodoro") },
+                        label = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.timer_countdown)) },
                         modifier = Modifier.weight(1f),
                     )
                     FilterChip(
                         selected = mode == StudyTimerMode.STOPWATCH,
                         onClick = { mode = StudyTimerMode.STOPWATCH },
-                        label = { Text("Stopwatch") },
+                        label = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.timer_stopwatch)) },
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -289,7 +289,7 @@ fun StudyTimerSetupDialog(
                     OutlinedTextField(
                         value = minutesText,
                         onValueChange = { minutesText = it.filter(Char::isDigit).take(3) },
-                        label = { Text("Custom minutes (1–240)") },
+                        label = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.timer_custom_minutes)) },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.fillMaxWidth(),
@@ -299,7 +299,10 @@ fun StudyTimerSetupDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Text("Gentle completion alert", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.timer_gentle_alert),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
                         Switch(checked = gentleAlert, onCheckedChange = { gentleAlert = it })
                     }
                 }
@@ -322,11 +325,13 @@ fun StudyTimerSetupDialog(
                     )
                 },
             ) {
-                Text("Start")
+                Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.action_start))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
+            TextButton(onClick = onDismiss) {
+                Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.action_cancel))
+            }
         },
     )
 }

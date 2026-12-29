@@ -131,7 +131,12 @@ class MainActivity : FragmentActivity() {
                         var inEditor by rememberSaveable { mutableStateOf(false) }
                         var showLibrarySettings by rememberSaveable { mutableStateOf(false) }
                         var tabsHydrated by remember { mutableStateOf(false) }
-                        var unlockedDocIds by remember { mutableStateOf(emptySet<String>()) }
+                        var unlockedDocIds by remember { mutableStateOf(container.sessionUnlockCache.snapshot()) }
+
+                        fun markDocUnlocked(docId: String) {
+                            container.sessionUnlockCache.markUnlocked(docId)
+                            unlockedDocIds = container.sessionUnlockCache.snapshot()
+                        }
 
                         val pendingImportFromIntent by incomingPdfIntentFlow.collectAsStateWithLifecycle()
                         var pendingImportFromPicker by remember { mutableStateOf<PendingPdfImport?>(null) }
@@ -140,29 +145,16 @@ class MainActivity : FragmentActivity() {
                         var importError by remember { mutableStateOf<String?>(null) }
                         val scope = rememberCoroutineScope()
 
-                        // Phase 6: Auto-relock locked documents when app enters background
+                        // Phase 6 / 6.1: Auto-relock locked documents when app enters background.
+                        // Clearing sessionUnlockCache immediately triggers the Locked Pane Overlay
+                        // over any locked active Tab or Split Screen pane on return.
                         val lifecycleOwner = LocalLifecycleOwner.current
                         val latestAutoRelock by rememberUpdatedState(globalSettings.autoRelockOnBackground)
-                        val latestWorkspace by rememberUpdatedState(workspaceState)
-                        val latestInEditor by rememberUpdatedState(inEditor)
                         DisposableEffect(lifecycleOwner) {
                             val observer = LifecycleEventObserver { _, event ->
                                 if (event == Lifecycle.Event.ON_STOP && latestAutoRelock) {
+                                    container.sessionUnlockCache.clearAll()
                                     unlockedDocIds = emptySet()
-                                    if (latestInEditor) {
-                                        val openIds = listOfNotNull(
-                                            latestWorkspace.primaryDocId,
-                                            latestWorkspace.secondaryDocId,
-                                        )
-                                        scope.launch {
-                                            val anyLocked = openIds.any { id ->
-                                                container.noteRepository.getDocument(id)?.isLocked == true
-                                            }
-                                            if (anyLocked) {
-                                                inEditor = false
-                                            }
-                                        }
-                                    }
                                 }
                             }
                             lifecycleOwner.lifecycle.addObserver(observer)
@@ -198,11 +190,7 @@ class MainActivity : FragmentActivity() {
 
                         fun openDocumentInWorkspace(docId: String, title: String? = null, mode: DocumentMode? = null) {
                             scope.launch {
-                                val doc = if (title == null || mode == null) {
-                                    container.noteRepository.getDocument(docId)
-                                } else {
-                                    null
-                                }
+                                val doc = container.noteRepository.getDocument(docId)
                                 val tab = OpenTab(
                                     documentId = docId,
                                     title = title ?: doc?.title ?: "Untitled",
@@ -248,7 +236,7 @@ class MainActivity : FragmentActivity() {
                                     },
                                     onOpenSettings = { showLibrarySettings = true },
                                     unlockedDocIds = unlockedDocIds,
-                                    onDocumentUnlocked = { id -> unlockedDocIds = unlockedDocIds + id },
+                                    onDocumentUnlocked = ::markDocUnlocked,
                                 )
 
                                 if (showLibrarySettings) {
@@ -282,6 +270,8 @@ class MainActivity : FragmentActivity() {
                                 container = container,
                                 workspaceState = workspaceState,
                                 window = window,
+                                unlockedDocIds = unlockedDocIds,
+                                onDocumentUnlocked = ::markDocUnlocked,
                                 onUpdateWorkspace = ::updateWorkspace,
                                 onBackToLibrary = { inEditor = false },
                             )

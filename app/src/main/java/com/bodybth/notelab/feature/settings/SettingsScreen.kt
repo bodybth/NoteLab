@@ -388,7 +388,7 @@ fun SettingsScreen(
                 pendingRestoreUri = null
                 pendingRestoreInspection = null
             },
-            title = { Text("Restore Local Backup") },
+            title = { Text(stringResource(R.string.backup_restore)) },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -431,11 +431,11 @@ fun SettingsScreen(
                             )
                             Column(modifier = Modifier.padding(start = 6.dp)) {
                                 Text(
-                                    "Merge (Recommended & Safest)",
+                                    stringResource(R.string.backup_restore_merge),
                                     style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
                                 )
                                 Text(
-                                    "Adds backed-up folders, tags, and notes without deleting any of your existing local notes.",
+                                    stringResource(R.string.backup_restore_merge_desc),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -465,11 +465,11 @@ fun SettingsScreen(
                             )
                             Column(modifier = Modifier.padding(start = 6.dp)) {
                                 Text(
-                                    "Replace All",
+                                    stringResource(R.string.backup_restore_replace),
                                     style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
                                 )
                                 Text(
-                                    "Atomically replaces your local library and preferences with this backup. External PDFs on your device are never deleted.",
+                                    stringResource(R.string.backup_restore_replace_desc),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -518,7 +518,15 @@ fun SettingsScreen(
                         ButtonDefaults.buttonColors()
                     },
                 ) {
-                    Text(if (selectedRestoreMode == RestoreMode.MERGE) "Merge Backup" else "Replace All")
+                    Text(
+                        stringResource(
+                            if (selectedRestoreMode == RestoreMode.MERGE) {
+                                R.string.backup_merge_button
+                            } else {
+                                R.string.backup_restore_replace
+                            },
+                        ),
+                    )
                 }
             },
             dismissButton = {
@@ -546,15 +554,35 @@ fun SettingsScreen(
                 else -> stringResource(R.string.lock_title_unlock)
             },
             subtitle = stringResource(R.string.lock_subtitle_verify),
+            failedAttempts = settings.failedPinAttempts,
+            lockoutUntilEpochMs = settings.pinLockoutUntilEpochMs,
+            onFailedAttempt = {
+                onUpdateSettings { cur ->
+                    val upd = com.bodybth.notelab.core.security.PinLockoutPolicy.onFailedAttempt(cur.failedPinAttempts)
+                    cur.copy(
+                        failedPinAttempts = upd.failedAttempts,
+                        pinLockoutUntilEpochMs = upd.lockoutUntilEpochMs,
+                    )
+                }
+            },
+            onPinVerified = { upgradedHash ->
+                onUpdateSettings { cur ->
+                    cur.copy(
+                        pinHash = upgradedHash ?: cur.pinHash,
+                        failedPinAttempts = 0,
+                        pinLockoutUntilEpochMs = 0L,
+                    )
+                }
+            },
             onUnlocked = {
                 if (pendingDisablePinVerify) {
-                    onUpdateSettings { it.copy(pinHash = null) }
+                    onUpdateSettings { it.copy(pinHash = null, failedPinAttempts = 0, pinLockoutUntilEpochMs = 0L) }
                 }
                 pendingDisablePinVerify = false
                 pinDialogMode = null
             },
             onPinSaved = { newHash ->
-                onUpdateSettings { it.copy(pinHash = newHash) }
+                onUpdateSettings { it.copy(pinHash = newHash, failedPinAttempts = 0, pinLockoutUntilEpochMs = 0L) }
                 pendingDisablePinVerify = false
                 pinDialogMode = null
             },
@@ -752,6 +780,11 @@ private fun SettingsDetailPane(
                                 stringResource(R.string.lock_status_disabled)
                             },
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        )
+                        Text(
+                            text = stringResource(R.string.lock_ui_privacy_notice),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (!hasPin) {
@@ -1086,7 +1119,7 @@ private fun SettingsDetailPane(
                                 modifier = Modifier.fillMaxWidth(),
                             )
                             OutlinedButton(onClick = onCancelBackupJob) {
-                                Text("Cancel")
+                                Text(stringResource(R.string.action_cancel))
                             }
                         }
                     }
@@ -1102,7 +1135,7 @@ private fun SettingsDetailPane(
                         ) {
                             Icon(Icons.Filled.SaveAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("Create Local Backup")
+                            Text(stringResource(R.string.backup_create))
                         }
                         OutlinedButton(
                             onClick = onRestoreBackup,
@@ -1111,7 +1144,7 @@ private fun SettingsDetailPane(
                         ) {
                             Icon(Icons.Filled.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("Restore Backup")
+                            Text(stringResource(R.string.backup_restore))
                         }
                     }
                 }

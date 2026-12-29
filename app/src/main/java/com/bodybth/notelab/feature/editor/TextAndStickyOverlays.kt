@@ -207,7 +207,10 @@ fun TextBoxEditorDialog(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Text("Font Size", style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.text_font_size),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
                         Text(
                             "${fontSize.roundToInt()} pt",
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
@@ -228,7 +231,10 @@ fun TextBoxEditorDialog(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Text("Box Width", style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.text_box_width),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
                         Text(
                             "${boxWidth.roundToInt()} pt",
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
@@ -244,7 +250,10 @@ fun TextBoxEditorDialog(
                 }
 
                 // Optional Background Box Fill swatches
-                Text("Background Box Fill", style = MaterialTheme.typography.bodySmall)
+                Text(
+                    androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.text_bg_fill),
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -287,13 +296,18 @@ fun TextBoxEditorDialog(
                                 tint = MaterialTheme.colorScheme.error,
                                 modifier = Modifier.size(18.dp),
                             )
-                            Text(" Delete", color = MaterialTheme.colorScheme.error)
+                            Text(
+                                " ${androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.action_delete)}",
+                                color = MaterialTheme.colorScheme.error,
+                            )
                         }
                     } else {
                         Spacer(Modifier.width(1.dp))
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(onClick = onDismiss) { Text("Cancel") }
+                        TextButton(onClick = onDismiss) {
+                            Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.action_cancel))
+                        }
                         Button(
                             onClick = {
                                 val updated = initialElement.withFormatting(
@@ -309,7 +323,7 @@ fun TextBoxEditorDialog(
                                 onSave(updated)
                             },
                         ) {
-                            Text("Apply")
+                            Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.action_apply))
                         }
                     }
                 }
@@ -382,7 +396,7 @@ fun StickyNoteEditorDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "Sticky Note",
+                        text = androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.tool_sticky_note),
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                         color = activeTextColor,
                     )
@@ -401,7 +415,7 @@ fun StickyNoteEditorDialog(
                         IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
                             Icon(
                                 Icons.Filled.Close,
-                                contentDescription = "Close",
+                                contentDescription = androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.action_close),
                                 tint = labelMutedColor,
                                 modifier = Modifier.size(18.dp),
                             )
@@ -410,7 +424,11 @@ fun StickyNoteEditorDialog(
                 }
 
                 // Pastel Note Background swatches
-                Text("Note Color", style = MaterialTheme.typography.labelSmall, color = labelMutedColor)
+                Text(
+                    androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.sticky_note_color),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = labelMutedColor,
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -434,7 +452,11 @@ fun StickyNoteEditorDialog(
                 }
 
                 // High-contrast Text Color swatches + full ColorPalettePopover button
-                Text("Text Color", style = MaterialTheme.typography.labelSmall, color = labelMutedColor)
+                Text(
+                    androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.sticky_text_color),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = labelMutedColor,
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -477,11 +499,15 @@ fun StickyNoteEditorDialog(
                             )
                             Icon(
                                 Icons.Filled.Palette,
-                                contentDescription = "More Text Colors",
+                                contentDescription = androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.sticky_colors),
                                 tint = Color(0xFF1F2328),
                                 modifier = Modifier.size(15.dp),
                             )
-                            Text("Colors", style = MaterialTheme.typography.labelSmall, color = Color(0xFF1F2328))
+                            Text(
+                                androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.sticky_colors),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFF1F2328),
+                            )
                         }
                     }
                 }
@@ -489,7 +515,12 @@ fun StickyNoteEditorDialog(
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
-                    label = { Text("Title", color = labelMutedColor) },
+                    label = {
+                        Text(
+                            androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.sticky_title_label),
+                            color = labelMutedColor,
+                        )
+                    },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(
                         color = activeTextColor,
@@ -501,7 +532,12 @@ fun StickyNoteEditorDialog(
                 OutlinedTextField(
                     value = body,
                     onValueChange = { body = it },
-                    label = { Text("Notes (English / العربية)", color = labelMutedColor) },
+                    label = {
+                        Text(
+                            androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.sticky_notes_label),
+                            color = labelMutedColor,
+                        )
+                    },
                     minLines = 4,
                     maxLines = 8,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = activeTextColor),
@@ -520,7 +556,10 @@ fun StickyNoteEditorDialog(
                             tint = Color(0xFFB91C1C),
                             modifier = Modifier.size(18.dp),
                         )
-                        Text(" Delete", color = Color(0xFFB91C1C))
+                        Text(
+                            " ${androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.action_delete)}",
+                            color = Color(0xFFB91C1C),
+                        )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
@@ -536,7 +575,10 @@ fun StickyNoteEditorDialog(
                                 )
                             },
                         ) {
-                            Text("Collapse Pin", color = Color(0xFF1F2328))
+                            Text(
+                                androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.sticky_collapse_pin),
+                                color = Color(0xFF1F2328),
+                            )
                         }
                         Button(
                             onClick = {
@@ -551,7 +593,7 @@ fun StickyNoteEditorDialog(
                                 )
                             },
                         ) {
-                            Text("Save")
+                            Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.action_save))
                         }
                     }
                 }

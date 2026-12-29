@@ -84,6 +84,7 @@ class NoteCanvasView @JvmOverloads constructor(
         fun onHandDoubleTap() {}
         fun onPaneFocused() {}
         fun onBlockedByLayerState(message: String) {}
+        fun onPageCorrupted(pageId: String, backupPath: String, cause: String) {}
     }
 
     private class PageInkEntry(
@@ -94,7 +95,7 @@ class NoteCanvasView @JvmOverloads constructor(
     ) {
         fun toSnapshot(): PageSnapshot = PageSnapshot(
             pageId = pageId,
-            layers = layers.ifEmpty { listOf(Layer.createDefault(pageId)) },
+            layers = (layers.ifEmpty { listOf(Layer.createDefault(pageId)) }).toList(),
             elements = elementsById.values.toList(),
         )
     }
@@ -719,11 +720,12 @@ class NoteCanvasView @JvmOverloads constructor(
     }
 
     fun buildSnapshotForPage(pageId: String): PageSnapshot? {
+        if (pageStorage?.isPageQuarantined(pageId) == true) return null
         if (!isMultiPageMode) {
-            if (infinitePageId.isEmpty()) return null
+            if (infinitePageId.isEmpty() || infinitePageId != pageId) return null
             return PageSnapshot(
                 pageId = infinitePageId,
-                layers = infiniteLayers.ifEmpty { listOf(Layer.createDefault(infinitePageId)) },
+                layers = (infiniteLayers.ifEmpty { listOf(Layer.createDefault(infinitePageId)) }).toList(),
                 elements = infiniteElementsById.values.toList(),
             )
         }
@@ -734,7 +736,32 @@ class NoteCanvasView @JvmOverloads constructor(
         if (!isMultiPageMode) {
             return buildSnapshotForPage(infinitePageId)?.let { listOf(it) } ?: emptyList()
         }
-        return pageInkCache.values.map { it.toSnapshot() }
+        val storage = pageStorage
+        return pageInkCache.values
+            .filter { entry -> storage?.isPageQuarantined(entry.pageId) != true }
+            .map { it.toSnapshot() }
+    }
+
+    fun resetPageAfterCorruptionRecovery(freshSnapshot: PageSnapshot) {
+        if (!isMultiPageMode) {
+            if (infinitePageId == freshSnapshot.pageId) {
+                loadInfinitePageSnapshot(
+                    snapshot = freshSnapshot,
+                    initialViewportX = viewport.viewportX,
+                    initialViewportY = viewport.viewportY,
+                    initialZoom = viewport.zoom,
+                )
+            }
+        } else {
+            val normLayers = LayerOperations.normalized(freshSnapshot.layers, freshSnapshot.pageId)
+            val entry = PageInkEntry(pageId = freshSnapshot.pageId, layers = normLayers)
+            pageInkCache[freshSnapshot.pageId] = entry
+            if (freshSnapshot.pageId == getCurrentPageId()) {
+                notifyActivePageLayers()
+            }
+            renderer?.clearCache()
+            invalidate()
+        }
     }
 
     // ---- Tool & Settings Updates ----
@@ -2776,23 +2803,44 @@ class NoteCanvasView @JvmOverloads constructor(
 
         scope.launch {
             try {
-                val snapshot = storage.loadPage(pageId)
-                val existing = pageInkCache[pageId]
-                val normLayers = LayerOperations.normalized(snapshot.layers, pageId)
-                val entry = existing ?: PageInkEntry(pageId = pageId, layers = normLayers)
-                entry.layers = normLayers
-                for (el in snapshot.elements) {
-                    if (!entry.elementsById.containsKey(el.id)) {
-                        entry.elementsById[el.id] = el
-                        entry.spatialGrid.insertElement(el)
+                when (val result = storage.loadPageResult(pageId)) {
+                    is com.bodybth.notelab.core.storage.PageLoadResult.Success -> {
+                        val snapshot = result.snapshot
+                        val existing = pageInkCache[pageId]
+                        val normLayers = LayerOperations.normalized(snapshot.layers, pageId)
+                        val entry = existing ?: PageInkEntry(pageId = pageId, layers = normLayers)
+                        entry.layers = normLayers
+                        for (el in snapshot.elements) {
+                            if (!entry.elementsById.containsKey(el.id)) {
+                                entry.elementsById[el.id] = el
+                                entry.spatialGrid.insertElement(el)
+                            }
+                        }
+                        pageInkCache[pageId] = entry
+                        evictDistantInkPagesIfNeeded(keepPageId = pageId)
+                        if (pageId == getCurrentPageId()) {
+                            notifyActivePageLayers()
+                        }
+                        invalidate()
+                    }
+                    com.bodybth.notelab.core.storage.PageLoadResult.NotFound -> {
+                        val existing = pageInkCache[pageId]
+                        if (existing == null) {
+                            pageInkCache[pageId] = PageInkEntry(
+                                pageId = pageId,
+                                layers = listOf(Layer.createDefault(pageId)),
+                            )
+                            evictDistantInkPagesIfNeeded(keepPageId = pageId)
+                        }
+                        if (pageId == getCurrentPageId()) {
+                            notifyActivePageLayers()
+                        }
+                        invalidate()
+                    }
+                    is com.bodybth.notelab.core.storage.PageLoadResult.Corrupted -> {
+                        engineListener?.onPageCorrupted(result.pageId, result.backupPath, result.cause)
                     }
                 }
-                pageInkCache[pageId] = entry
-                evictDistantInkPagesIfNeeded(keepPageId = pageId)
-                if (pageId == getCurrentPageId()) {
-                    notifyActivePageLayers()
-                }
-                        invalidate()
             } finally {
                 loadingPageIds.remove(pageId)
             }
@@ -2809,11 +2857,14 @@ class NoteCanvasView @JvmOverloads constructor(
 
     private fun evictDistantInkPagesIfNeeded(keepPageId: String) {
         if (pageInkCache.size <= MAX_LOADED_INK_PAGES) return
+        val storage = pageStorage
         val iter = pageInkCache.entries.iterator()
         while (pageInkCache.size > MAX_LOADED_INK_PAGES && iter.hasNext()) {
             val eldest = iter.next()
             if (eldest.key != keepPageId) {
-                pageStorage?.compactNowAsync(eldest.value.toSnapshot())
+                if (storage?.isPageQuarantined(eldest.key) != true) {
+                    storage?.compactNowAsync(eldest.value.toSnapshot())
+                }
                 iter.remove()
             }
         }

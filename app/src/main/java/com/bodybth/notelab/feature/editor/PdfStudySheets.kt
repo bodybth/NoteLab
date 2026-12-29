@@ -1264,7 +1264,7 @@ fun ExportDialog(
 
     AlertDialog(
         onDismissRequest = { if (!isExporting) onDismiss() },
-        title = { Text("Export & Share") },
+        title = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.export_title)) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -1279,7 +1279,7 @@ fun ExportDialog(
                                 invalidateStaleResult()
                             }
                         },
-                        label = { Text("Full PDF") },
+                        label = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.export_full_pdf)) },
                     )
                     if (canSelectPageRange && totalPages > 1) {
                         FilterChip(
@@ -1290,7 +1290,7 @@ fun ExportDialog(
                                     invalidateStaleResult()
                                 }
                             },
-                            label = { Text("Pages PDF") },
+                            label = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.export_pages_pdf)) },
                         )
                     }
                     FilterChip(
@@ -1301,7 +1301,7 @@ fun ExportDialog(
                                 invalidateStaleResult()
                             }
                         },
-                        label = { Text("Page Image") },
+                        label = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.export_page_image)) },
                     )
                 }
 
@@ -1321,7 +1321,7 @@ fun ExportDialog(
                                 rangeInput = it
                                 invalidateStaleResult()
                             },
-                            label = { Text("Page Range (e.g. 1-5, 8)") },
+                            label = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.export_page_range_label)) },
                             singleLine = true,
                             isError = rangeValidation is PageRangeResult.Invalid,
                             supportingText = {
@@ -1385,7 +1385,10 @@ fun ExportDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Include Annotations", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.export_include_annotations),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
                         Text(
                             text = if (includeAnnotations) "Export with all strokes" else "Original pages only (no ink)",
                             style = MaterialTheme.typography.labelSmall,
@@ -1432,7 +1435,7 @@ fun ExportDialog(
                     ) {
                         Icon(Icons.Filled.SaveAlt, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Save")
+                        Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.action_save))
                     }
                     Button(
                         enabled = canRunCurrentExport,
@@ -1441,7 +1444,7 @@ fun ExportDialog(
                     ) {
                         Icon(Icons.Filled.IosShare, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Share / PdfLab")
+                        Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.export_share_pdflab))
                     }
                 }
             }
@@ -1449,7 +1452,15 @@ fun ExportDialog(
         confirmButton = {},
         dismissButton = {
             TextButton(enabled = !isExporting, onClick = onDismiss) {
-                Text(if (matchingExportResult != null) "Done" else "Cancel")
+                Text(
+                    androidx.compose.ui.res.stringResource(
+                        if (matchingExportResult != null) {
+                            com.bodybth.notelab.R.string.action_done
+                        } else {
+                            com.bodybth.notelab.R.string.action_cancel
+                        },
+                    ),
+                )
             }
         },
     )
@@ -1487,7 +1498,10 @@ fun ChangeTemplateDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
-                Text("Vector Template", style = MaterialTheme.typography.labelLarge)
+                Text(
+                    androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.add_page_template),
+                    style = MaterialTheme.typography.labelLarge,
+                )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -1501,7 +1515,10 @@ fun ChangeTemplateDialog(
                     }
                 }
 
-                Text("Paper Tint", style = MaterialTheme.typography.labelLarge)
+                Text(
+                    androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.add_page_paper_tint),
+                    style = MaterialTheme.typography.labelLarge,
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     PaperTint.entries.forEach { tint ->
                         FilterChip(
@@ -1522,7 +1539,10 @@ fun ChangeTemplateDialog(
                 }
 
                 if (selectedTemplate != PageTemplateType.BLANK) {
-                    Text("Spacing", style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.add_page_spacing),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         TemplateSpacing.entries.forEach { sp ->
                             FilterChip(
@@ -1537,11 +1557,13 @@ fun ChangeTemplateDialog(
         },
         confirmButton = {
             Button(onClick = { onApply(selectedTemplate, selectedTint, selectedSpacing) }) {
-                Text("Apply")
+                Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.action_apply))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
+            TextButton(onClick = onDismiss) {
+                Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.action_cancel))
+            }
         },
     )
 }

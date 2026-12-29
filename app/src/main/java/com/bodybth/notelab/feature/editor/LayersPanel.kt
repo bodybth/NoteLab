@@ -264,7 +264,7 @@ fun LayersPanel(
                                 onDismissRequest = { menuExpanded = false },
                             ) {
                                 DropdownMenuItem(
-                                    text = { Text("Rename") },
+                                    text = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.action_rename)) },
                                     leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
                                     onClick = {
                                         menuExpanded = false
@@ -273,7 +273,14 @@ fun LayersPanel(
                                     },
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Opacity (${(layer.opacity * 100).roundToInt()}%)") },
+                                    text = {
+                                        Text(
+                                            androidx.compose.ui.res.stringResource(
+                                                com.bodybth.notelab.R.string.layer_opacity_pct,
+                                                (layer.opacity * 100).roundToInt(),
+                                            ),
+                                        )
+                                    },
                                     leadingIcon = { Icon(Icons.Filled.Opacity, contentDescription = null) },
                                     onClick = {
                                         menuExpanded = false
@@ -282,7 +289,7 @@ fun LayersPanel(
                                     },
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Move Up") },
+                                    text = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.layer_move_up)) },
                                     leadingIcon = { Icon(Icons.Filled.ArrowUpward, contentDescription = null) },
                                     enabled = canMoveUp,
                                     onClick = {
@@ -291,7 +298,7 @@ fun LayersPanel(
                                     },
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Move Down") },
+                                    text = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.layer_move_down)) },
                                     leadingIcon = { Icon(Icons.Filled.ArrowDownward, contentDescription = null) },
                                     enabled = canMoveDown,
                                     onClick = {
@@ -301,7 +308,7 @@ fun LayersPanel(
                                 )
                                 HorizontalDivider()
                                 DropdownMenuItem(
-                                    text = { Text("Clear Layer") },
+                                    text = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.layer_clear)) },
                                     leadingIcon = { Icon(Icons.Filled.CleaningServices, contentDescription = null) },
                                     onClick = {
                                         menuExpanded = false
@@ -309,7 +316,7 @@ fun LayersPanel(
                                     },
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Merge Down") },
+                                    text = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.layer_merge_down)) },
                                     leadingIcon = { Icon(Icons.AutoMirrored.Filled.MergeType, contentDescription = null) },
                                     enabled = canMergeDown,
                                     onClick = {
@@ -318,7 +325,7 @@ fun LayersPanel(
                                     },
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Delete Layer") },
+                                    text = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.layer_delete)) },
                                     leadingIcon = { Icon(Icons.Filled.DeleteOutline, contentDescription = null) },
                                     enabled = canDelete,
                                     onClick = {
@@ -338,12 +345,12 @@ fun LayersPanel(
     renamingLayer?.let { layer ->
         AlertDialog(
             onDismissRequest = { renamingLayer = null },
-            title = { Text("Rename Layer") },
+            title = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.layer_rename_title)) },
             text = {
                 OutlinedTextField(
                     value = renameDraft,
                     onValueChange = { renameDraft = it },
-                    label = { Text("Layer Name") },
+                    label = { Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.layer_name_label)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -355,12 +362,12 @@ fun LayersPanel(
                         renamingLayer = null
                     },
                 ) {
-                    Text("Save")
+                    Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.action_save))
                 }
             },
             dismissButton = {
                 TextButton(onClick = { renamingLayer = null }) {
-                    Text("Cancel")
+                    Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.action_cancel))
                 }
             },
         )
@@ -370,7 +377,14 @@ fun LayersPanel(
     opacityLayer?.let { layer ->
         AlertDialog(
             onDismissRequest = { opacityLayer = null },
-            title = { Text("${layer.name} Opacity") },
+            title = {
+                Text(
+                    androidx.compose.ui.res.stringResource(
+                        com.bodybth.notelab.R.string.layer_opacity_title,
+                        layer.name,
+                    ),
+                )
+            },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
@@ -392,12 +406,12 @@ fun LayersPanel(
                         opacityLayer = null
                     },
                 ) {
-                    Text("Apply")
+                    Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.action_apply))
                 }
             },
             dismissButton = {
                 TextButton(onClick = { opacityLayer = null }) {
-                    Text("Cancel")
+                    Text(androidx.compose.ui.res.stringResource(com.bodybth.notelab.R.string.action_cancel))
                 }
             },
         )

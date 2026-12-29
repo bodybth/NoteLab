@@ -79,6 +79,30 @@ class PreferencesRepository(context: Context) {
         }
     }
 
+    suspend fun recordFailedPinAttempt(nowMs: Long = System.currentTimeMillis()) {
+        updateSettings { cur ->
+            val upd = com.bodybth.notelab.core.security.PinLockoutPolicy.onFailedAttempt(
+                currentFailedAttempts = cur.failedPinAttempts,
+                nowMs = nowMs,
+            )
+            cur.copy(
+                failedPinAttempts = upd.failedAttempts,
+                pinLockoutUntilEpochMs = upd.lockoutUntilEpochMs,
+            )
+        }
+    }
+
+    suspend fun resetPinLockoutAndUpgradeHash(upgradedHash: String? = null) {
+        updateSettings { cur ->
+            val reset = com.bodybth.notelab.core.security.PinLockoutPolicy.reset()
+            cur.copy(
+                pinHash = upgradedHash ?: cur.pinHash,
+                failedPinAttempts = reset.failedAttempts,
+                pinLockoutUntilEpochMs = reset.lockoutUntilEpochMs,
+            )
+        }
+    }
+
     suspend fun updateSettings(transform: (UserSettings) -> UserSettings) {
         dataStore.edit { prefs ->
             val current = extractSettings(prefs)
@@ -120,6 +144,8 @@ class PreferencesRepository(context: Context) {
             } else {
                 prefs[KEY_PIN_HASH] = next.pinHash
             }
+            prefs[KEY_FAILED_PIN_ATTEMPTS] = next.failedPinAttempts.coerceAtLeast(0)
+            prefs[KEY_PIN_LOCKOUT_UNTIL_MS] = next.pinLockoutUntilEpochMs.coerceAtLeast(0L)
             prefs[KEY_BIOMETRIC_UNLOCK] = next.biometricUnlockEnabled
             prefs[KEY_AUTO_RELOCK_BG] = next.autoRelockOnBackground
             prefs[KEY_TWO_FINGER_TAP] = next.twoFingerTapAction.name
@@ -215,6 +241,8 @@ class PreferencesRepository(context: Context) {
                 ?.let { runCatching { LibraryViewMode.valueOf(it) }.getOrNull() }
                 ?: defaults.libraryViewMode,
             pinHash = prefs[KEY_PIN_HASH]?.takeIf { it.isNotBlank() },
+            failedPinAttempts = (prefs[KEY_FAILED_PIN_ATTEMPTS] ?: 0).coerceAtLeast(0),
+            pinLockoutUntilEpochMs = (prefs[KEY_PIN_LOCKOUT_UNTIL_MS] ?: 0L).coerceAtLeast(0L),
             biometricUnlockEnabled = prefs[KEY_BIOMETRIC_UNLOCK] ?: defaults.biometricUnlockEnabled,
             autoRelockOnBackground = prefs[KEY_AUTO_RELOCK_BG] ?: defaults.autoRelockOnBackground,
             twoFingerTapAction = prefs[KEY_TWO_FINGER_TAP]
@@ -407,6 +435,8 @@ class PreferencesRepository(context: Context) {
         // Phase 6 keys
         private val KEY_USE_FRONT_BUFFERED = booleanPreferencesKey("use_front_buffered_renderer")
         private val KEY_PIN_HASH = stringPreferencesKey("security_pin_hash")
+        private val KEY_FAILED_PIN_ATTEMPTS = intPreferencesKey("security_failed_pin_attempts")
+        private val KEY_PIN_LOCKOUT_UNTIL_MS = longPreferencesKey("security_pin_lockout_until_ms")
         private val KEY_BIOMETRIC_UNLOCK = booleanPreferencesKey("security_biometric_unlock")
         private val KEY_AUTO_RELOCK_BG = booleanPreferencesKey("security_auto_relock_bg")
         private val KEY_TWO_FINGER_TAP = stringPreferencesKey("gesture_two_finger_tap")

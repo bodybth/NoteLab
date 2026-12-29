@@ -247,7 +247,19 @@ class LibraryViewModel(
 
     fun savePinHash(pinHash: String) {
         viewModelScope.launch {
-            preferencesRepository.updateSettings { it.copy(pinHash = pinHash) }
+            preferencesRepository.resetPinLockoutAndUpgradeHash(pinHash)
+        }
+    }
+
+    fun recordFailedPinAttempt() {
+        viewModelScope.launch {
+            preferencesRepository.recordFailedPinAttempt()
+        }
+    }
+
+    fun onPinVerifiedWithUpgrade(upgradedHash: String?) {
+        viewModelScope.launch {
+            preferencesRepository.resetPinLockoutAndUpgradeHash(upgradedHash)
         }
     }
 

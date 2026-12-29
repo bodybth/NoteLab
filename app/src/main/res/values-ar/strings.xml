@@ -154,4 +154,120 @@
     <string name="language_subtitle">يُطبَّق فوراً مع عكس الواجهة بالكامل للغة العربية دون التأثير على إحداثيات الرسم.</string>
     <string name="backup_create">إنشاء نسخة احتياطية محلية (.zip)</string>
     <string name="backup_restore">استعادة نسخة احتياطية محلية</string>
+
+    <!-- Phase 6.1: PIN Lockout, Honest Privacy Notice & Locked Pane Overlay -->
+    <string name="lock_ui_privacy_notice">قفل المستند هو قفل خصوصية لواجهة التطبيق يمنع الوصول من داخل التطبيق فقط، ولا يشفّر الملفات الخام على ذاكرة الجهاز.</string>
+    <string name="lock_enter_new_pin">أدخل رمز PIN مكوّناً من 4 إلى 6 أرقام</string>
+    <string name="lock_confirm_new_pin">أكّد رمز PIN الجديد</string>
+    <string name="lock_error_pin_format">أدخل من 4 إلى 6 أرقام</string>
+    <string name="lock_error_incorrect_pin">رمز PIN غير صحيح</string>
+    <string name="lock_error_incorrect_attempts_left">رمز PIN غير صحيح (متبقٍ %1$d محاولات قبل الإيقاف المؤقت)</string>
+    <string name="lock_error_pin_mismatch">الرمزان غير متطابقين — حاول مجدداً</string>
+    <string name="lock_lockout_countdown">محاولات فاشلة كثيرة جداً. حاول مرة أخرى خلال %1$d ثانية</string>
+    <string name="lock_save_pin">حفظ الرمز</string>
+    <string name="lock_pane_protected_title">المستند مقفل</string>
+    <string name="lock_pane_protected_subtitle">تحقّق من هويتك لعرض «%1$s»</string>
+    <string name="lock_close_tab">إغلاق التبويب</string>
+    <string name="lock_verifying">جارٍ التحقق…</string>
+
+    <!-- Phase 6.1: Corrupt Page Quarantine Recovery Dialog -->
+    <string name="corrupt_page_title">ملف الصفحة تالف</string>
+    <string name="corrupt_page_message">تعذّرت قراءة هذه الصفحة (%1$s). لم يتم استبدال ملفك الأصلي، وتم حفظ نسخة احتياطية آمنة في:\n%2$s</string>
+    <string name="corrupt_page_start_fresh">البدء بصفحة جديدة (مع حفظ النسخة)</string>
+    <string name="corrupt_page_close_doc">إغلاق المستند</string>
+
+    <!-- Phase 6.1: Tabs, Split Screen & Workspace Picker -->
+    <string name="picker_open_new_tab">فتح ملاحظة في تبويب جديد</string>
+    <string name="picker_open_split_screen">فتح في تقسيم الشاشة</string>
+    <string name="picker_filter_notes">تصفية الملاحظات…</string>
+    <string name="picker_new_scratch_canvas">+ سبورة مسودة لانهائية جديدة</string>
+    <string name="picker_split_current_doc">تقسيم المستند الحالي (عرضان مستقلان)</string>
+    <string name="tab_close">إغلاق التبويب</string>
+    <string name="tab_open">فتح تبويب</string>
+    <string name="tab_hide_bar">إخفاء شريط التبويبات</string>
+
+    <!-- Phase 6.1: Tool Options, Layers, Text & Sticky Overlays -->
+    <string name="tool_opt_highlighter_only">قلم التمييز فقط</string>
+    <string name="tool_opt_clear_page">مسح الصفحة الحالية</string>
+    <string name="tool_opt_translucent_fill">تعبئة شفافة</string>
+    <string name="tool_opt_paste_items">لصق (%1$d عناصر)</string>
+    <string name="tool_opt_paste_clipboard_text">لصق نص من الحافظة</string>
+    <string name="tool_opt_laser_trail">أثر متوهج</string>
+    <string name="tool_opt_laser_dot">نقطة مؤشر</string>
+    <string name="tool_opt_laser_color">لون الليزر</string>
+    <string name="tool_opt_adaptive_width">سمك خط متكيّف مع التكبير</string>
+    <string name="tool_opt_auto_shape_snap">ضبط الأشكال تلقائياً (بالضغط المطوّل)</string>
+    <string name="layer_add">إضافة</string>
+    <string name="layer_opacity_pct">الشفافية (%1$d%%)</string>
+    <string name="layer_move_up">تحريك لأعلى</string>
+    <string name="layer_move_down">تحريك لأسفل</string>
+    <string name="layer_clear">مسح الطبقة</string>
+    <string name="layer_merge_down">دمج لأسفل</string>
+    <string name="layer_delete">حذف الطبقة</string>
+    <string name="layer_rename_title">إعادة تسمية الطبقة</string>
+    <string name="layer_name_label">اسم الطبقة</string>
+    <string name="layer_opacity_title">شفافية %1$s</string>
+    <string name="text_input_label">النص (العربية / English)</string>
+    <string name="text_font_size">حجم الخط</string>
+    <string name="text_box_width">عرض المربع</string>
+    <string name="text_bg_fill">خلفية مربع النص</string>
+    <string name="sticky_note_color">لون الملاحظة</string>
+    <string name="sticky_text_color">لون النص</string>
+    <string name="sticky_colors">الألوان</string>
+    <string name="sticky_title_label">العنوان</string>
+    <string name="sticky_notes_label">الملاحظات (العربية / English)</string>
+    <string name="sticky_collapse_pin">طيّ الدبوس</string>
+
+    <!-- Phase 6.1: Library & Editor Dialogs -->
+    <string name="dialog_rename_doc">إعادة تسمية المستند</string>
+    <string name="dialog_rename_note">إعادة تسمية الملاحظة</string>
+    <string name="dialog_rename_folder">إعادة تسمية المجلد</string>
+    <string name="dialog_title_label">العنوان</string>
+    <string name="dialog_folder_name_label">اسم المجلد</string>
+    <string name="dialog_canvas_title_label">عنوان السبورة</string>
+    <string name="dialog_create">إنشاء</string>
+    <string name="dialog_delete_folder">حذف المجلد</string>
+    <string name="dialog_new_subfolder">مجلد فرعي جديد</string>
+    <string name="dialog_no_folders">لا توجد مجلدات بعد</string>
+    <string name="dialog_no_tags">لا توجد وسوم بعد</string>
+    <string name="dialog_no_matches">لا توجد ملاحظات تطابق «%1$s»</string>
+    <string name="dialog_delete_doc_title">حذف «%1$s»؟</string>
+    <string name="dialog_delete_pdf_msg">سيؤدي هذا إلى إزالة المستند والتعليقات من NoteLab فقط. لن يتم حذف ملف PDF الأصلي أو تعديله.</string>
+    <string name="dialog_delete_note_msg">سيؤدي هذا إلى حذف هذه الملاحظة وصفحاتها نهائياً من NoteLab.</string>
+    <string name="dialog_delete_folder_title">حذف المجلد «%1$s»؟</string>
+    <string name="dialog_delete_folder_msg">سيتم نقل الملاحظات والمجلدات الفرعية بأمان إلى المستوى الأعلى ولن يُفقد أي شيء.</string>
+
+    <!-- Phase 6.1: Export & PDF Study Sheets -->
+    <string name="export_title">تصدير ومشاركة</string>
+    <string name="export_full_pdf">ملف PDF كامل</string>
+    <string name="export_pages_pdf">صفحات محددة PDF</string>
+    <string name="export_page_image">صورة الصفحة</string>
+    <string name="export_page_range_label">نطاق الصفحات (مثال: 1-5, 8)</string>
+    <string name="export_include_annotations">تضمين التعليقات والرسوم</string>
+    <string name="export_share_pdflab">مشاركة / PdfLab</string>
+    <string name="margins_title">هوامش الصفحة (مساحة للملاحظات)</string>
+    <string name="margins_apply_all">تطبيق على كل الصفحات</string>
+    <string name="add_page_insert_position">موضع الإدراج</string>
+    <string name="add_page_template">القالب</string>
+    <string name="add_page_paper_tint">لون الورق</string>
+    <string name="add_page_spacing">تباعد الأسطر / الشبكة</string>
+    <string name="add_page_import_pdf">استيراد صفحات من PDF آخر</string>
+    <string name="add_page_import_all">استيراد كل الصفحات</string>
+    <string name="add_page_insert_selected">إدراج صفحات PDF المحددة</string>
+    <string name="jump_page_number_label">رقم الصفحة (1–%1$d)</string>
+    <string name="jump_open_overview">فتح شبكة نظرة عامة على الصفحات</string>
+    <string name="action_go">انتقال</string>
+    <string name="action_import">استيراد</string>
+    <string name="action_restore">استعادة</string>
+    <string name="overview_all_pages">كل الصفحات (%1$d)</string>
+    <string name="overview_bookmarks">الإشارات المرجعية (%1$d)</string>
+    <string name="overview_rotate_90">تدوير 90°</string>
+    <string name="trash_empty">إفراغ السلة</string>
+    <string name="trash_empty_confirm_title">إفراغ الصفحات المحذوفة؟</string>
+    <string name="trash_delete_perm_title">حذف الصفحة نهائياً؟</string>
+    <string name="backup_restore_merge">دمج (موصى به والأكثر أماناً)</string>
+    <string name="backup_restore_merge_desc">يضيف المجلدات والوسوم والملاحظات من النسخة دون حذف أي من ملاحظاتك المحلية الحالية.</string>
+    <string name="backup_restore_replace">استبدال الكل</string>
+    <string name="backup_restore_replace_desc">يستبدل مكتبتك المحلية وإعداداتك بهذه النسخة الاحتياطية بشكل ذري. لن يتم حذف ملفات PDF الخارجية أبداً.</string>
+    <string name="backup_merge_button">دمج النسخة</string>
 </resources>

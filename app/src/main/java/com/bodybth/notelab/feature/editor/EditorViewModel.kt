@@ -78,6 +78,7 @@ class EditorViewModel(
     private var initialSettingsHydrated = false
     private var snapshotByPageProvider: ((String) -> PageSnapshot?)? = null
     private var allSnapshotsProvider: (() -> List<PageSnapshot>)? = null
+    private val pendingCompactionDebounceJobs = HashMap<String, Job>()
     private var jumpCounter = 0
     private var pdfSearchJob: Job? = null
 
@@ -143,18 +144,61 @@ class EditorViewModel(
 
             if (doc.mode == DocumentMode.INFINITE_CANVAS) {
                 val page = noteRepository.getOrCreatePrimaryPage(doc.id)
-                val snapshot = noteRepository.pageStorage.loadPage(page.id)
-                _uiState.update {
-                    it.copy(
-                        isLoading = false,
-                        document = doc,
-                        pages = listOf(page),
-                        currentPageIndex = 0,
-                        loadedInfiniteSnapshot = snapshot,
-                        loadVersion = it.loadVersion + 1,
-                        layoutVersion = it.layoutVersion + 1,
-                        isPdfSourceMissing = false,
-                    )
+                when (val result = noteRepository.pageStorage.loadPageResult(page.id)) {
+                    is com.bodybth.notelab.core.storage.PageLoadResult.Success -> {
+                        _uiState.update {
+                            it.copy(
+                                isLoading = false,
+                                document = doc,
+                                pages = listOf(page),
+                                currentPageIndex = 0,
+                                loadedInfiniteSnapshot = result.snapshot,
+                                loadVersion = it.loadVersion + 1,
+                                layoutVersion = it.layoutVersion + 1,
+                                isPdfSourceMissing = false,
+                                corruptedPageAlert = null,
+                            )
+                        }
+                    }
+                    com.bodybth.notelab.core.storage.PageLoadResult.NotFound -> {
+                        val emptySnapshot = PageSnapshot(
+                            pageId = page.id,
+                            layers = listOf(Layer.createDefault(page.id)),
+                            elements = emptyList(),
+                        )
+                        _uiState.update {
+                            it.copy(
+                                isLoading = false,
+                                document = doc,
+                                pages = listOf(page),
+                                currentPageIndex = 0,
+                                loadedInfiniteSnapshot = emptySnapshot,
+                                loadVersion = it.loadVersion + 1,
+                                layoutVersion = it.layoutVersion + 1,
+                                isPdfSourceMissing = false,
+                                corruptedPageAlert = null,
+                            )
+                        }
+                    }
+                    is com.bodybth.notelab.core.storage.PageLoadResult.Corrupted -> {
+                        _uiState.update {
+                            it.copy(
+                                isLoading = false,
+                                document = doc,
+                                pages = listOf(page),
+                                currentPageIndex = 0,
+                                loadedInfiniteSnapshot = null,
+                                loadVersion = it.loadVersion + 1,
+                                layoutVersion = it.layoutVersion + 1,
+                                isPdfSourceMissing = false,
+                                corruptedPageAlert = CorruptedPageAlert(
+                                    pageId = result.pageId,
+                                    backupPath = result.backupPath,
+                                    cause = result.cause,
+                                ),
+                            )
+                        }
+                    }
                 }
             } else {
                 val pages = noteRepository.getActivePages(doc.id).ifEmpty {
@@ -260,7 +304,19 @@ class EditorViewModel(
 
     fun savePinHash(pinHash: String) {
         viewModelScope.launch {
-            preferencesRepository.updateSettings { it.copy(pinHash = pinHash) }
+            preferencesRepository.resetPinLockoutAndUpgradeHash(pinHash)
+        }
+    }
+
+    fun recordFailedPinAttempt() {
+        viewModelScope.launch {
+            preferencesRepository.recordFailedPinAttempt()
+        }
+    }
+
+    fun onPinVerifiedWithUpgrade(upgradedHash: String?) {
+        viewModelScope.launch {
+            preferencesRepository.resetPinLockoutAndUpgradeHash(upgradedHash)
         }
     }
 
@@ -1290,14 +1346,65 @@ class EditorViewModel(
     // ---- Engine Persistence Callbacks ----
 
     fun onWalEvent(pageId: String, record: WalRecord) {
+        if (noteRepository.pageStorage.isPageQuarantined(pageId)) {
+            return
+        }
         noteRepository.pageStorage.appendWalAsync(pageId, record)
-        val provider = snapshotByPageProvider
-        if (provider != null) {
-            noteRepository.pageStorage.scheduleCompaction(pageId) {
-                provider(pageId) ?: PageSnapshot(pageId, emptyList(), emptyList())
+        // Schedule debounced compaction strictly on viewModelScope (Main Thread) so the immutable
+        // PageSnapshot is always captured on the single-writer Main Thread—NEVER from an IO thread.
+        pendingCompactionDebounceJobs.remove(pageId)?.cancel()
+        pendingCompactionDebounceJobs[pageId] = viewModelScope.launch {
+            kotlinx.coroutines.delay(com.bodybth.notelab.core.storage.PageStorageManager.DEFAULT_COMPACTION_DEBOUNCE_MS)
+            try {
+                if (noteRepository.pageStorage.isPageQuarantined(pageId)) return@launch
+                val snapshot = snapshotByPageProvider?.invoke(pageId)
+                if (snapshot == null) {
+                    // Page is no longer loaded in memory — abort compaction and preserve .nl + .wal!
+                    runCatching {
+                        android.util.Log.w(
+                            "EditorViewModel",
+                            "Aborted debounced compaction for unloaded page $pageId; preserving .nl and .wal",
+                        )
+                    }
+                    return@launch
+                }
+                noteRepository.pageStorage.compactNow(snapshot)
+            } finally {
+                pendingCompactionDebounceJobs.remove(pageId)
             }
         }
         viewModelScope.launch { noteRepository.touchDocument(documentId) }
+    }
+
+    fun onPageCorrupted(pageId: String, backupPath: String, cause: String) {
+        pendingCompactionDebounceJobs.remove(pageId)?.cancel()
+        _uiState.update {
+            it.copy(
+                corruptedPageAlert = CorruptedPageAlert(
+                    pageId = pageId,
+                    backupPath = backupPath,
+                    cause = cause,
+                ),
+            )
+        }
+    }
+
+    fun acknowledgeCorruptPageStartFresh(
+        pageId: String,
+        onFreshSnapshotReady: (PageSnapshot) -> Unit,
+    ) {
+        viewModelScope.launch {
+            val fresh = noteRepository.pageStorage.acknowledgeCorruptPageStartFresh(pageId)
+            _uiState.update { state ->
+                val isInfinite = state.document?.mode == DocumentMode.INFINITE_CANVAS
+                state.copy(
+                    corruptedPageAlert = null,
+                    loadedInfiniteSnapshot = if (isInfinite) fresh else state.loadedInfiniteSnapshot,
+                    loadVersion = if (isInfinite) state.loadVersion + 1 else state.loadVersion,
+                )
+            }
+            onFreshSnapshotReady(fresh)
+        }
     }
 
     fun onHistoryStateChanged(canUndo: Boolean, canRedo: Boolean) {
@@ -1327,9 +1434,14 @@ class EditorViewModel(
     }
 
     fun flushAllSnapshotsNow() {
+        val jobs = pendingCompactionDebounceJobs.values.toList()
+        pendingCompactionDebounceJobs.clear()
+        for (job in jobs) {
+            job.cancel()
+        }
         val snapshots = allSnapshotsProvider?.invoke() ?: return
         for (snap in snapshots) {
-            if (snap.pageId.isNotEmpty()) {
+            if (snap.pageId.isNotEmpty() && !noteRepository.pageStorage.isPageQuarantined(snap.pageId)) {
                 noteRepository.pageStorage.compactNowAsync(snap)
             }
         }

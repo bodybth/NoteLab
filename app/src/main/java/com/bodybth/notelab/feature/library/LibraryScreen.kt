@@ -203,6 +203,7 @@ fun LibraryScreen(
                 subtitle = context.getString(R.string.lock_subtitle_unlock, doc.title),
                 negativeButtonText = context.getString(R.string.action_cancel),
                 onSuccess = {
+                    viewModel.onPinVerifiedWithUpgrade(null)
                     onDocumentUnlocked(doc.id)
                     executeAction(doc, action)
                 },
@@ -506,7 +507,13 @@ fun LibraryScreen(
                                     Icon(Icons.Filled.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(6.dp))
                                     Text(
-                                        if (uiState.currentFolderId != null) "New Subfolder" else stringResource(R.string.library_new_folder),
+                                        stringResource(
+                                            if (uiState.currentFolderId != null) {
+                                                R.string.dialog_new_subfolder
+                                            } else {
+                                                R.string.library_new_folder
+                                            },
+                                        ),
                                         style = MaterialTheme.typography.labelMedium,
                                     )
                                 }
@@ -556,7 +563,7 @@ fun LibraryScreen(
                                     )
                                     Text(
                                         text = if (uiState.searchQuery.isNotBlank()) {
-                                            "No notes match \"${uiState.searchQuery}\""
+                                            stringResource(R.string.dialog_no_matches, uiState.searchQuery)
                                         } else {
                                             stringResource(R.string.library_empty_title)
                                         },
@@ -696,13 +703,12 @@ fun LibraryScreen(
     if (showNewCanvasDialog) {
         AlertDialog(
             onDismissRequest = { showNewCanvasDialog = false },
-            title = { Text("New Infinite Canvas") },
+            title = { Text(stringResource(R.string.library_new_canvas)) },
             text = {
                 OutlinedTextField(
                     value = newCanvasTitle,
                     onValueChange = { newCanvasTitle = it },
-                    label = { Text("Canvas Title") },
-                    placeholder = { Text("e.g. Circuit Scratchpad") },
+                    label = { Text(stringResource(R.string.dialog_canvas_title_label)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -714,11 +720,11 @@ fun LibraryScreen(
                         viewModel.createInfiniteCanvas(newCanvasTitle.ifBlank { "Untitled Canvas" }, onOpenDocument)
                     },
                 ) {
-                    Text("Create")
+                    Text(stringResource(R.string.dialog_create))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showNewCanvasDialog = false }) { Text("Cancel") }
+                TextButton(onClick = { showNewCanvasDialog = false }) { Text(stringResource(R.string.action_cancel)) }
             },
         )
     }
@@ -777,12 +783,12 @@ fun LibraryScreen(
     renameDocTarget?.let { doc ->
         AlertDialog(
             onDismissRequest = { renameDocTarget = null },
-            title = { Text("Rename Note") },
+            title = { Text(stringResource(R.string.dialog_rename_note)) },
             text = {
                 OutlinedTextField(
                     value = renameDocDraft,
                     onValueChange = { renameDocDraft = it },
-                    label = { Text("Title") },
+                    label = { Text(stringResource(R.string.dialog_title_label)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -794,11 +800,11 @@ fun LibraryScreen(
                         renameDocTarget = null
                     },
                 ) {
-                    Text("Save")
+                    Text(stringResource(R.string.action_save))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { renameDocTarget = null }) { Text("Cancel") }
+                TextButton(onClick = { renameDocTarget = null }) { Text(stringResource(R.string.action_cancel)) }
             },
         )
     }
@@ -806,14 +812,16 @@ fun LibraryScreen(
     deleteDocTarget?.let { doc ->
         AlertDialog(
             onDismissRequest = { deleteDocTarget = null },
-            title = { Text("Delete \"${doc.title}\"?") },
+            title = { Text(stringResource(R.string.dialog_delete_doc_title, doc.title)) },
             text = {
                 Text(
-                    if (doc.mode == DocumentMode.PDF) {
-                        "This removes the NoteLab document and its annotations. Your original external PDF file will NOT be deleted or modified."
-                    } else {
-                        "This permanently removes this note and its pages from NoteLab."
-                    },
+                    stringResource(
+                        if (doc.mode == DocumentMode.PDF) {
+                            R.string.dialog_delete_pdf_msg
+                        } else {
+                            R.string.dialog_delete_note_msg
+                        },
+                    ),
                 )
             },
             confirmButton = {
@@ -824,11 +832,11 @@ fun LibraryScreen(
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                 ) {
-                    Text("Delete")
+                    Text(stringResource(R.string.action_delete))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { deleteDocTarget = null }) { Text("Cancel") }
+                TextButton(onClick = { deleteDocTarget = null }) { Text(stringResource(R.string.action_cancel)) }
             },
         )
     }
@@ -836,12 +844,12 @@ fun LibraryScreen(
     renameFolderTarget?.let { folder ->
         AlertDialog(
             onDismissRequest = { renameFolderTarget = null },
-            title = { Text("Rename Folder") },
+            title = { Text(stringResource(R.string.dialog_rename_folder)) },
             text = {
                 OutlinedTextField(
                     value = renameFolderDraft,
                     onValueChange = { renameFolderDraft = it },
-                    label = { Text("Folder Name") },
+                    label = { Text(stringResource(R.string.dialog_folder_name_label)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -853,11 +861,11 @@ fun LibraryScreen(
                         renameFolderTarget = null
                     },
                 ) {
-                    Text("Save")
+                    Text(stringResource(R.string.action_save))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { renameFolderTarget = null }) { Text("Cancel") }
+                TextButton(onClick = { renameFolderTarget = null }) { Text(stringResource(R.string.action_cancel)) }
             },
         )
     }
@@ -865,9 +873,9 @@ fun LibraryScreen(
     deleteFolderTarget?.let { folder ->
         AlertDialog(
             onDismissRequest = { deleteFolderTarget = null },
-            title = { Text("Delete folder \"${folder.name}\"?") },
+            title = { Text(stringResource(R.string.dialog_delete_folder_title, folder.name)) },
             text = {
-                Text("Notes and subfolders inside this folder will be moved safely to the parent level—nothing is lost.")
+                Text(stringResource(R.string.dialog_delete_folder_msg))
             },
             confirmButton = {
                 Button(
@@ -877,11 +885,11 @@ fun LibraryScreen(
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                 ) {
-                    Text("Delete Folder")
+                    Text(stringResource(R.string.dialog_delete_folder))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { deleteFolderTarget = null }) { Text("Cancel") }
+                TextButton(onClick = { deleteFolderTarget = null }) { Text(stringResource(R.string.action_cancel)) }
             },
         )
     }
@@ -924,6 +932,8 @@ fun LibraryScreen(
             biometricAvailable = biometricReady,
             title = stringResource(R.string.lock_title_unlock),
             subtitle = stringResource(R.string.lock_subtitle_unlock, pending.doc.title),
+            failedAttempts = uiState.settings.failedPinAttempts,
+            lockoutUntilEpochMs = uiState.settings.pinLockoutUntilEpochMs,
             onRequestBiometric = if (biometricReady && fragmentActivity != null) {
                 {
                     BiometricUnlockHelper.authenticate(
@@ -934,6 +944,7 @@ fun LibraryScreen(
                         onSuccess = {
                             val target = pending
                             pendingLockedAction = null
+                            viewModel.onPinVerifiedWithUpgrade(null)
                             onDocumentUnlocked(target.doc.id)
                             executeAction(target.doc, target.action)
                         },
@@ -943,6 +954,8 @@ fun LibraryScreen(
             } else {
                 null
             },
+            onFailedAttempt = viewModel::recordFailedPinAttempt,
+            onPinVerified = viewModel::onPinVerifiedWithUpgrade,
             onUnlocked = {
                 val target = pending
                 pendingLockedAction = null
@@ -1042,7 +1055,7 @@ private fun LibrarySidebarContent(
         }
         if (flattenedFolders.isEmpty()) {
             Text(
-                "No folders yet",
+                stringResource(R.string.dialog_no_folders),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
@@ -1105,7 +1118,7 @@ private fun LibrarySidebarContent(
         }
         if (uiState.tags.isEmpty()) {
             Text(
-                "No tags yet",
+                stringResource(R.string.dialog_no_tags),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),

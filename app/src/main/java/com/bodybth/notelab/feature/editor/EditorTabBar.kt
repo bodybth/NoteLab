@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AllInclusive
 import androidx.compose.material.icons.filled.Book
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.VerticalSplit
@@ -47,9 +48,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.bodybth.notelab.R
 import com.bodybth.notelab.core.model.Document
 import com.bodybth.notelab.core.model.DocumentMode
 import com.bodybth.notelab.core.model.OpenTab
@@ -65,6 +68,7 @@ fun EditorTabBar(
     secondaryDocId: String?,
     splitEnabled: Boolean,
     applyStatusBarPadding: Boolean,
+    lockedDocIds: Set<String> = emptySet(),
     onSelectTab: (OpenTab) -> Unit,
     onCloseTab: (String) -> Unit,
     onOpenNewTabPicker: () -> Unit,
@@ -102,6 +106,7 @@ fun EditorTabBar(
                         val isPrimary = tab.documentId == primaryDocId
                         val isSecondary = splitEnabled && tab.documentId == secondaryDocId
                         val isActive = isPrimary || isSecondary
+                        val isLocked = tab.documentId in lockedDocIds
                         val bgColor = when {
                             isPrimary -> MaterialTheme.colorScheme.surface
                             isSecondary -> MaterialTheme.colorScheme.secondaryContainer
@@ -130,9 +135,9 @@ fun EditorTabBar(
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
                             Icon(
-                                imageVector = modeIcon(tab.mode),
-                                contentDescription = null,
-                                tint = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                imageVector = if (isLocked) Icons.Filled.Lock else modeIcon(tab.mode),
+                                contentDescription = if (isLocked) stringResource(R.string.library_locked_badge) else null,
+                                tint = if (isActive || isLocked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(14.dp),
                             )
                             Text(
@@ -161,7 +166,7 @@ fun EditorTabBar(
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.Close,
-                                    contentDescription = "Close Tab",
+                                    contentDescription = stringResource(R.string.tab_close),
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(13.dp),
                                 )
@@ -174,12 +179,12 @@ fun EditorTabBar(
                     onClick = onOpenNewTabPicker,
                     modifier = Modifier.size(30.dp),
                 ) {
-                    Icon(Icons.Filled.Add, contentDescription = "Open Tab", modifier = Modifier.size(18.dp))
+                    Icon(Icons.Filled.Add, contentDescription = stringResource(R.string.tab_open), modifier = Modifier.size(18.dp))
                 }
 
                 if (tabs.size <= 1 && !splitEnabled) {
                     IconButton(onClick = onCollapseBar, modifier = Modifier.size(26.dp)) {
-                        Icon(Icons.Filled.Close, contentDescription = "Hide Tab Bar", modifier = Modifier.size(14.dp))
+                        Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.tab_hide_bar), modifier = Modifier.size(14.dp))
                     }
                 }
             }
@@ -191,6 +196,8 @@ fun EditorTabBar(
 /**
  * Lightweight Library Document Picker used to open a note in a new Tab or into Split Screen
  * (including opening the current document again for side-by-side multi-page viewing).
+ * Clearly marks locked documents with a Lock badge; callers MUST authenticate locked documents
+ * via [com.bodybth.notelab.core.security.SessionUnlockCache] before opening.
  */
 @Composable
 fun WorkspaceDocumentPickerDialog(
@@ -219,7 +226,7 @@ fun WorkspaceDocumentPickerDialog(
                 OutlinedTextField(
                     value = search,
                     onValueChange = { search = it },
-                    placeholder = { Text("Filter notes...") },
+                    placeholder = { Text(stringResource(R.string.picker_filter_notes)) },
                     leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
@@ -241,7 +248,7 @@ fun WorkspaceDocumentPickerDialog(
                     ) {
                         Icon(Icons.Filled.AllInclusive, contentDescription = null, modifier = Modifier.size(18.dp))
                         Text(
-                            text = "+ New Scratch Infinite Canvas",
+                            text = stringResource(R.string.picker_new_scratch_canvas),
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                         )
                     }
@@ -264,7 +271,7 @@ fun WorkspaceDocumentPickerDialog(
                             Icon(Icons.Filled.VerticalSplit, contentDescription = null, modifier = Modifier.size(18.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Split Current Document (2 Independent Views)",
+                                    text = stringResource(R.string.picker_split_current_doc),
                                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                                 )
                                 Text(
@@ -272,6 +279,14 @@ fun WorkspaceDocumentPickerDialog(
                                     style = MaterialTheme.typography.labelSmall,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (currentDocument.isLocked) {
+                                Icon(
+                                    imageVector = Icons.Filled.Lock,
+                                    contentDescription = stringResource(R.string.library_locked_badge),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp),
                                 )
                             }
                         }
@@ -297,8 +312,8 @@ fun WorkspaceDocumentPickerDialog(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Icon(
-                                imageVector = modeIcon(doc.mode),
-                                contentDescription = null,
+                                imageVector = if (doc.isLocked) Icons.Filled.Lock else modeIcon(doc.mode),
+                                contentDescription = if (doc.isLocked) stringResource(R.string.library_locked_badge) else null,
                                 tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(18.dp),
                             )
@@ -310,16 +325,36 @@ fun WorkspaceDocumentPickerDialog(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    text = when (doc.mode) {
-                                        DocumentMode.INFINITE_CANVAS -> "Infinite Canvas"
-                                        DocumentMode.NOTEBOOK -> "Notebook • ${doc.pageCount} pages"
-                                        DocumentMode.PDF -> "PDF • ${doc.pageCount} pages"
+                                    text = if (doc.isLocked) {
+                                        stringResource(R.string.library_locked_preview_hidden)
+                                    } else {
+                                        when (doc.mode) {
+                                            DocumentMode.INFINITE_CANVAS -> stringResource(R.string.library_mode_canvas)
+                                            DocumentMode.NOTEBOOK ->
+                                                "${stringResource(R.string.library_mode_notebook)} • ${stringResource(R.string.library_pages_count, doc.pageCount)}"
+                                            DocumentMode.PDF ->
+                                                "${stringResource(R.string.library_mode_pdf)} • ${stringResource(R.string.library_pages_count, doc.pageCount)}"
+                                        }
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            Spacer(Modifier.width(4.dp))
+                            if (doc.isLocked) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.library_locked_badge),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                            } else {
+                                Spacer(Modifier.width(4.dp))
+                            }
                         }
                     }
                 }
@@ -327,7 +362,7 @@ fun WorkspaceDocumentPickerDialog(
         },
         confirmButton = {},
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
         },
     )
 }
